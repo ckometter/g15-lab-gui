@@ -148,11 +148,21 @@ class DacSweepWorkerTests(unittest.TestCase):
         self.assertAlmostEqual(self.dac.dac1.voltage(), .2)
         self.assertTrue(all(math.isnan(point[7]) and point[8] == 2e-9 for point in worker.points))
 
-    def test_dac_range_blocks_the_sweep_before_any_write(self):
+    def test_dac_range_limits_the_sweep_to_the_points_within_it(self):
+        # Until 26 Nov 2026 a target beyond ±10 V blocked the whole sweep; now only that point is skipped.
         self.params.update(c1_end=DAC_RANGE_V + 2)
         worker = self.worker()
         worker._do_run()
-        self.assertIn('outside its ±10 V range', ' '.join(worker.errors))
+        self.assertEqual(worker.errors, [])
+        self.assertEqual([point[2] for point in worker.points], [.1])  # c1 = 12 V is skipped
+        self.assertAlmostEqual(self.dac.dac0.voltage(), .1)
+        self.assert_keysight_untouched()
+
+    def test_a_sweep_entirely_beyond_the_dac_range_is_blocked_before_any_write(self):
+        self.params.update(c1_start=DAC_RANGE_V + 1, c1_end=DAC_RANGE_V + 2)
+        worker = self.worker()
+        worker._do_run()
+        self.assertIn('within the channel limits (channel 1 -10 to +10 V', ' '.join(worker.errors))
         self.assertEqual(worker.points, [])
         self.assertEqual(self.dac.dac0.voltage(), 0.0)
         self.assert_keysight_untouched()
@@ -312,15 +322,18 @@ class DgsUVoltDaqDashboardTests(unittest.TestCase):
             np.testing.assert_allclose(data["measured_volt_ch2"][()], data["v2_grid"][()], atol=1e-12)
         self.errors.assert_not_called()
 
-    def test_out_of_range_dac_sweep_is_blocked_before_it_starts(self):
+    def test_a_dac_sweep_with_no_point_within_the_limits_is_blocked_before_it_starts(self):
         window = self.window
         self.select(1, "dac:0")
-        window.c1_start.setValue(0)
+        window.c1_start.setValue(DAC_RANGE_V + 1)
         window.c1_end.setValue(DAC_RANGE_V + 2)
+        window.c1_end.editingFinished.emit()  # as Enter does
+        self.assertFalse(window.begin_btn.isEnabled())
+        self.assertIn("No point of this sweep is within the channel limits", window.det_label.text())
         window.begin_sweep()
         self.assertFalse(window.is_running)
         self.errors.assert_called_once()
-        self.assertIn("±10 V", self.errors.call_args.args[2])
+        self.assertIn("No point of this sweep is within the channel limits", self.errors.call_args.args[2])
         self.assertEqual(self.station.dac.dac0.voltage(), 0.0)
 
     def test_manual_setpoint_ramps_the_selected_dac_output(self):

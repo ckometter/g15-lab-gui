@@ -344,6 +344,9 @@ def _read_file(f, path, position=None):
         if grid.shape != gate_shape:
             raise ValueError(f'{name} shape does not match the gate coordinates.')
         result['grids'][name] = grid
+    # Gate points within the channel limits; the others were skipped (files since 26 Nov 2026).
+    in_limits = np.asarray(f['in_limits_mask'], dtype=bool) if 'in_limits_mask' in f else None
+    result['in_limits'] = in_limits if in_limits is not None and in_limits.shape == gate_shape else None
     if kind == 'position_dgs':
         result['scan_x'], result['scan_y'] = _axis(f, 'x_voltages'), _axis(f, 'y_voltages')
         shape = (len(result['scan_y']), len(result['scan_x'])) + gate_shape
@@ -440,10 +443,18 @@ def describe(data):
         axes = data['axes']
         gates = (f"{len(axes['c1_coords'])} x {len(axes['c2_coords'])} gates, "
                  f"{len(axes['energy_axis'])} spectral samples")
+        in_limits = data.get('in_limits')
+        skipped = 0 if in_limits is None else int(in_limits.size - np.count_nonzero(in_limits))
         if kind == 'dgs':
             mask = data['data']['measured_mask']
-            text = f'{TAB_TITLES[kind]}: {gates}; {np.count_nonzero(mask)} / {mask.size} gate points measured'
+            if skipped:
+                text = (f'{TAB_TITLES[kind]}: {gates}; {np.count_nonzero(mask)} / {np.count_nonzero(in_limits)} '
+                        f'gate points within the channel limits measured, {skipped} beyond them skipped')
+            else:
+                text = f'{TAB_TITLES[kind]}: {gates}; {np.count_nonzero(mask)} / {mask.size} gate points measured'
         else:
+            if skipped:
+                gates += f' ({skipped} beyond the channel limits skipped)'
             counts = data['position_counts']
             text = (f'{TAB_TITLES[kind]}: {counts.shape[1]} x {counts.shape[0]} positions, {gates}; '
                     f'{np.count_nonzero(counts)} / {counts.size} positions with data')

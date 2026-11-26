@@ -258,7 +258,8 @@ class PositionDGSWindow(MainWindow):
         store.create(x=self.scan_x, y=self.scan_y, c1=self.c1_coords, c2=self.c2_coords,
                      wavelengths=params['wl_axis'], frames=params['num_spectra'],
                      v1=self.v1_grid, v2=self.v2_grid, metadata=metadata,
-                     background=calibration('bg'), reference=calibration('ref'))
+                     background=calibration('bg'), reference=calibration('ref'),
+                     in_limits=self.sweep_plan.in_limits)
         self.store = store
         self.load_recorded_calibration()
         worker = PositionSweepWorker(self.station, params, scan, store)

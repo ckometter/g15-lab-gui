@@ -27,7 +27,9 @@ file again and keeps the selected scanner pixel.
 - **Dual-Gate Sweep, Position DGS:** the exact recorded physical voltage grids,
   measured mask and saved background/reference. Unmeasured gate cells are
   displayed as missing data, including when selecting positions or
-  autoscaling. Position DGS reads a single position's DGS on selection; click a
+  autoscaling. For a file with gate points skipped beyond the channel limits
+  (`in_limits_mask`, since 26 Nov 2026), `--check` counts the measured points
+  against those within the limits and names how many were skipped. Position DGS reads a single position's DGS on selection; click a
   scanner pixel to inspect its spectrum and gate maps.
 - **B/V Sweep, Vector Map, Scalar Map:** the recorded axes (for the maps, the X
   and Y parameters recorded with the scan) and the file's own background and

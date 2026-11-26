@@ -117,15 +117,29 @@ default is -1 V to +1 V for both channels (`DEFAULT_GATE_LIMITS_V` in
 `gate_safety.py`); it also replaces a missing or unusable saved value. Widen a
 window before sweeping or setting a gate beyond it.
 
-- Below the matrix the tab shows the voltage range each channel will cover,
-  for example `ch1: -3.300 to +3.600 V`. When a sweep would take a channel outside
-  its window, the line names the channel, the voltage and the side, for example
-  `Sweep disabled: Channel 1 would reach +4.2 V, above its highest allowed +4 V.`,
-  and **Begin** is disabled. With a matrix, the corners of the swept rectangle
-  are the extremes.
+- A sweep measures only the grid points where both channels stay within their
+  limits: the window, the SMU's ±210 V and, for a uVoltDAQ output, ±10 V. In
+  each row the fast axis runs from the first allowed point to the last, and rows
+  without one are skipped, so with a matrix the measured region need not be a
+  rectangle. Between two measured points V1 ramps and then V2, so each channel
+  only passes between two allowed values and never leaves its limits. (Until
+  26 Nov 2026 a single point outside a window disabled the whole sweep.) The
+  logic is in [`gate_sweep_plan.py`](../gate_sweep_plan.py).
+- Below the matrix the tab shows the voltage range each channel covers over the
+  measured points, for example `ch1: -3.300 to +3.600 V`. When points are
+  skipped, the line turns amber and ends with, for example,
+  `13 of 25 points within the limits; 12 skipped`; the application log repeats
+  it when the sweep starts. Only when no point is within the limits does the
+  line read `Sweep disabled: No point of this sweep is within the channel limits
+  (channel 1 -1 to +1 V, channel 2 -1 to +1 V). ...`, and **Begin** is disabled.
 - The sweep is checked again before it starts and at every point before its
-  ramp; a point outside a window stops the sweep. Points are never clipped or
-  skipped.
+  ramp; a point outside a window stops the sweep. Points are never clipped.
+- In the saved file, skipped points are NaN in every per-point array.
+  `in_limits_mask` (`[c2, c1]`) is true for the points within the limits and
+  `measured_mask` for those measured, so a sweep that ended early can be told
+  apart from one that skipped points. A point that was not reached is NaN too
+  (until 26 Nov 2026 it was 0). `v1_grid` and `v2_grid` keep the voltages every
+  grid point would need, the skipped ones included.
 - A manual voltage setpoint outside the window is refused, and so is switching
   an output on whose programmed setpoint is outside it. Ramping toward 0 V,
   including the optional end ramp, stays inside the windows.

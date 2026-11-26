@@ -120,7 +120,7 @@ class PositionScanStore:
         self.lock = threading.RLock()
 
     def create(self, *, x, y, c1, c2, wavelengths, frames, v1, v2, metadata,
-               background=None, reference=None):
+               background=None, reference=None, in_limits=None):
         wavelengths = np.asarray(wavelengths, dtype=float)
         if wavelengths.ndim != 1 or not wavelengths.size or not np.isfinite(wavelengths).all() or np.any(wavelengths <= 0):
             raise ValueError('A valid camera wavelength calibration is required before scanning.')
@@ -143,6 +143,12 @@ class PositionScanStore:
             f.create_dataset('wavelength_axis', data=np.asarray(wavelengths)[self.order]).attrs['units'] = 'nm'
             f.create_dataset('v1_grid', data=v1).attrs['units'] = 'V'
             f.create_dataset('v2_grid', data=v2).attrs['units'] = 'V'
+            # The gate points within the channel limits, measured at every position; the others
+            # are skipped and stay NaN (gate_sweep_plan, since 26 Nov 2026).
+            in_limits = np.ones((len(c2), len(c1)), dtype=bool) if in_limits is None else np.asarray(in_limits, dtype=bool)
+            if in_limits.shape != (len(c2), len(c1)):
+                raise ValueError('The gate limit mask does not match the gate grid.')
+            f.create_dataset('in_limits_mask', data=in_limits).attrs['axis_order'] = 'c2_coords,c1_coords'
             for name in self.fields:
                 tail = (frames, len(energy)) if name == 'raw_intensities' else (len(energy),) if name == 'spectra' else ()
                 dimensions = shape + tail
@@ -186,9 +192,11 @@ class PositionScanStore:
 
     def position_finished(self, iy, ix):
         with self.lock, h5py.File(self.path, 'r+') as f:
-            complete = bool(np.all(f['measured_mask'][iy, ix]))
-            f['position_complete'][iy, ix] = complete
             mask = f['measured_mask'][iy, ix]
+            # Complete when every gate point within the channel limits was measured.
+            in_limits = f['in_limits_mask'][()] if 'in_limits_mask' in f else np.ones(mask.shape, dtype=bool)
+            complete = bool(np.all(mask[in_limits]))
+            f['position_complete'][iy, ix] = complete
             if np.any(mask):
                 f['position_signal'][iy, ix] = np.mean(np.sum(f['spectra'][iy, ix][mask], axis=-1))
             return complete
@@ -230,7 +238,7 @@ class PositionSweepWorker(SweepWorker):
             if isinstance(self.station.piezo300, SafeScannerMotion):
                 for value in np.concatenate((x, y)):
                     self.station.piezo300.scanner_settings.validate(value)
-            validate_dgs_parameters(self.params)
+            plan = validate_dgs_parameters(self.params)
             if normalize_gate_outputs(self.params.get('gate_outputs')) != DEFAULT_GATE_OUTPUTS:
                 raise ValueError('Position scans drive both gates with the Keysight only.')
             scanner_state(self.station.piezo300)  # Both axes before any write.
@@ -238,7 +246,7 @@ class PositionSweepWorker(SweepWorker):
             self.station.smu.enforce_current_compliance()
             self.store.set_status('running')
             count = 0
-            gate_points = self.params['c1_pts'] * self.params['c2_pts']
+            gate_points = plan.points  # only the gate points within the channel limits
             total = len(x) * len(y) * gate_points
             scanner = self.station.piezo300
             def move(axis, target, rate):

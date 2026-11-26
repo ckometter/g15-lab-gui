@@ -53,8 +53,10 @@ Press **Run queue**:
 
 1. It is refused while another measurement or movement is active.
 2. Every entry not yet done is checked with Begin's own checks:
-   - the whole sweep, through `validate_dgs_parameters`: ±210 V, the uVoltDAQ's
-     ±10 V, each gate's voltage window, and a singular matrix;
+   - the sweep, through `validate_dgs_parameters`: a singular matrix, and at
+     least one point within the channel limits (±210 V, the uVoltDAQ's ±10 V,
+     each gate's voltage window). As with Begin, points beyond those limits are
+     skipped, and the queue's time estimate leaves them out too;
    - voltage-source mode, and a connected uVoltDAQ for DAC gates;
    - the V1/V2 outputs the entry was made with;
    - that every value fits its field exactly. A spin box would silently turn a

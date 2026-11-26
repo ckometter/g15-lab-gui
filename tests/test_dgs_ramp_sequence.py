@@ -64,18 +64,32 @@ class DgsRampSequenceTests(unittest.TestCase):
         self.station.camera.num_frames.assert_not_called()
         self.acquisition.assert_not_called()
 
-    def test_inverse_transform_corner_exceeding_physical_limit_rejected_before_writes(self):
-        # The inverse map doubles CH1 beyond the instrument range.
+    def test_points_whose_inverse_transform_exceeds_the_smu_range_are_skipped(self):
+        # The inverse map doubles CH1: above c1 = 105 V it would exceed the 210 V range.
         self.params.update(a=.5, c1_start=0., c1_end=GATE_MAX_ABS_VOLTAGE_V, c1_pts=11,
                            c2_start=-1., c2_end=1., c2_pts=3)
-        with self.assertRaisesRegex(ValueError, str(GATE_MAX_ABS_VOLTAGE_V)):
+        self.assertEqual(dgs.validate_dgs_parameters(self.params).points, 6 * 3)  # c1 = 0, 21, ..., 105 V
+        for position in (False, True):
+            with self.subTest(position=position):
+                self.station.smu.ch1.set_r.volt.reset_mock()
+                worker = self.worker(position)
+                worker.run() if position else worker._do_run()
+                self.assertEqual(worker.failure if position else worker.errors, '' if position else [])
+                self.assertEqual(len(worker.points), 18)
+                targets = [call.args[0] for call in self.station.smu.ch1.set_r.volt.call_args_list]
+                self.assertAlmostEqual(max(targets), GATE_MAX_ABS_VOLTAGE_V)
+
+    def test_a_grid_entirely_beyond_the_smu_range_is_rejected_before_writes(self):
+        self.params.update(a=.5, c1_start=110., c1_end=GATE_MAX_ABS_VOLTAGE_V, c1_pts=11,
+                           c2_start=-1., c2_end=1., c2_pts=3)
+        with self.assertRaisesRegex(ValueError, f'channel 1 -{GATE_MAX_ABS_VOLTAGE_V} to \\+{GATE_MAX_ABS_VOLTAGE_V} V'):
             dgs.validate_dgs_parameters(self.params)
         for position in (False, True):
             with self.subTest(position=position):
                 worker = self.worker(position)
                 worker.run() if position else worker._do_run()
                 message = worker.failure if position else ' '.join(worker.errors)
-                self.assertIn(str(GATE_MAX_ABS_VOLTAGE_V), message)
+                self.assertIn('No point of this sweep is within the channel limits', message)
                 self.assert_no_measurement_writes()
                 self.assertEqual(worker.points, [])
 

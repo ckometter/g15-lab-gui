@@ -854,7 +854,7 @@ class DashboardWorkflowTests(unittest.TestCase):
     def limit_values(self, window):
         return tuple(tuple(box.value() for box in window.gate_limit_boxes[axis]) for axis in (1, 2))
 
-    def test_gate_limits_block_a_matrix_sweep_outside_them_and_are_saved(self):
+    def test_gate_limits_skip_matrix_points_outside_them_and_are_saved(self):
         window = self.gate_sweep((3, 3))
         self.assertEqual(self.limit_values(window), ((-1, 1), (-1, 1)))  # Default until set.
         # VG1 = ch1 + ch2 and VG2 = ch1 - ch2: ch1 = (VG1 + VG2) / 2 runs from 0 to +0.4 V and
@@ -863,41 +863,46 @@ class DashboardWorkflowTests(unittest.TestCase):
             getattr(window, name).setValue(value)
         for axis in (1, 2):
             getattr(window, f"c{axis}_end").setValue(0.4)
+        # Until 26 Nov 2026 a point beyond a limit disabled the sweep; now only that point is skipped.
         self.set_gate_limits(window, (-210, 0.3), (-210, 210))
         window.on_sweep_range_changed()
-        self.assertIn("Sweep disabled: Channel 1 would reach +0.4 V, above its highest allowed +0.3 V",
+        self.assertIn("ch1: +0.000 to +0.300 V, ch2: -0.200 to +0.200 V · 8 of 9 points within the limits; 1 skipped",
                       window.det_label.text())
-        self.assertFalse(window.begin_btn.isEnabled())
-        window.begin_sweep()
-        self.assertFalse(window.is_running)
-        self.errors.assert_called_once()
-        self.assertIn("Channel 1 would reach +0.4 V", self.errors.call_args.args[2])
-        self.assertEqual((self.station.smu.ch1.volt(), self.station.smu.ch2.volt()), (0.0, 0.0))
+        self.assertTrue(window.begin_btn.isEnabled())
         # The negative side has its own limit.
         self.set_gate_limits(window, (-210, 0.4), (-0.1, 210))
-        self.assertIn("Sweep disabled: Channel 2 would reach -0.2 V, below its lowest allowed -0.1 V",
-                      window.det_label.text())
-        self.assertFalse(window.begin_btn.isEnabled())
-        # Inside both windows the panel shows each channel's range, and the sweep runs.
+        self.assertIn("ch2: -0.100 to +0.200 V · 8 of 9 points within the limits", window.det_label.text())
+        # Inside both windows every point is measured.
         self.set_gate_limits(window, (-210, 0.4), (-0.2, 210))
         self.assertIn("ch1: +0.000 to +0.400 V, ch2: -0.200 to +0.200 V", window.det_label.text())
-        self.assertTrue(window.begin_btn.isEnabled())
+        self.assertNotIn("skipped", window.det_label.text())
+        # A sweep with ch1 at most +0.3 V measures all but VG1 = VG2 = 0.4 V (ch1 = +0.4 V).
+        self.set_gate_limits(window, (-210, 0.3), (-210, 210))
         window.begin_sweep()
         self.assertFalse(any(box.isEnabled() for box in window.gate_limit_boxes[1]))
         self.wait_for(lambda: not window.is_running, timeout=10)
-        self.assertTrue(np.all(window.data_measured_mask))
+        expected = np.ones((3, 3), dtype=bool)
+        expected[2, 2] = False
+        np.testing.assert_array_equal(window.data_measured_mask, expected)
         self.assertTrue(all(box.isEnabled() for box in window.gate_limit_boxes[1]))
         stored = json.loads((self.directory / "value_storage").read_text())["dual_gate"]
         self.assertEqual(tuple(stored[key] for key in ("v1_min", "v1_max", "v2_min", "v2_max")),
-                         (-210, 0.4, -0.2, 210))
+                         (-210, 0.3, -210, 210))
         files = list(self.directory.rglob("*gate_sweep*.h5"))
         self.assertEqual(len(files), 1)
         with h5py.File(files[0]) as data:
             self.assertEqual(tuple(data.attrs[f"gate_limit_ch{axis}_{side}_V"]
-                                   for axis in (1, 2) for side in ("min", "max")), (-210, 0.4, -0.2, 210))
-            self.assertLessEqual(np.max(data["v1_grid"][()]), 0.4 + 1e-9)
-            self.assertGreaterEqual(np.min(data["v2_grid"][()]), -0.2 - 1e-9)
-        self.errors.assert_called_once()
+                                   for axis in (1, 2) for side in ("min", "max")), (-210, 0.3, -210, 210))
+            np.testing.assert_array_equal(data["in_limits_mask"][()], expected)
+            np.testing.assert_array_equal(data["measured_mask"][()], expected)
+            # The skipped point holds no data; v1_grid keeps the voltage it would have needed.
+            for name in ("spectra", "raw_intensities", "current_ch1", "current_ch2",
+                         "measured_volt_ch1", "measured_volt_ch2", "measured_b"):
+                self.assertTrue(np.isnan(data[name][2, 2]).all(), name)
+                self.assertTrue(np.isfinite(data[name][()][expected]).all(), name)
+            self.assertLessEqual(np.max(data["measured_volt_ch1"][()][expected]), 0.3 + 1e-9)
+            self.assertAlmostEqual(data["v1_grid"][2, 2], 0.4)
+        self.errors.assert_not_called()
         # The saved limits come back after a reload; an unusable side gets the default (-1 V / +1 V).
         self.set_gate_limits(window, (-5, 5), (-5, 5))
         (self.directory / "value_storage").write_text(json.dumps({"dual_gate": {

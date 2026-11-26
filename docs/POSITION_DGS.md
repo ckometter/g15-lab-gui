@@ -104,12 +104,13 @@ the complete suggested filename. Ordinary DGS recovery filenames are unchanged.
 | `spectra` | `[y, x, gate2, gate1, energy]`, sum/average of raw acquisitions |
 | `raw_intensities` | `[y, x, gate2, gate1, acquisition, energy]` |
 | `measured_mask` | `[y, x, gate2, gate1]`; true only after a point was saved |
+| `in_limits_mask` | `[gate2, gate1]`; true for the gate points within the channel limits. The others are skipped at every position and stay NaN (see [GATE_CURRENT_PROTECTION.md](GATE_CURRENT_PROTECTION.md#per-gate-voltage-limits-dual-gate-sweep)) |
 | `current_ch1`, `current_ch2`, `measured_volt_ch1`, `measured_volt_ch2`, `measured_b` | `[y, x, gate2, gate1]` |
 | `x_voltages`, `y_voltages` | Requested scanner coordinates in volts |
 | `position_readback_V` | `[y, x, axis]`; X/Y offsets read before each DGS |
 | `c1_coords`, `c2_coords`, `v1_grid`, `v2_grid` | Virtual gates and corresponding physical gate voltages |
 | `energy_axis`, `wavelength_axis` | Matching calibrated pixel coordinates, sorted by increasing energy |
-| `position_complete` | `[y, x]`; every gate point acquired at that position |
+| `position_complete` | `[y, x]`; every gate point within the limits acquired at that position |
 | `position_signal` | `[y, x]`; mean integrated raw signal across measured gates |
 
 Datasets have labelled HDF5 dimensions and units. Unmeasured floating-point

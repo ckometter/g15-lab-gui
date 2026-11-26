@@ -42,6 +42,8 @@ from sweep_timing import (MIN_POINTS_TO_STORE, PHASE_FIELDS, STORAGE_KEY, TIMING
                           default_point_overhead, expected_end_text, stored_point_overhead, summary_text,
                           timing_summary)
 from gate_safety import DEFAULT_GATE_LIMITS_V, check_gate_limits, validate_gate_limits
+# transform_c_to_v lives with the sweep plan; other modules still import it from here.
+from gate_sweep_plan import plan_sweep, transform_c_to_v
 
 # Setup pyqtgraph themes (Light Theme)
 pg.setConfigOption('background', '#ffffff')
@@ -186,34 +188,6 @@ class ScientificDoubleSpinBox(_OriginalQDoubleSpinBox):
 QtWidgets.QDoubleSpinBox = ScientificDoubleSpinBox
 
 
-def transform_c_to_v(vg1, vg2, a, b, c, d):
-    """
-    Convert virtual gate coordinates (vg1, vg2) to physical channel voltages (ch1, ch2).
-
-    The matrix M is defined by the user as:
-      VG1 = a * ch1 + b * ch2
-      VG2 = c * ch1 + d * ch2
-
-    To sweep at a given (vg1, vg2) we need the inverse:
-      ch1 = ( d * vg1 - b * vg2) / det
-      ch2 = (-c * vg1 + a * vg2) / det
-    where det = a*d - b*c.
-
-    Raises ValueError if the matrix is singular (det ≈ 0).
-    """
-    if not np.isfinite([a, b, c, d]).all():
-        raise ValueError('Gate transformation coefficients must be finite.')
-    det = a * d - b * c
-    if abs(det) < 1e-9:
-        raise ValueError(
-            f"Gate transformation matrix is singular (det={det:.2e}). "
-            "Adjust coefficients so that a·d − b·c ≠ 0."
-        )
-    ch1 = ( d * vg1 - b * vg2) / det
-    ch2 = (-c * vg1 + a * vg2) / det
-    return ch1, ch2
-
-
 def finite_plot_levels(values):
     """Missing saved-data pixels must not produce NaN axes or colour limits."""
     array = np.asarray(values)
@@ -234,18 +208,14 @@ def format_gate_current(curr):
 
 
 def validate_dgs_parameters(params):
-    """Linear transform extrema occur at corners; preflight before any motion.
+    """The sweep's plan: which grid points it measures and in what order (gate_sweep_plan).
 
-    Gates driven by a uVoltDAQ output must also stay within the DAC range, and
-    every gate within its user window (params['gate_limits'], {1: (lowest, highest), 2: ...}).
+    Runs before any motion. Points where a channel would leave its limits (its window in
+    params['gate_limits'], the SMU range, the DAC range for a uVoltDAQ output) are skipped,
+    and only a sweep with no point within the limits is refused. Until 26 Nov 2026 any
+    such point refused the whole sweep.
     """
-    x = [params['c1_start'], params['c1_end'] if params['c1_pts'] > 1 else params['c1_start']]
-    y = [params['c2_start'], params['c2_end'] if params['c2_pts'] > 1 else params['c2_start']]
-    xx, yy = np.meshgrid(x, y)
-    v1, v2 = transform_c_to_v(xx, yy, *(params[k] for k in ('a', 'b', 'c', 'd')))
-    validate_gate_targets(v1, v2)
-    validate_gate_output_targets(v1, v2, normalize_gate_outputs(params.get('gate_outputs')))
-    check_gate_limits(v1, v2, params.get('gate_limits'))
+    return plan_sweep(params)
 
 
 def require_voltage_source_modes(smu):
@@ -515,7 +485,7 @@ class SweepWorker(QtCore.QThread):
 
     def _do_run(self):
         try:
-            validate_dgs_parameters(self.params)
+            plan = validate_dgs_parameters(self.params)
             outputs = normalize_gate_outputs(self.params.get('gate_outputs'))
             if outputs == DEFAULT_GATE_OUTPUTS:
                 smu = self.station.smu
@@ -576,11 +546,10 @@ class SweepWorker(QtCore.QThread):
             except Exception as e:
                 print(f"SweepWorker: Error setting remote num_frames: {e}")
 
-            # Generate sweep coordinate arrays (always full 2D grid)
-            c1_arr = np.linspace(c1_start, c1_end, c1_pts) if c1_pts > 1 else np.array([c1_start])
-            c2_arr = np.linspace(c2_start, c2_end, c2_pts) if c2_pts > 1 else np.array([c2_start])
+            # The full grid; only the plan's points (within the channel limits) are measured.
+            c1_arr, c2_arr = plan.c1, plan.c2
 
-            total_points = len(c1_arr) * len(c2_arr)
+            total_points = plan.points
             point_count = 0
             # A point's time runs from the end of the previous point (the first: from here).
             point_started, paused_before = perf_counter(), self.paused_total()
@@ -594,13 +563,14 @@ class SweepWorker(QtCore.QThread):
                 outer_arr = c1_arr
                 inner_arr = c2_arr
                 is_c2_outer = False
+            # Each row of the plan with its inner indices, in sweep order (serpentine included).
+            rows = {}
+            for i, j in plan.order:
+                outer, inner = (j, i) if is_c2_outer else (i, j)
+                rows.setdefault(outer, []).append(inner)
 
-            for idx_outer, val_outer in enumerate(outer_arr):
-                # Handle serpentine sweeping direction
-                if serpentine and (idx_outer % 2 == 1):
-                    inner_indices = list(range(len(inner_arr) - 1, -1, -1))
-                else:
-                    inner_indices = list(range(len(inner_arr)))
+            for idx_outer, inner_indices in rows.items():
+                val_outer = outer_arr[idx_outer]
 
                 for idx_inner in inner_indices:
                     # Thread pause / stop safety check
@@ -623,7 +593,7 @@ class SweepWorker(QtCore.QThread):
                         j = idx_inner
 
                     # 1. Transform to physical voltages; each must be within its gate limit
-                    #    (all corners were checked before the first write; this is a second check).
+                    #    (the plan holds only such points; this is a second check).
                     v1, v2 = transform_c_to_v(c1, c2, a, b, c, d)
                     check_gate_limits(v1, v2, self.params.get('gate_limits'))
 
@@ -4153,14 +4123,30 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "Gate limit", f"The {what} is refused. {exc}")
             return False
 
+    def sweep_plan_params(self):
+        """The fields gate_sweep_plan needs, as begin_sweep passes them to the sweep."""
+        mode, serpentine = getattr(self, 'sweep_mode_combo', None), getattr(self, 'serpentine_box', None)
+        return {
+            'a': self.coeff_a.value(), 'b': self.coeff_b.value(),
+            'c': self.coeff_c.value(), 'd': self.coeff_d.value(),
+            'c1_start': self.c1_start.value(), 'c1_end': self.c1_end.value(), 'c1_pts': self.c1_pts.value(),
+            'c2_start': self.c2_start.value(), 'c2_end': self.c2_end.value(), 'c2_pts': self.c2_pts.value(),
+            'sweep_mode': mode.currentText() if mode is not None else "Hold C2, sweep C1",
+            'serpentine': bool(serpentine is not None and serpentine.isChecked()),
+            'gate_outputs': dict(getattr(self, 'gate_outputs', None) or DEFAULT_GATE_OUTPUTS),
+            'gate_limits': self.gate_limits(),
+        }
+
     def update_det_label(self):
-        """Show the matrix determinant and the voltage range each gate will cover, and
-        disable Begin when the matrix is singular or a gate would exceed its limit."""
+        """Show the matrix determinant, the voltage range each gate covers and, when part of
+        the grid is beyond a channel limit, how many points are measured. Begin is disabled
+        when the matrix is singular or no point is within the limits."""
         a = self.coeff_a.value()
         b = self.coeff_b.value()
         c = self.coeff_c.value()
         d = self.coeff_d.value()
         det = a * d - b * c
+        partial = False
         try:
             transform_c_to_v(0, 0, a, b, c, d)
             valid = True
@@ -4168,19 +4154,24 @@ class MainWindow(QtWidgets.QMainWindow):
         except ValueError as error:
             valid = False
             text = f"Sweep disabled: {error}"
-        grids = (getattr(self, 'v1_grid', None), getattr(self, 'v2_grid', None))
-        if (valid and not getattr(self, 'plotter_mode', False)
-                and all(grid is not None and np.size(grid) and np.isfinite(grid).all() for grid in grids)):
+        fields = ('c1_start', 'c1_end', 'c1_pts', 'c2_start', 'c2_end', 'c2_pts')
+        if valid and not getattr(self, 'plotter_mode', False) and all(hasattr(self, name) for name in fields):
             try:
-                check_gate_limits(grids[0], grids[1], self.gate_limits())
-                text += " · " + ", ".join(f"ch{axis}: {np.min(grid):+.3f} to {np.max(grid):+.3f} V"
-                                          for axis, grid in zip((1, 2), grids))
+                plan = plan_sweep(self.sweep_plan_params())
             except ValueError as error:
                 valid = False
                 text = f"Sweep disabled: {error}"
+            else:
+                measured = ((1, plan.v1[plan.in_limits]), (2, plan.v2[plan.in_limits]))
+                text += " · " + ", ".join(f"ch{axis}: {values.min():+.3f} to {values.max():+.3f} V"
+                                          for axis, values in measured)
+                if plan.skipped:
+                    partial = True
+                    text += (f" · {plan.points} of {plan.in_limits.size} points within the limits; "
+                             f"{plan.skipped} skipped")
         if hasattr(self, 'det_label'):
             self.det_label.setText(text)
-            color = '#16a34a' if valid else '#dc2626'
+            color = '#b45309' if valid and partial else '#16a34a' if valid else '#dc2626'
             self.det_label.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 11px;")
         can_begin = valid and not getattr(self, 'plotter_mode', False)
         ramp = getattr(self, 'ramp_worker', None)
@@ -4632,14 +4623,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.begin_blocked_reason = None
 
         try:
-            validate_dgs_parameters({
-                'a': self.coeff_a.value(), 'b': self.coeff_b.value(),
-                'c': self.coeff_c.value(), 'd': self.coeff_d.value(),
-                'c1_start': self.c1_start.value(), 'c1_end': self.c1_end.value(), 'c1_pts': self.c1_pts.value(),
-                'c2_start': self.c2_start.value(), 'c2_end': self.c2_end.value(), 'c2_pts': self.c2_pts.value(),
-                'gate_outputs': self.gate_outputs,
-                'gate_limits': self.gate_limits(),
-            })
+            # Which points are measured: those within the channel limits (gate_sweep_plan).
+            self.sweep_plan = validate_dgs_parameters(self.sweep_plan_params())
             if self.ch1_mode.currentText() != 'VOLT' or self.ch2_mode.currentText() != 'VOLT':
                 raise ValueError('Gate sweeps require both DC sources in voltage mode.')
             if any(self.gate_is_dac(axis) for axis in (1, 2)):
@@ -4649,6 +4634,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.status_lbl.setText(f'Sweep blocked: {exc}')
             self.tell_user('critical', 'Gate protection', str(exc))
             return
+        if self.sweep_plan.skipped:
+            print(f"Dual-Gate Sweep: {self.sweep_plan.summary()}")  # also in the application log
         self.reset_slice_levels = True
 
         # Pause the status worker first to avoid any race conditions during monochromator/camera queries
@@ -4728,16 +4715,19 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             num_spectra = 1
 
-        self.data_spectra = np.zeros((c2_pts_actual, c1_pts_actual, num_pixels))
-        self.data_raw_spectra = np.zeros((c2_pts_actual, c1_pts_actual, num_spectra, num_pixels))
-        # A uVoltDAQ gate has no current readback: its currents stay NaN.
-        current_shape = (c2_pts_actual, c1_pts_actual)
-        self.data_current_ch1 = np.full(current_shape, np.nan) if self.gate_is_dac(1) else np.zeros(current_shape)
-        self.data_current_ch2 = np.full(current_shape, np.nan) if self.gate_is_dac(2) else np.zeros(current_shape)
-        self.data_measured_volt_ch1 = np.zeros((c2_pts_actual, c1_pts_actual))
-        self.data_measured_volt_ch2 = np.zeros((c2_pts_actual, c1_pts_actual))
-        self.data_measured_b = np.zeros((c2_pts_actual, c1_pts_actual))
-        self.data_measured_mask = np.zeros((c2_pts_actual, c1_pts_actual), dtype=bool)
+        # A point that is not measured stays NaN: beyond a channel limit (in_limits_mask False)
+        # or not reached when the sweep stops; measured_mask says which were. (Until 26 Nov 2026
+        # they were 0.) A uVoltDAQ gate has no current readback: its currents stay NaN throughout.
+        grid = (c2_pts_actual, c1_pts_actual)
+        self.data_spectra = np.full(grid + (num_pixels,), np.nan)
+        self.data_raw_spectra = np.full(grid + (num_spectra, num_pixels), np.nan)
+        self.data_current_ch1 = np.full(grid, np.nan)
+        self.data_current_ch2 = np.full(grid, np.nan)
+        self.data_measured_volt_ch1 = np.full(grid, np.nan)
+        self.data_measured_volt_ch2 = np.full(grid, np.nan)
+        self.data_measured_b = np.full(grid, np.nan)
+        self.data_measured_mask = np.zeros(grid, dtype=bool)
+        self.data_in_limits_mask = self.sweep_plan.in_limits.copy()
         # How long each step of every point took (sweep_timing); NaN until measured.
         self.data_timing = {name: np.full((c2_pts_actual, c1_pts_actual), np.nan) for name in TIMING_FIELDS}
 
@@ -4850,37 +4840,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 else:
                     prev_v2 = start_value
 
-        v_points = []
-        is_c2_outer = (self.sweep_mode_combo.currentText() == "Hold C2, sweep C1")
-        serpentine = self.serpentine_box.isChecked()
-
-        if is_c2_outer:
-            outer_arr = self.c2_coords
-            inner_arr = self.c1_coords
-        else:
-            outer_arr = self.c1_coords
-            inner_arr = self.c2_coords
-
-        a = self.coeff_a.value()
-        b = self.coeff_b.value()
-        c = self.coeff_c.value()
-        d = self.coeff_d.value()
-
-        for idx_outer, val_outer in enumerate(outer_arr):
-            if serpentine and (idx_outer % 2 == 1):
-                inner_indices = list(range(len(inner_arr) - 1, -1, -1))
-            else:
-                inner_indices = list(range(len(inner_arr)))
-            for idx_inner in inner_indices:
-                val_inner = inner_arr[idx_inner]
-                if is_c2_outer:
-                    c2_val = val_outer
-                    c1_val = val_inner
-                else:
-                    c1_val = val_outer
-                    c2_val = val_inner
-                v1_target, v2_target = transform_c_to_v(c1_val, c2_val, a, b, c, d)
-                v_points.append((v1_target, v2_target))
+        # The gate voltages of the points the sweep measures, in its order.
+        plan = self.sweep_plan
+        v_points = [(plan.v1[j, i], plan.v2[j, i]) for i, j in plan.order]
 
         num_spectra = 1
         storage_path = os.path.join(parent_dir, "value_storage")
@@ -5886,6 +5848,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 if self.data_measured_b is not None and self.data_measured_b.size > 0:
                     f.create_dataset("measured_b", data=self.data_measured_b)
                 f.create_dataset("measured_mask", data=self.data_measured_mask)
+                # True where both channels are within their limits: the points this sweep could
+                # measure. The others were skipped and stay NaN (gate_sweep_plan, since 26 Nov 2026).
+                in_limits = getattr(self, "data_in_limits_mask", None)
+                if in_limits is not None and np.shape(in_limits) == np.shape(self.data_measured_mask):
+                    f.create_dataset("in_limits_mask", data=in_limits)
                 self.write_sweep_timing(f)
                 for axis, (lowest, highest) in (getattr(self, "measurement_gate_limits", None) or {}).items():
                     f.attrs[f"gate_limit_ch{axis}_min_V"] = lowest

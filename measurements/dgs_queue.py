@@ -205,23 +205,18 @@ def _axis_values(settings, key):
     return np.linspace(start, float(settings[f"{key}_end"]), points) if points > 1 else np.array([start])
 
 
-def sweep_targets(settings):
-    """The physical (V1, V2) of every point, in the order the sweep worker visits them."""
-    c1, c2 = _axis_values(settings, "c1"), _axis_values(settings, "c2")
-    hold_c2 = settings["sweep_mode"] == "Hold C2, sweep C1"
-    outer, inner = (c2, c1) if hold_c2 else (c1, c2)
-    index = np.tile(np.arange(len(inner)), (len(outer), 1))
-    if settings.get("serpentine"):
-        index[1::2] = index[1::2, ::-1]
-    inner_values, outer_values = inner[index].ravel(), np.repeat(outer, len(inner))
-    c1_values, c2_values = (inner_values, outer_values) if hold_c2 else (outer_values, inner_values)
-    v1, v2 = dgs.transform_c_to_v(c1_values, c2_values, *(float(settings[f"coeff_{key}"]) for key in "abcd"))
-    return np.column_stack((np.broadcast_to(v1, c1_values.shape), np.broadcast_to(v2, c1_values.shape)))
+def sweep_targets(settings, gate_limits=None):
+    """The physical (V1, V2) of every point the sweep measures, in the order the sweep worker
+    visits them. Points beyond a channel limit are skipped, as in the sweep (gate_sweep_plan)."""
+    params = sweep_parameters(settings, normalize_gate_outputs(settings.get("gate_outputs")), gate_limits)
+    params.update(sweep_mode=settings["sweep_mode"], serpentine=bool(settings.get("serpentine")))
+    plan = dgs.plan_sweep(params)
+    return np.array([(plan.v1[j, i], plan.v2[j, i]) for i, j in plan.order], dtype=float)
 
 
-def entry_estimate(settings, start, rates, *, frames, overhead, end_ramp=False):
+def entry_estimate(settings, start, rates, *, frames, overhead, end_ramp=False, gate_limits=None):
     """(seconds, (V1, V2) afterwards): the Expected End model of sweep_timing, plus the end ramp."""
-    targets = sweep_targets(settings)
+    targets = sweep_targets(settings, gate_limits)
     estimate = SweepEstimate(targets, start, rates, exposure=float(settings["exposure_time"]),
                              frames=frames, settling=float(settings["settling_time"]), overhead=overhead)
     seconds = estimate.total()
@@ -308,7 +303,8 @@ class DualGateQueueAdapter(QueueAdapter):
             stored = stored_point_overhead(os.path.join(root, "value_storage"))
             overhead = default_point_overhead(frames) if stored is None else stored
             rates = (float(self.window.ch1_ramp_rate.value()), float(self.window.ch2_ramp_rate.value()))
-            return entry_estimate(settings, start, rates, frames=frames, overhead=overhead, end_ramp=end_ramp)
+            return entry_estimate(settings, start, rates, frames=frames, overhead=overhead, end_ramp=end_ramp,
+                                  gate_limits=self.window.gate_limits())
         except Exception:
             return None, start
 
