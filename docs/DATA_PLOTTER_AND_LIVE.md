@@ -16,8 +16,9 @@ window. Several Data plotters can be open at once, and closing the dashboard
 does not close them. Started from the dashboard, it has no console; its output
 goes to `g15_data_plotter.log` in the Windows temporary folder (`%TEMP%`).
 
-Choose Browse folder or Open file, or double-click an HDF5 file in the
-browser (Enter opens the selected file). Its contents select the matching tab,
+It starts in the Measurement setup's data folder. Choose Browse folder or Open
+file, or double-click an HDF5 file in the browser (Enter opens the selected
+file). The info line names the sample of files that record one. Its contents select the matching tab,
 which shows it with that tab's own plots and analysis controls (Signal,
 Signal - Background, contrast, regions, slices, cuts); the acquisition controls
 are hidden. A file chosen while another one loads opens next. Invalid files

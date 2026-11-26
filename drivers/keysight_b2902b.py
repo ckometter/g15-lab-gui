@@ -4,6 +4,7 @@ from qcodes.instrument import VisaInstrument, Instrument
 from qcodes.instrument import InstrumentChannel
 from qcodes.validators import Numbers
 
+import channel_limits
 from gate_safety import (
     DEFAULT_GATE_RAMP_RATE_V_PER_S,
     GATE_CURRENT_COMPLIANCE_A,
@@ -44,7 +45,10 @@ class B2902BChannel(InstrumentChannel):
         self._ramp_lock = threading.RLock()
         self.current_compliance_target = GATE_CURRENT_COMPLIANCE_A
         self.set_r = RampedSet(self)
-        
+        # This output in the channel limits of the Measurement setup (channel_limits.py).
+        self.output_key = f'smu:{channel_num}'
+        channel_limits.register_output(self.output_key, self, B2902BChannel._read_setpoint)
+
         if self.simulated:
             self._volt = 0.0
             self._curr = 0.0
@@ -187,6 +191,11 @@ class B2902BChannel(InstrumentChannel):
     def _set_volt(self, val):
         self._ramp_parameter('volt', val)
 
+    @staticmethod
+    def _read_setpoint(channel):
+        """The voltage setpoint, for the channel limits' difference checks."""
+        return channel._volt if channel.simulated else float(channel.volt())
+
     def _check_ramp_cancelled(self):
         if self.ramp_stop_requested:
             raise GateRampCancelled(f'Channel {self.channel_num}: ramp stopped at its last setpoint.')
@@ -222,6 +231,9 @@ class B2902BChannel(InstrumentChannel):
                 initial = float(param())
                 if parameter_name == 'volt':
                     validate_gate_voltage(initial, self.channel_num)
+                    # The channel limits refuse the target before the first step, too.
+                    channel_limits.note_setpoint(self.output_key, initial)
+                    channel_limits.check_write(self.output_key, target, present=initial)
                 elif not math.isfinite(initial) or abs(initial) > GATE_CURRENT_COMPLIANCE_A:
                     raise RuntimeError('Actual source current is outside the code-only limit.')
                 self.enforce_current_compliance()
@@ -264,12 +276,15 @@ class B2902BChannel(InstrumentChannel):
                 self.ramping = False
 
     def _write_voltage_step(self, value):
-        # This private primitive is only used after the ramp's compliance check.
+        # This private primitive is only used after the ramp's compliance check. Every
+        # voltage write passes here, so every one is checked against the channel limits.
         validate_gate_voltage(value, self.channel_num)
+        channel_limits.check_write(self.output_key, value)
         if self.simulated:
             self._volt = value
         else:
             self.write(f':SOUR{self.channel_num}:VOLT {value:.12e}')
+        channel_limits.note_setpoint(self.output_key, value)
 
     def _set_curr(self, val):
         if not math.isfinite(val) or abs(val) > GATE_CURRENT_COMPLIANCE_A:
@@ -370,16 +385,23 @@ class B2902BChannel(InstrumentChannel):
             self.write(f':SENS{self.channel_num}:VOLT:PROT {val:.12e}')
 
     def enforce_voltage_compliance(self):
-        """Current sourcing must not bypass the physical gate-voltage cap."""
+        """Current sourcing must not bypass the physical gate-voltage cap, nor the channel
+        limits: the voltage compliance then keeps the output within +/-cap, which fits its
+        window and its difference limits (channel_limits.voltage_compliance_cap)."""
+        cap = channel_limits.voltage_compliance_cap(self.output_key)
+        limit = GATE_MAX_ABS_VOLTAGE_V if cap is None else min(GATE_MAX_ABS_VOLTAGE_V, cap)
+        if limit <= 0:
+            raise RuntimeError(f'Channel {self.channel_num}: its channel limits do not leave room on both sides '
+                               'of 0 V, so it cannot source current. Operation blocked.')
         with self.parent._lock:
             actual = float(self.volt_limit())
-            if math.isfinite(actual) and 0 < actual <= GATE_MAX_ABS_VOLTAGE_V:
+            if math.isfinite(actual) and 0 < actual <= limit:
                 return
-            self.volt_limit(GATE_MAX_ABS_VOLTAGE_V)
+            self.volt_limit(limit)
             actual = float(self.volt_limit())
-            if not math.isfinite(actual) or not 0 < actual <= GATE_MAX_ABS_VOLTAGE_V:
+            if not math.isfinite(actual) or not 0 < actual <= limit + 1e-9:
                 raise RuntimeError(f'Channel {self.channel_num}: voltage compliance not '
-                                   f'confirmed below {GATE_MAX_ABS_VOLTAGE_V:g} V. Operation blocked.')
+                                   f'confirmed below {limit:g} V. Operation blocked.')
 
     def _get_ramp_rate(self):
         import os

@@ -28,7 +28,10 @@ if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
 from station_setup import initialize_station
+import channel_limits as cl
+import measurement_setup
 from gate_safety import GateRampCancelled, validate_gate_voltage, validate_gate_targets
+from measurements.queue_hooks import QueueRunHooks
 from measurement_acquisition import acquire_sweep_spectrum
 from measurement_data_paths import dated_measurement_filename, dated_measurement_path
 from measurement_data_paths import measurement_data_dir, measurement_start_text, new_measurement_start, measurement_device_modes
@@ -205,6 +208,31 @@ class BVSweepWorker(QtCore.QThread):
         if channel.ramp_stop_requested or not self.check_pause_and_stop():
             raise GateRampCancelled('B/V gate ramp cancelled.')
 
+    def channel_limits(self):
+        """The Measurement setup's limits this run started with (only the instrument ranges
+        without a setup)."""
+        limits = self.params.get('channel_limits')
+        return limits if limits is not None else measurement_setup.limits()
+
+    def fixed_setpoints(self):
+        """The voltages of the outputs this sweep does not drive (for difference limits)."""
+        return {output: value for output, value in (self.params.get('fixed_setpoints') or {}).items()
+                if output not in ('smu:1', 'smu:2')}
+
+    def ramp_gates(self, v1, v2):
+        """Keysight CH1 to v1 and CH2 to v2: CH1 first, as always, unless a difference limit
+        between them needs another order or small steps to hold on the way."""
+        smu = self.station.smu
+        limits = self.channel_limits()
+        if not any(set(limit.outputs) == {'smu:1', 'smu:2'} for limit in limits.differences):
+            self.ramp_gate(smu.ch1, v1)
+            self.ramp_gate(smu.ch2, v2)
+            return
+        start = {'smu:1': float(smu.ch1.volt()), 'smu:2': float(smu.ch2.volt())}
+        for output, value in cl.plan_moves(limits, start, {'smu:1': v1, 'smu:2': v2},
+                                           fixed=self.fixed_setpoints(), order=['smu:1', 'smu:2']):
+            self.ramp_gate(smu.ch1 if output == 'smu:1' else smu.ch2, value)
+
     def run(self):
         smu = getattr(self.station, "smu", None)
         try:
@@ -245,7 +273,11 @@ class BVSweepWorker(QtCore.QThread):
             # Preflight the COMPLETE control-variable path before changing
             # gates, magnet, rotators or camera, including later sweep points.
             v_arr = np.linspace(v_start, v_end, v_pts) if v_pts > 1 else np.array([v_start])
-            validate_gate_targets(*control_to_gate_voltages(v_arr, ch1_coefficient, ch2_coefficient))
+            v1_targets, v2_targets = control_to_gate_voltages(v_arr, ch1_coefficient, ch2_coefficient)
+            validate_gate_targets(v1_targets, v2_targets)
+            # The Measurement setup's channel limits for every point (and 0 V for the end ramp).
+            self.channel_limits().check({'smu:1': v1_targets, 'smu:2': v2_targets},
+                                        fixed=self.fixed_setpoints(), context='B/V sweep blocked')
             for channel in (smu.ch1, smu.ch2):
                 if channel.source_mode() != 'VOLT':
                     raise RuntimeError('Both SMU channels must be in voltage-source mode for a gate scan.')
@@ -415,10 +447,6 @@ class BVSweepWorker(QtCore.QThread):
                     self.field_updated.emit(magnet.output_field())
                 return True
 
-            def _ramp_smu(chan, target):
-                """Ramp SMU channel using driver's software ramp."""
-                self.ramp_gate(chan, target)
-
             def _cleanup_on_abort():
                 """Hold gate setpoints on Stop; keep existing magnet cleanup."""
                 magnet.hold()
@@ -514,10 +542,9 @@ class BVSweepWorker(QtCore.QThread):
                     # 2. Solve the recorded control equation for both channels.
                     v1, v2 = control_to_gate_voltages(voltage, ch1_coefficient, ch2_coefficient)
 
-                    # Ramp physical voltages
+                    # Ramp physical voltages (CH1, then CH2, unless a difference limit needs otherwise)
                     self.voltage_updated.emit(v1, v2)
-                    self.ramp_gate(smu.ch1, v1)
-                    self.ramp_gate(smu.ch2, v2)
+                    self.ramp_gates(v1, v2)
 
                     # 3. Wait settling time
                     if settling_time > 0:
@@ -603,8 +630,7 @@ class BVSweepWorker(QtCore.QThread):
 
             # Ramp back to zero or ground if configured at normal completion
             if end_ramp_ground:
-                _ramp_smu(smu.ch1, 0.0)
-                _ramp_smu(smu.ch2, 0.0)
+                self.ramp_gates(0.0, 0.0)
                 smu.ch1.output(False)
                 smu.ch2.output(False)
             try:
@@ -878,7 +904,11 @@ class ViewControlPopup(QtWidgets.QFrame):
             self.grid_layout.addWidget(self.btn_grid_B, 0, 1)
             self.grid_layout.addWidget(self.btn_grid_D, 1, 1)
 
-class BVSweepWindow(QtWidgets.QMainWindow):
+class BVSweepWindow(QtWidgets.QMainWindow, QueueRunHooks):
+    # After a run that Begin started: "finished", "error" or "stopped", and a message (queue_hooks.py).
+    run_ended = QtCore.pyqtSignal(str, str)
+    queue_title = "B/V Sweep"
+
     def __init__(self, station, embed=False):
         super().__init__()
         self.station = station
@@ -1284,6 +1314,10 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         self.control_mapping_status = QtWidgets.QLabel()
         self.control_mapping_status.setWordWrap(True)
         grid.addWidget(self.control_mapping_status, 5, 0, 1, 2)
+        # Keysight CH1 and CH2 stay within the Measurement setup's limits (set only there).
+        from measurements.setup_window import LimitsLine
+        self.limits_line = LimitsLine(lambda: ('smu:1', 'smu:2'))
+        grid.addWidget(self.limits_line, 6, 0, 1, 2)
 
         layout.addWidget(sec)
 
@@ -2224,15 +2258,23 @@ class BVSweepWindow(QtWidgets.QMainWindow):
 
         if self.is_running: return
 
-        # Reject undefined or out-of-range gate paths before contacting devices.
+        # Reject undefined or out-of-range gate paths before contacting devices: the SMU's
+        # range and the Measurement setup's channel limits (with the other outputs where they are).
         try:
             values = np.linspace(self.v_start.value(), self.v_end.value(), self.v_pts.value())
-            validate_gate_targets(*control_to_gate_voltages(
-                values, self.control_coeff_ch1.value(), self.control_coeff_ch2.value()))
+            v1_targets, v2_targets = control_to_gate_voltages(
+                values, self.control_coeff_ch1.value(), self.control_coeff_ch2.value())
+            validate_gate_targets(v1_targets, v2_targets)
+            self.run_channel_limits = measurement_setup.limits()
+            self.run_fixed_setpoints = cl.known_setpoints(read=True)
+            self.run_channel_limits.check({'smu:1': v1_targets, 'smu:2': v2_targets},
+                                          fixed=self.run_fixed_setpoints)
+            measurement_setup.require_confirmed(('smu:1', 'smu:2'))
             self.update_coordinates_from_ui()
-        except ValueError as error:
-            QtWidgets.QMessageBox.warning(self, 'Invalid control variable sweep', str(error))
+        except (ValueError, RuntimeError) as error:
+            self.refuse_begin('Invalid control variable sweep', str(error))
             return
+        self.measurement_setup_snapshot = measurement_setup.snapshot()
         self.measurement_control = {
             'control_coeff_ch1': self.control_coeff_ch1.value(),
             'control_coeff_ch2': self.control_coeff_ch2.value(),
@@ -2325,6 +2367,7 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         self.reset_plot_scaling(reset_spectrum=True)
         self.set_inputs_enabled(False)
         self.is_running = True
+        self.open_queue_run()
         self.is_paused = False
 
         self.btn_begin.setEnabled(False)
@@ -2481,6 +2524,8 @@ class BVSweepWindow(QtWidgets.QMainWindow):
             'end_ramp_ground': self.end_ramp_ground.isChecked(),
             'num_pixels': num_pixels,
             'wl_axis': wavelengths,
+            'channel_limits': self.run_channel_limits,
+            'fixed_setpoints': self.run_fixed_setpoints,
         }
 
         params["num_spectra"] = self.data_raw_spectra.shape[2]
@@ -2666,6 +2711,7 @@ class BVSweepWindow(QtWidgets.QMainWindow):
             self.progress_bar.setValue(0)
             self.lbl_expected_end.setText("Expected End: --:--:--")
             self.was_aborted = False
+            self.report_run_end("stopped", "Stopped with Reset.")
             return
 
         if getattr(self, "had_error", False):
@@ -2682,7 +2728,8 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         self.set_inputs_enabled(True)
         self.lbl_status.setText("Status: Sweep Finished (Ready to Save)")
         self.station.live_status_paused = False
-        QtWidgets.QMessageBox.information(self, "Sweep Complete", "Magnetic Field vs Voltage sweep finished successfully!")
+        self.tell_user("information", "Sweep Complete", "Magnetic Field vs Voltage sweep finished successfully!")
+        self.report_run_end("finished")
 
     def on_sweep_error(self, err):
         if getattr(self, "was_aborted", False):
@@ -2703,7 +2750,8 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         self.set_inputs_enabled(True)
         self.lbl_status.setText("Status: Error occurred")
         self.station.live_status_paused = False
-        QtWidgets.QMessageBox.critical(self, "Sweep Error", f"Measurement aborted due to error:\n{err}")
+        self.tell_user("critical", "Sweep Error", f"Measurement aborted due to error:\n{err}")
+        self.report_run_end("error", str(err))
 
     def prompt_save_on_interrupt(self):
         if not np.any(self.data_measured_mask):
@@ -2819,6 +2867,11 @@ class BVSweepWindow(QtWidgets.QMainWindow):
                 f.attrs["measurement_started_at"] = measurement_start_text(
                     getattr(self, "measurement_started_at", None)
                 )
+                # The sample name and every channel limit of the run (Measurement setup), and
+                # for a queued run its record, entry number and note (docs/MEASUREMENT_QUEUE.md).
+                setup = getattr(self, "measurement_setup_snapshot", None) or measurement_setup.snapshot()
+                for key, value in {**setup.file_attributes(), **self.queue_attributes()}.items():
+                    f.attrs[key] = value
 
                 # Duplicate value_storage handling removed; full value_storage already stored as attribute above.
                 self.lbl_status.setText(f"Status: Saved {os.path.basename(filename)}")
@@ -2849,6 +2902,7 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         try:
             self.save_sweep_data(file_path=file_path)
             self._autosaved_this_run = True
+            self.last_autosave_path = file_path
         except Exception as e:
             print(f"Auto-save trigger failed: {e}")
 

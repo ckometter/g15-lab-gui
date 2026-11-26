@@ -195,8 +195,11 @@ class PositionDGSWindow(MainWindow):
             if self.is_paused: self.pause_sweep()
             return
         dashboard = getattr(self, 'dashboard', None)
-        if (self.ramp_worker and self.ramp_worker.isRunning()) or (dashboard and dashboard.measurement_active()):
-            QtWidgets.QMessageBox.warning(self, 'Device busy', 'Finish the active measurement or movement before starting a position scan.')
+        # A queued scan: the running queue counts as a measurement, so it is not asked about.
+        others = dashboard is not None and self.queued_run is None and dashboard.measurement_active()
+        if (self.ramp_worker and self.ramp_worker.isRunning()) or others:
+            self.begin_blocked_reason = 'Finish the active measurement or movement before starting a position scan.'
+            self.tell_user('warning', 'Device busy', self.begin_blocked_reason)
             return
         try:
             if not self._scan_origin_loaded:
@@ -223,7 +226,8 @@ class PositionDGSWindow(MainWindow):
             self.begin_btn.setEnabled(True)
             self.pause_btn.setEnabled(False)
             self.status_lbl.setText(f'Scan blocked: {exc}')
-            QtWidgets.QMessageBox.critical(self, 'Position scan blocked', str(exc))
+            self.begin_blocked_reason = str(exc)
+            self.tell_user('critical', 'Position scan blocked', str(exc))
 
     def create_sweep_worker(self, params):
         scan = self._pending_scan
@@ -246,6 +250,10 @@ class PositionDGSWindow(MainWindow):
             'gate_settling_s': params['settling_time'],
             'scanner_move_rate_V_s': scan['move_rate'], 'scanner_return_rate_V_s': scan['return_rate'],
             'position_settling_s': scan['settle'],
+            # The sample name and every channel limit of this run (Measurement setup).
+            **self.measurement_setup_snapshot.file_attributes(),
+            # A queued scan: its record, entry number and note (docs/MEASUREMENT_QUEUE.md).
+            **{f"queue_{key}": value for key, value in (self.queued_run or {}).items()},
         }
         storage = Path(parent_dir) / 'value_storage'
         if storage.exists(): metadata['value_storage'] = storage.read_text(encoding='utf-8')
@@ -391,7 +399,11 @@ class PositionDGSWindow(MainWindow):
         self.status_lbl.setToolTip(self.store.path)
         if worker.failure:
             self.status_lbl.setText(f'Position scan error: {worker.failure}. Partial data retained.')
-            QtWidgets.QMessageBox.critical(self, 'Position scan error', worker.failure)
+            self.tell_user('critical', 'Position scan error', worker.failure)
+            self.run_ended.emit('error', worker.failure)
+        else:
+            self.run_ended.emit('finished' if worker.completed else 'stopped',
+                                '' if worker.completed else 'Stopped with Stop scan.')
 
     def trigger_autosave(self, was_interrupted=False):
         if getattr(self, "plotter_mode", False):

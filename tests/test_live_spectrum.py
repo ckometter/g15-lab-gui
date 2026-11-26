@@ -10,9 +10,16 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import json
+
+import h5py
 import numpy as np
 from PyQt6 import QtCore, QtTest, QtWidgets
 from qcodes.station import Station
+
+import channel_limits as cl
+import measurement_setup as ms
+from limits_helpers import use_setup
 from measurements import single_spectra_gui as spectra
 from station_devices import configure_device
 
@@ -52,6 +59,32 @@ class LiveSpectrumTests(unittest.TestCase):
         while not predicate() and time.monotonic() < deadline:
             QtTest.QTest.qWait(10)
         self.assertTrue(predicate())
+
+    def test_every_file_format_records_the_sample_and_the_limits(self):
+        # The setup the spectrum was taken with, even after the setup changed.
+        use_setup(self, {"smu:1": (-2.0, 3.0)}, sample_name="WSe₂ G15")
+        window = self.window
+        window.measurement_setup_snapshot = ms.snapshot()
+        use_setup(self, sample_name="the next sample")
+        window.signal_x, window.signal_y = np.array([700.0, 701.0]), np.array([12.0, 34.0])
+        recorded = cl.ChannelLimits({"smu:1": (-2.0, 3.0)})
+        window.save_data_to_file(str(self.directory / "spectrum.h5"))
+        with h5py.File(self.directory / "spectrum.h5", "r") as f:
+            self.assertEqual(f.attrs["sample_name"], "WSe₂ G15")
+            self.assertEqual(cl.ChannelLimits.from_dict(json.loads(f.attrs["channel_limits_json"])), recorded)
+        window.save_data_to_file(str(self.directory / "spectrum.json"))
+        metadata = json.loads((self.directory / "spectrum.json").read_text())["metadata"]
+        self.assertEqual(metadata["sample_name"], "WSe₂ G15")
+        self.assertEqual(cl.ChannelLimits.from_dict(metadata["channel_limits"]), recorded)
+        for name in ("spectrum.csv", "spectrum.txt"):
+            window.save_data_to_file(str(self.directory / name))
+            lines = (self.directory / name).read_text(errors="replace").splitlines()
+            # A character the default encoding lacks is escaped instead of failing the save.
+            self.assertIn(lines[1], ("# Sample: WSe₂ G15", "# Sample: WSe\\u2082 G15"))
+            self.assertTrue(lines[2].startswith("# Channel limits: "))
+            self.assertEqual(cl.ChannelLimits.from_dict(json.loads(lines[2][len("# Channel limits: "):])), recorded)
+            self.assertEqual(np.loadtxt(self.directory / name, delimiter="," if name.endswith(".csv") else None,
+                                        comments="#").tolist(), [[700.0, 12.0], [701.0, 34.0]])
 
     def test_last_completed_live_frame_remains_and_does_not_autosave(self):
         window = self.window

@@ -59,6 +59,17 @@ from position_dgs import PositionScanStore
 
 
 REPO_DIR = Path(__file__).resolve().parent
+
+
+def default_folder():
+    """The Measurement setup's data folder (read-only), where the dashboard saves files."""
+    try:
+        import measurement_setup
+        return measurement_setup.load_setup(REPO_DIR)[0].folder(REPO_DIR)
+    except Exception:
+        return REPO_DIR / 'data'
+
+
 # One tab per measurement tab of the dashboard that saves files, in the dashboard's order.
 TAB_TITLES = {'spectrum': 'Spectrum', 'dgs': 'Dual-Gate Sweep', 'bv': 'B/V Sweep', 'vector_map': 'Vector Map',
               'scalar_map': 'Scalar Map', 'position_dgs': 'Position DGS', 'capacitance': 'Capacitance',
@@ -460,6 +471,10 @@ def describe(data):
                     f'{np.count_nonzero(counts)} / {counts.size} positions with data')
             if 'status' in data['attrs']:
                 text += f"; recorded status {_text(data['attrs']['status'])}"
+    # Files since 26 Nov 2026 record the Measurement setup's sample name.
+    sample = _text((data.get('attrs') or {}).get('sample_name', '')).strip()
+    if sample:
+        text += f'; sample {sample}'
     if data.get('changing'):
         text += ' (the file changed while it was read)'
     return text
@@ -1084,7 +1099,7 @@ class DataPlotterWindow(QtWidgets.QMainWindow):
         from gui_safety import install_parameter_wheel_guard
         install_parameter_wheel_guard(self)
         self._open_browser()
-        start = Path(start) if start else REPO_DIR / 'data'
+        start = Path(start) if start else default_folder()
         if start.is_file():
             self.set_folder(start.parent)
             QtCore.QTimer.singleShot(0, lambda: self.load_file(start))

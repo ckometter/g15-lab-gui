@@ -3,17 +3,20 @@ import unittest
 
 import numpy as np
 
+import channel_limits as cl
 from gate_sweep_plan import HOLD_C2, channel_window, plan_sweep
 
 IDENTITY = dict(a=1.0, b=0.0, c=0.0, d=1.0)
 # n0 = V1 + V2 and p0 = V1 - V2: with V1 and V2 each within +/-1 V, (n0, p0) fills a diamond.
 N0_P0 = dict(a=1.0, b=1.0, c=1.0, d=-1.0)
+# Every output -1 V to +1 V, as in a new Measurement setup.
+ONE_VOLT = cl.ChannelLimits()
 
 
 def sweep(c1=(-1, 1, 3), c2=(-1, 1, 3), matrix=IDENTITY, **extra):
     params = dict(matrix, c1_start=c1[0], c1_end=c1[1], c1_pts=c1[2],
                   c2_start=c2[0], c2_end=c2[1], c2_pts=c2[2],
-                  sweep_mode=HOLD_C2, serpentine=False, gate_limits={1: (-1.0, 1.0), 2: (-1.0, 1.0)})
+                  sweep_mode=HOLD_C2, serpentine=False, channel_limits=ONE_VOLT)
     params.update(extra)
     return params
 
@@ -68,12 +71,37 @@ class GateSweepPlanTests(unittest.TestCase):
         self.assertEqual(list(plan.order), [(0, 1), (1, 1), (2, 1), (2, 2), (1, 2), (0, 2), (0, 3), (1, 3), (2, 3)])
         self.assertFalse(plan.in_limits[0].any() or plan.in_limits[4].any())
 
-    def test_a_uvoltdaq_output_limits_its_channel_to_the_dac_range(self):
-        params = sweep(c1=(-12, 12, 7), c2=(0, 0, 1), gate_limits={2: (-1.0, 1.0)},
+    def test_a_gate_gets_the_limits_of_the_output_driving_it(self):
+        # Without a Measurement setup only the instrument ranges apply: the DAC's +/-10 V.
+        params = sweep(c1=(-12, 12, 7), c2=(0, 0, 1), channel_limits=cl.ChannelLimits.instrument_ranges(),
                        gate_outputs={1: 'dac:0', 2: 'smu:2'})
         self.assertEqual(channel_window(1, params), (-10.0, 10.0))
         plan = plan_sweep(params)
         self.assertEqual([plan.c1[i] for i, _ in plan.order], [-8.0, -4.0, 0.0, 4.0, 8.0])
+        # The window belongs to the output: DAC0's, whichever gate it drives.
+        limits = cl.ChannelLimits({'dac:0': (-4.0, 8.0)})
+        params.update(channel_limits=limits)
+        self.assertEqual([plan_sweep(params).c1[i] for i, _ in plan_sweep(params).order], [-4.0, 0.0, 4.0, 8.0])
+        params.update(gate_outputs={1: 'smu:1', 2: 'dac:0'})
+        self.assertEqual(channel_window(1, params), (-1.0, 1.0))
+        self.assertEqual(channel_window(2, params), (-4.0, 8.0))
+
+    def test_a_difference_limit_between_the_gates_bounds_the_measured_region(self):
+        # |V1 - V2| <= 1 V cuts the corners of the square grid off: 7 of 9 points remain.
+        limits = cl.ChannelLimits(differences=[('smu:1', 'smu:2', 1.0)])
+        plan = plan_sweep(sweep(channel_limits=limits))
+        self.assertEqual(np.argwhere(~plan.in_limits).tolist(), [[0, 2], [2, 0]])  # (V1, V2) = (+1, -1), (-1, +1)
+        self.assertEqual(plan.points, 7)
+        with self.assertRaisesRegex(ValueError, r'channel 2 -1 to \+1 V; \|CH1 − CH2\| ≤ 1 V\)'):
+            plan_sweep(sweep(c1=(1, 1, 1), c2=(-1, -1, 1), channel_limits=limits))
+
+    def test_an_output_the_sweep_does_not_drive_counts_where_it_is(self):
+        # |CH1 - DAC0| <= 0.5 V with DAC0 at +0.5 V: V1 only from 0 V to +1 V.
+        limits = cl.ChannelLimits(differences=[('smu:1', 'dac:0', 0.5)])
+        plan = plan_sweep(sweep(c2=(0, 0, 1), channel_limits=limits, fixed_setpoints={'dac:0': 0.5}))
+        self.assertEqual([plan.c1[i] for i, _ in plan.order], [0.0, 1.0])
+        # Unknown, it is not limited here; the drivers check it with its actual voltage.
+        self.assertEqual(plan_sweep(sweep(c2=(0, 0, 1), channel_limits=limits)).points, 3)
 
     def test_a_voltage_at_a_limit_up_to_rounding_is_allowed(self):
         self.assertEqual(plan_sweep(sweep(c1=(1 + 5e-10, 0, 1), c2=(0, 0, 1))).points, 1)
@@ -86,8 +114,6 @@ class GateSweepPlanTests(unittest.TestCase):
             plan_sweep(sweep(c1=(2, 3, 2)))
         with self.assertRaisesRegex(ValueError, 'singular'):
             plan_sweep(sweep(matrix=dict(a=1.0, b=1.0, c=1.0, d=1.0)))
-        with self.assertRaisesRegex(ValueError, 'the lowest voltage must be between'):
-            plan_sweep(sweep(gate_limits={1: (0.5, 1.0)}))
 
 
 if __name__ == '__main__':

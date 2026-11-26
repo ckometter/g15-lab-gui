@@ -16,16 +16,16 @@
 - [x] Native Qt shutdown crash reproduced, isolated and fixed while keeping wheel protection active.
 - [x] Optional Dual-Gate end ramp: both gates to 0 V together, only after a complete sweep (off by default).
 - [x] Dual-Gate outputs: Keysight or a uVoltDAQ DAC per gate; DAC gates checked against +/-10 V, currents saved as NaN.
-- [x] Dual-Gate per-gate voltage windows (lowest and highest for ch1 and ch2): checked after the matrix before a sweep and at every point, and for manual setpoints.
-- [x] Transport tab: both lock-ins' input modes are checked against the selected wiring before any electrode moves; whole-map limits as in the Capacitance tab (default top-gate dielectric limit 0.8 V, from the script's station).
-- [x] Measurement queue: Dual-Gate runs one after another through Begin. Every entry is checked before the first run, and the queue never changes outputs, windows, current limits or ramp rates. An error stops the queue and holds the gates ([MEASUREMENT_QUEUE.md](MEASUREMENT_QUEUE.md)).
+- [x] Channel limits in one place, the Measurement setup (lowest and highest per output, optional difference limits; docs/MEASUREMENT_SETUP.md): every tab plans and checks its targets against them, ramps keep difference limits on the way, and the Keysight and uVoltDAQ drivers refuse any step beyond them. Asked when the dashboard opens and after a physical Keysight or uVoltDAQ connects; until then those outputs only move toward 0 V.
+- [x] Transport tab: both lock-ins' input modes are checked against the selected wiring before any electrode moves; whole-map channel limits as in the Capacitance tab.
+- [x] Measurement queue: runs of any measurement tab one after another, each through its tab's Begin. Every entry is checked before the first run with its tab's own checks, and the queue never changes outputs, wiring, channel limits, current limits or ramp rates. An error stops the queue and holds the gates ([MEASUREMENT_QUEUE.md](MEASUREMENT_QUEUE.md)).
 
 ## To do after editing
 
 - [ ] Relaunch the measurement GUI at an idle point; source edits do not update a running process.
 - [ ] Check physical device/readback status before connecting a sample or measuring.
 - [ ] Check that each gate is wired to its selected Dual-Gate **Output** before measuring with the uVoltDAQ.
-- [ ] Set the Dual-Gate voltage windows (**ch1/ch2 allowed from … to …**) for the device before sweeping with a matrix (default: -1 V to +1 V, which blocks larger sweeps and setpoints until widened).
+- [ ] Check the Measurement setup's limits for the device the first time the dashboard opens after the update: they start from the tabs' old settings, -1 V to +1 V where no tab had one (for example Keysight CH1 and CH2 if Dual-Gate drove DACs).
 - [ ] Before the first Transport run: connect `lockin2` (SR830 at `GPIB0::10::INSTR`) in the Device Manager, set the Transport tab's gate limits for the device, and compare one live R4 reading with the qcodes-qpg script.
 - [ ] Review `GATE_COORDINATE_PROPOSAL.md` before implementing a new coordinate convention.
 - [ ] Before the first overnight queue, run a queue of two small sweeps at safe voltages. Then check its record in `data/<date>/queue/` and its files in `data/<date>/`.
@@ -70,9 +70,10 @@ was restarted or updated on its host PC.
   disconnect or ground the sample. The optional Dual-Gate end
   ramp only brings the setpoints to 0 V after a complete sweep; outputs stay on.
 - Other programs and instrument front-panel changes remain outside GUI control.
-- A measurement queue runs unattended for hours with one set of windows, current
-  limits and ramp rates. Between runs, Begin's ramp moves V1 before V2. After an
-  error the gates stay where it happened until someone returns.
+- A measurement queue runs unattended for hours with one set of channel limits,
+  current limits and ramp rates. Between runs, Begin's ramp moves V1 before V2,
+  and the outputs a run does not drive stay where earlier runs left them. After
+  an error the gates stay where it happened until someone returns.
 
 See `GATE_CURRENT_PROTECTION.md` for the exact protections and
 `DATA_PLOTTER_AND_LIVE.md` for operation and performance limits.

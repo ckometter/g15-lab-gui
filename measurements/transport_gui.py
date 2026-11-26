@@ -55,8 +55,8 @@ DEFAULTS = dict(COMMON_DEFAULTS, **{
     "line_settle": 1.0,
     "wiring": dict(DEFAULT_WIRING),
     "dac_ramp_rate": 0.5,
-    # The script's station limits: top gate within +-0.8 V, back gate +-10 V (sample at 0 V).
-    "max_top_sample": 0.8,
+    # The script's station limits (top gate within +-0.8 V, back gate +-10 V, sample at 0 V)
+    # are channel limits now, set in the Measurement setup for the outputs wired to them.
     "current_lockin": "lockin",
     "current_mode": "direct",
     "preamp_sensitivity": 1e-6,

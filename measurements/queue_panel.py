@@ -16,6 +16,9 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 import measurement_queue as mq
 from sweep_timing import clock_text, format_duration
 
+# Tabs whose runs have no ramp of the gates to 0 V at the end (measurements/tab_queues.py).
+NO_END_RAMP = ("vector_map", "scalar_map", "single_spectra")
+
 
 class QueueAdapter(QtCore.QObject):
     """What a measurement tab provides to join the queue.
@@ -113,6 +116,8 @@ class QueueRunner(QtCore.QObject):
         self.last_outcome = None
         self._waiting_since = 0.0
         self._entry_started = 0.0
+        # Opens an entry's tab before it starts (the panel's show_tab); True when it is open.
+        self.show_tab = None
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(100)
         self._timer.timeout.connect(self._start_when_idle)
@@ -182,6 +187,10 @@ class QueueRunner(QtCore.QObject):
 
     def _start_entry(self, entry, adapter):
         number, total = self.number(entry), len(self.entries)
+        # A queue may hold entries of several tabs: each runs on its own tab, shown.
+        if self.show_tab is not None and not self.show_tab(adapter):
+            self._fail(entry, f"The {adapter.title} tab could not be opened.")
+            return
         # Checked before the queue started; again here, as Begin will check again too.
         try:
             problems = adapter.problems(entry.settings)
@@ -329,6 +338,7 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
         self._title = ""
         self._filling = False
         self.runner = QueueRunner(self.adapters, log=log, parent=self)
+        self.runner.show_tab = self.show_tab
         self.runner.changed.connect(self.refresh)
         self.runner.ended.connect(self.on_queue_ended)
         self._build()
@@ -365,7 +375,7 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
 
         edit_row = QtWidgets.QHBoxLayout()
         self.add_btn = _button("Add current tab", self.add_current_tab,
-                               "Add the open tab's settings as a new entry (Dual-Gate Sweep).")
+                               "Add the open measurement tab's settings as a new entry.")
         self.show_btn = _button("Show on tab", self.show_selected,
                                 "Put the selected entry's settings in its tab's fields to look at or edit "
                                 "them. Sends nothing to the instruments.")
@@ -385,8 +395,10 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
         run_row = QtWidgets.QHBoxLayout()
         self.end_ramp_box = QtWidgets.QCheckBox("Ramp gates to 0 V after the last entry")
         self.end_ramp_box.setToolTip(
-            "After the last entry's complete sweep, ramp both gates to 0 V together, as its "
-            "'Ramp gates to 0 V when complete' would. Stops and errors hold the gates.")
+            "After the last entry's complete run, ramp its gates to 0 V with its tab's own end ramp "
+            "(Dual-Gate, Position DGS: 'Ramp gates to 0 V when complete'; B/V Sweep: 'End ramp to "
+            "ground', which also switches the outputs off; Capacitance, Transport: 'Ramp to 0 V when "
+            "complete'). The maps and Single Spectra have none. Stops and errors hold the gates.")
         self.end_ramp_box.setChecked(self.options["ramp_to_zero_after_last"])
         self.end_ramp_box.toggled.connect(self.on_end_ramp_toggled)
         run_row.addWidget(self.end_ramp_box)
@@ -431,12 +443,21 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
             self.table.selectRow(index)
 
     def show_tab(self, adapter):
-        """Open the adapter's tab first: a tab change reloads that tab's fields from value_storage."""
+        """Open the adapter's tab first: a tab change reloads that tab's fields from value_storage.
+        While the queue runs the dashboard disables the other tabs, so the next entry's tab is
+        enabled before it is opened."""
         tabs = getattr(self.dashboard, "tab_widget", None)
         if tabs is None or adapter.tab_index is None:
             return True
         if tabs.currentIndex() != adapter.tab_index:
-            tabs.setCurrentIndex(adapter.tab_index)
+            tabs.setTabEnabled(adapter.tab_index, True)
+            # The dashboard refuses tab changes while a measurement or the queue runs; this one
+            # is the queue's own, between runs.
+            self.dashboard.queue_tab_change = True
+            try:
+                tabs.setCurrentIndex(adapter.tab_index)
+            finally:
+                self.dashboard.queue_tab_change = False
         return tabs.currentIndex() == adapter.tab_index
 
     def busy_elsewhere(self):
@@ -460,18 +481,20 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
         self.refresh_status()
 
     def update_estimates(self, entries=None):
-        """Chain the estimates: each run starts where the previous one leaves the gates."""
+        """Chain the estimates: each run starts where the previous run of its tab leaves the
+        gates (a tab's first run: where they are now)."""
         entries = self.entries if entries is None else entries
         self.estimates = {key: value for key, value in self.estimates.items()
                           if key in {id(entry) for entry in self.entries}}
-        start = None
+        start, previous = None, None
         for number, entry in enumerate(entries, 1):
             adapter = self.adapter_for(entry)
             if adapter is None or self.problems.get(id(entry)):
                 self.estimates[id(entry)] = None
                 continue
-            if start is None:
+            if start is None or adapter is not previous:
                 start = adapter.start_voltages()
+            previous = adapter
             last = number == len(entries) and self.options["ramp_to_zero_after_last"]
             seconds, start = adapter.estimate(entry.settings, start, end_ramp=last)
             self.estimates[id(entry)] = seconds
@@ -483,8 +506,8 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
         if adapter is None:
             QtWidgets.QMessageBox.information(
                 self, "Measurement queue",
-                "Only Dual-Gate Sweep runs can be queued so far. Open that tab, set up the "
-                "sweep and add it from there.")
+                "This tab has no measurement to queue. Open a measurement tab, set it up and "
+                "add it from there.")
             return None
         return self.add_from(adapter)
 
@@ -591,7 +614,9 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
 
     # --- Files ---
     def queue_folder(self):
-        folder = self.data_root() / "data" / "queues"
+        """'queues' in the Measurement setup's data folder."""
+        from measurement_data_paths import data_folder
+        folder = data_folder(self.data_root()) / "queues"
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
@@ -703,10 +728,18 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
             numbers = ", ".join(str(self.entries.index(entry) + 1) for entry in todo)
             when = (f", about {format_duration(seconds)}, ending about "
                     f"{clock_text(time.time() + seconds, time.time())}" if known and seconds else "")
-            after = ("Both gates ramp to 0 V after the last entry." if self.options["ramp_to_zero_after_last"]
-                     else "The gates stay where the last entry leaves them.")
-            text = (f"Run {len(todo)} entr{'y' if len(todo) == 1 else 'ies'} ({numbers}) on the "
-                    f"{adapter.title} tab{when}?\n\nEach run starts as Begin does, with its checks, current "
+            last = self.adapter_for(todo[-1])
+            if not self.options["ramp_to_zero_after_last"]:
+                after = "The gates stay where the last entry leaves them."
+            elif last is not None and last.key in NO_END_RAMP:
+                after = f"The last entry ({last.title}) has no ramp to 0 V: the gates stay where they are."
+            else:
+                after = "Both gates ramp to 0 V after the last entry."
+            titles = list(dict.fromkeys(self.adapter_for(entry).title for entry in todo))
+            where = (f"the {titles[0]} tab" if len(titles) == 1 else
+                     f"the {', '.join(titles[:-1])} and {titles[-1]} tabs")
+            text = (f"Run {len(todo)} entr{'y' if len(todo) == 1 else 'ies'} ({numbers}) on "
+                    f"{where}{when}?\n\nEach run starts as Begin does, with its checks, current "
                     "limits and protected ramps. Between runs the gates move only by Begin's own ramp to "
                     f"the next first point. {after} An error stops the queue and holds the gates.")
             if QtWidgets.QMessageBox.question(self, "Run the queue?", text) != QtWidgets.QMessageBox.StandardButton.Yes:
@@ -864,7 +897,7 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
                 text = f"{count} entr{'y' if count == 1 else 'ies'}" + (
                     f" · about {format_duration(total)}" if total else "")
             else:
-                text = "Empty. Set up a Dual-Gate Sweep and press Add to queue on its tab."
+                text = "Empty. Set up a measurement and press + Add to queue next to its tab's Begin."
             title = "Measurement queue" + (f" · {count}" if count else "")
         if self.status_lbl.text() != text:
             self.status_lbl.setText(text)

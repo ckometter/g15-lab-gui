@@ -59,10 +59,15 @@ Physical or Simulation, then **Connect / Retry**). Checks are readback only.
   Dual-Gate tab (that enable ramps safely) and set their ramp rate there.
   Their verified current compliance applies, and their leakage currents are
   recorded. DAC outputs use the tab's **DAC ramp rate**.
-- **Max |V| electrode**, **Max |Vt − Vs|** and **Max |Vb − Vs|** are checked
-  for every target of the whole sweep, the balance point and the final
-  ramp to 0 V before anything moves. Nothing is clipped; a violation blocks
-  the run and the preview shows why. Defaults are 10 V each.
+- The **channel limits** of the Measurement setup ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md))
+  are checked for every target of the whole sweep, the balance point and the
+  final ramp to 0 V before anything moves: each driven electrode within the
+  window of its output, and every difference limit between two outputs, for
+  example |DAC0 − DAC1| for the top-gate dielectric with the sample on DAC1.
+  The tab shows them, read-only, under the wiring. Nothing is clipped; a
+  violation blocks the run and the preview shows why. Until 26 Nov 2026 the
+  tab had its own **Max |V| electrode**, **Max |Vt − Vs|** and **Max |Vb − Vs|**.
+  An electrode held externally has no output and so no limit here.
 
 ## Coordinates
 
@@ -102,7 +107,9 @@ the complete physical trajectory and the run-time estimate before Start.
 
 All electrodes move together along a straight line in voltage space in steps
 of at most 0.05 V. Sequential ramps can transiently put a large voltage across
-one dielectric; for example (-5, -5) V to (+5, +5) V passes (+5, -5) V.
+one dielectric; for example (-5, -5) V to (+5, +5) V passes (+5, -5) V. Within
+each step the electrodes ramp top, bottom, sample, unless a difference limit
+needs another order to hold in between.
 
 **Interrupt** pauses at the next safe point; after **Resume** the full settle
 time is repeated. **Stop** ends after the current step, keeps the data, autosaves
@@ -183,9 +190,10 @@ The tests use simulated instruments and fake I/O only:
 
 ## Potentially dangerous
 
-- The voltage limits are code/GUI bounds, not a guarantee for a particular
-  sample. Set **Max |V|** and the dielectric limits for your device before
-  measuring; the defaults (10 V) are not sample-specific.
+- The channel limits are only as good as what is entered in the Measurement
+  setup. Set each output's window and the difference limits for your device
+  before measuring; a new setup starts at -1 V to +1 V, which is not
+  sample-specific either.
 - Stop and errors leave the electrodes at their present voltages; nothing is
   grounded automatically.
 - With **Configure AWG at start** checked, Begin and Balance now enable both

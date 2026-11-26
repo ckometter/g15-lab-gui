@@ -213,8 +213,10 @@ def build_sweep_plan(*, mode, fixed, delta, v_fixed, x_start, x_end, x_points,
 
 @dataclass(frozen=True)
 class ElectrodeLimits:
-    """Code/GUI limits applied to every physical target, after the transform.
+    """Limits on the three electrode voltages, for scripts.
 
+    The GUI tabs no longer use this: since 26 Nov 2026 they take the Measurement setup's
+    channel limits per output (channel_limits.py), which the drivers enforce as well.
     The dielectric limits bound the voltage across each gate dielectric
     (|V_top - V_sample| and |V_bottom - V_sample|). All three are convex, so
     straight-line (coordinated) ramps between valid targets stay valid.

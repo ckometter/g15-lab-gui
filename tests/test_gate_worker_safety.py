@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 import numpy as np
 
+import channel_limits as cl
 from gate_safety import GateRampCancelled, GATE_MAX_ABS_VOLTAGE_V
 from measurements import B_V_sweep_gui as bv_module
 from measurements import photoluminescence_map_gui as pl_module
@@ -101,6 +102,55 @@ class GateWorkerSafetyTests(unittest.TestCase):
         worker = bv_module.BVSweepWorker(self.station, params)
         worker.error_occurred.connect(self.errors.append)
         return worker
+
+    def assert_difference_kept(self, limit):
+        """Replay every ramp: |CH1 - CH2| never went beyond the limit in between."""
+        state = {1: 0.0, 2: 0.0}
+        for event in self.events:
+            if event[0] == 'ramp':
+                state[event[1]] = event[2]
+                self.assertLessEqual(abs(state[1] - state[2]), limit + 1e-9, self.events)
+
+    def test_maps_and_bv_refuse_targets_beyond_the_channel_limits_before_any_device_changes(self):
+        # The Measurement setup's limits since 26 Nov 2026; before, only the SMU's +/-210 V.
+        limits = cl.ChannelLimits({'smu:1': (-0.05, 0.05), 'smu:2': (-1, 1)})
+        for module in (pl_module, scalar_module):
+            with self.subTest(module=module.__name__):
+                self.events.clear()
+                self.errors.clear()
+                self.map_worker(module, channel_limits=limits).run()
+                self.assertIn('Map blocked: Keysight CH1 would reach +0.1 V, above its highest allowed +0.05 V',
+                              ' '.join(self.errors))
+                self.assertEqual([event for event in self.events if event[0] in ('ramp', 'acquire')], [])
+        self.events.clear()
+        self.errors.clear()
+        self.bv_worker(channel_limits=limits).run()
+        self.assertIn('B/V sweep blocked: Keysight CH1 would reach +0.1 V', ' '.join(self.errors))
+        self.assertEqual([event for event in self.events if event[0] in ('ramp', 'magnet_rate', 'camera_exposure')], [])
+
+    def test_maps_and_bv_keep_a_difference_limit_on_every_ramp(self):
+        # Both channels move together (CH1 = CH2), 0.1 V per point: whole ramps one after the
+        # other would put them 0.1 V apart, beyond 0.06 V, so the moves come in smaller steps.
+        limits = cl.ChannelLimits({'smu:1': (-1, 1), 'smu:2': (-1, 1)}, differences=[('smu:1', 'smu:2', 0.06)])
+        for module in (pl_module, scalar_module):
+            with self.subTest(module=module.__name__):
+                self.events.clear()
+                self.errors.clear()
+                self.station.smu.ch1.value = self.station.smu.ch2.value = 0.0
+                self.map_worker(module, x_param='Vc1', y_param='B', coeff_a=1.0, coeff_b=0.0, coeff_c=1.0,
+                                coeff_d=0.0, channel_limits=limits).run()
+                self.assertEqual(self.errors, [])
+                self.assertEqual((self.station.smu.ch1.value, self.station.smu.ch2.value), (0.1, 0.1))
+                self.assert_difference_kept(0.06)
+        self.events.clear()
+        self.station.smu.ch1.value = self.station.smu.ch2.value = 0.0
+        # Control = CH1 + CH2 from 0 to 0.2 V: CH1 = CH2 = Control / 2.
+        self.bv_worker(control_coeff_ch1=1, control_coeff_ch2=1, v_end=.2, v_pts=3, end_ramp_ground=True,
+                       channel_limits=limits).run()
+        self.assertEqual(self.errors, [])
+        self.assertEqual((self.station.smu.ch1.value, self.station.smu.ch2.value), (0.0, 0.0))
+        self.assert_difference_kept(0.06)
+        self.assertEqual(len([event for event in self.events if event[0] == 'acquire']), 3)
 
     def test_later_invalid_map_target_blocks_all_movement_and_camera_configuration(self):
         for module in (pl_module, scalar_module):

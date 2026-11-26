@@ -71,7 +71,8 @@ including while paused. The device manager remains available for its safe checks
 ## Files and filenames
 
 Each PSDGS streams to one recovery HDF5 file in the measurement's dated
-`data/YYYY-MM-DD/autosave` folder. **Save Dataset** copies the *entire position
+`YYYY-MM-DD/autosave` folder of the Measurement setup's data folder (`data/` in the
+code folder by default; on a network drive the recovery file stays local). **Save Dataset** copies the *entire position
 scan*, including incomplete positions, to the chosen filename. It does not save
 just the displayed pixel. Data is written one spectrum at a time; the full
 position cube is not held in memory.
@@ -104,7 +105,7 @@ the complete suggested filename. Ordinary DGS recovery filenames are unchanged.
 | `spectra` | `[y, x, gate2, gate1, energy]`, sum/average of raw acquisitions |
 | `raw_intensities` | `[y, x, gate2, gate1, acquisition, energy]` |
 | `measured_mask` | `[y, x, gate2, gate1]`; true only after a point was saved |
-| `in_limits_mask` | `[gate2, gate1]`; true for the gate points within the channel limits. The others are skipped at every position and stay NaN (see [GATE_CURRENT_PROTECTION.md](GATE_CURRENT_PROTECTION.md#per-gate-voltage-limits-dual-gate-sweep)) |
+| `in_limits_mask` | `[gate2, gate1]`; true for the gate points within the channel limits. The others are skipped at every position and stay NaN (see [GATE_CURRENT_PROTECTION.md](GATE_CURRENT_PROTECTION.md#channel-limits-in-gate-sweeps)) |
 | `current_ch1`, `current_ch2`, `measured_volt_ch1`, `measured_volt_ch2`, `measured_b` | `[y, x, gate2, gate1]` |
 | `x_voltages`, `y_voltages` | Requested scanner coordinates in volts |
 | `position_readback_V` | `[y, x, axis]`; X/Y offsets read before each DGS |

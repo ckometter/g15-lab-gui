@@ -2,12 +2,14 @@
 
 Since 26 Nov 2026 a sweep whose grid crosses a channel limit still runs: it measures only
 the points where both channels stay within their limits, row by row, so the measured
-region need not be a rectangle. Before, any such point blocked the whole sweep. A
-channel's limits are its gate window (Lowest / Highest in the GUI), the SMU's
-+/-210 V and, for a uVoltDAQ output, the DAC's +/-10 V: one interval per channel.
-Between two measured points a sweep ramps V1 and then V2, so every intermediate
-voltage lies between two allowed values of the same channel and stays within its
-limits as well.
+region need not be a rectangle. Before, any such point blocked the whole sweep. The
+limits are those of the Measurement setup (channel_limits.py) for the output driving each
+gate, Keysight CH1/CH2 or a uVoltDAQ DAC: its window, within the instrument's range, and
+any difference limit between the two outputs or with an output that stays where it is
+(``fixed_setpoints``). Together they bound a convex region, so each row's allowed points
+are one run of neighbours. Between two measured points a sweep ramps V1 and then V2; with a
+difference limit between them, in the order (and steps) that keep it on the way
+(channel_limits.plan_moves).
 
 Points a sweep does not measure stay NaN in its arrays. ``in_limits_mask`` records which
 points it may visit and ``measured_mask`` which it did.
@@ -16,10 +18,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from dgs_gate_outputs import DAC_RANGE_V, is_dac_output, normalize_gate_outputs
-from gate_safety import GATE_MAX_ABS_VOLTAGE_V, validate_gate_limits
+import measurement_setup
+from dgs_gate_outputs import normalize_gate_outputs
 
-LIMIT_TOLERANCE_V = 1e-9  # rounding in the matrix, as in gate_safety.check_gate_limits
+LIMIT_TOLERANCE_V = 1e-9  # rounding in the matrix, as channel_limits.TOLERANCE_V
 HOLD_C2 = "Hold C2, sweep C1"
 
 
@@ -59,17 +61,16 @@ def sweep_axes(params):
     return axis('c1'), axis('c2')
 
 
+def sweep_limits(params):
+    """The ChannelLimits a sweep uses: params['channel_limits'] (the tab's snapshot of the
+    Measurement setup), else the setup in use (only the instrument ranges without one)."""
+    limits = params.get('channel_limits')
+    return limits if limits is not None else measurement_setup.limits()
+
+
 def channel_window(axis, params):
-    """(lowest, highest) volts for one channel: its gate window, the SMU range and, when
-    a uVoltDAQ output drives it, the DAC range."""
-    lowest, highest = -float(GATE_MAX_ABS_VOLTAGE_V), float(GATE_MAX_ABS_VOLTAGE_V)
-    window = (params.get('gate_limits') or {}).get(axis)
-    if window is not None:
-        low, high = validate_gate_limits(*window, axis)
-        lowest, highest = max(lowest, low), min(highest, high)
-    if is_dac_output(normalize_gate_outputs(params.get('gate_outputs'))[axis]):
-        lowest, highest = max(lowest, -DAC_RANGE_V), min(highest, DAC_RANGE_V)
-    return lowest, highest
+    """(lowest, highest) volts for gate V{axis}: the window of the output driving it."""
+    return sweep_limits(params).window(normalize_gate_outputs(params.get('gate_outputs'))[axis])
 
 
 @dataclass(frozen=True)
@@ -99,20 +100,24 @@ class SweepPlan:
 
 def plan_sweep(params):
     """The points a sweep measures and their order; raises only when none is within the
-    limits (or the matrix is singular, or a gate window is invalid)."""
+    limits (or the matrix is singular, or the gate outputs are invalid)."""
     c1, c2 = sweep_axes(params)
     grid_c1, grid_c2 = np.meshgrid(c1, c2)
     v1, v2 = transform_c_to_v(grid_c1, grid_c2, *(params[key] for key in ('a', 'b', 'c', 'd')))
-    windows = {axis: channel_window(axis, params) for axis in (1, 2)}
-    in_limits = np.ones(v1.shape, dtype=bool)
-    for axis, values in ((1, v1), (2, v2)):
-        lowest, highest = windows[axis]
-        in_limits &= (np.isfinite(values) & (values >= lowest - LIMIT_TOLERANCE_V)
-                      & (values <= highest + LIMIT_TOLERANCE_V))
+    limits = sweep_limits(params)
+    outputs = normalize_gate_outputs(params.get('gate_outputs'))
+    targets = {outputs[1]: v1, outputs[2]: v2}
+    fixed = {output: value for output, value in (params.get('fixed_setpoints') or {}).items()
+             if output not in targets}
+    in_limits = limits.allowed(targets, fixed=fixed)
     if not in_limits.any():
-        allowed = ', '.join(f'channel {axis} {low:+g} to {high:+g} V' for axis, (low, high) in windows.items())
+        allowed = ', '.join(f'channel {axis} {low:+g} to {high:+g} V'
+                            for axis, (low, high) in ((axis, limits.window(outputs[axis])) for axis in (1, 2)))
+        differences = [limit.text() for limit in limits.differences if set(limit.outputs) & set(targets)]
+        if differences:
+            allowed += '; ' + ', '.join(differences)
         raise ValueError(f"No point of this sweep is within the channel limits ({allowed}). "
-                         "Change the sweep range, the matrix or the limits.")
+                         "Change the sweep range, the matrix or the limits (Measurement setup).")
     hold_c2 = params.get('sweep_mode', HOLD_C2) == HOLD_C2
     rows = in_limits if hold_c2 else in_limits.T  # rows[outer, inner]
     order, visited_rows = [], 0

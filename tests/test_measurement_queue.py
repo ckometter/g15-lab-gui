@@ -19,13 +19,16 @@ import numpy as np
 from PyQt6 import QtWidgets, QtTest
 from qcodes.station import Station
 
+import channel_limits as cl
 import measurement_queue as mq
+from limits_helpers import use_setup
 from lab_gui import LabMainWindow
 from measurements import dgs_queue
 from measurements.position_tab import PositionTab
 
 KEYSIGHT = {"1": "smu:1", "2": "smu:2"}
-WINDOWS = {1: (-1.0, 1.0), 2: (-1.0, 1.0)}
+# Every output -1 V to +1 V, as in a new Measurement setup.
+WINDOWS = cl.ChannelLimits()
 
 
 def dgs_settings(**changes):
@@ -41,7 +44,7 @@ def dgs_settings(**changes):
 
 
 def problems(settings, **envelope):
-    envelope = {"gate_outputs": {1: "smu:1", 2: "smu:2"}, "gate_limits": WINDOWS, **envelope}
+    envelope = {"gate_outputs": {1: "smu:1", 2: "smu:2"}, "limits": WINDOWS, **envelope}
     return dgs_queue.entry_problems(settings, **envelope)
 
 
@@ -144,15 +147,16 @@ class DualGateEntryTests(unittest.TestCase):
         matrix = dict(coeff_b=1.0, coeff_c=1.0, coeff_d=-1.0, c1_end=2.0, c2_end=1.0)
         self.assertEqual(problems(dgs_settings(**matrix)), [])
         self.assertIn("No point of this sweep is within the channel limits (channel 1 -1 to +1 V, "
-                      "channel 2 -1 to +1 V). Change the sweep range, the matrix or the limits.",
+                      "channel 2 -1 to +1 V). Change the sweep range, the matrix or the limits "
+                      "(Measurement setup).",
                       problems(dgs_settings(**{**matrix, "c1_start": 3.0, "c1_end": 4.0})))
         self.assertTrue(any("singular" in p for p in problems(dgs_settings(coeff_d=0.0))))
         self.assertTrue(any("channel 1 -210 to +210 V" in p
                             for p in problems(dgs_settings(coeff_a=0.5, c1_start=110.0, c1_end=200.0),
-                                              gate_limits={})))
+                                              limits=cl.ChannelLimits.instrument_ranges())))
         dac = {"gate_outputs": {1: "smu:1", 2: "dac:0"}}
         entry = dgs_settings(gate_outputs={"1": "smu:1", "2": "dac:0"}, c2_start=11.0, c2_end=12.0)
-        found = problems(entry, gate_limits={1: (-1.0, 1.0), 2: (-20.0, 20.0)}, dac_connected=False, **dac)
+        found = problems(entry, limits=cl.ChannelLimits.instrument_ranges(), dac_connected=False, **dac)
         self.assertTrue(any("channel 2 -10 to +10 V" in p for p in found), found)
         self.assertIn("The uVoltDAQ is not initialized. Connect it in the Device Manager.", found)
         # Wiring cannot change overnight: the entry must name the outputs the tab drives.
@@ -182,10 +186,10 @@ class DualGateEntryTests(unittest.TestCase):
         self.assertTrue(np.all(np.abs(targets) <= 1 + 1e-12))
         np.testing.assert_allclose(targets[-1], [1.0, -1.0])  # n0 = 0, p0 = 2: the only point of the last row
         seconds, end = dgs_queue.entry_estimate(settings, (1.0, -1.0), (0.1, 0.1), frames=1, overhead=0.0,
-                                                gate_limits=WINDOWS)
+                                                limits=WINDOWS)
         self.assertEqual(end, (1.0, -1.0))
         all_points, _ = dgs_queue.entry_estimate(settings, (1.0, -1.0), (0.1, 0.1), frames=1, overhead=0.0)
-        self.assertLess(seconds, all_points)  # without windows only the SMU range applies: all 25 points
+        self.assertLess(seconds, all_points)  # without a setup only the SMU range applies: all 25 points
 
     def test_the_summary_is_one_line(self):
         self.assertEqual(dgs_queue.entry_summary(dgs_settings()),
@@ -244,6 +248,8 @@ class QueueDashboardTests(unittest.TestCase):
         self.warnings = self.context.enter_context(patch.object(QtWidgets.QMessageBox, "warning"))
         self.questions = self.context.enter_context(patch.object(
             QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.StandardButton.Yes))
+        # A new Measurement setup: every output -1 V to +1 V.
+        use_setup(self)
         self.station = Station()
         self.dashboard = LabMainWindow(self.station)
         self._closed = False
@@ -379,10 +385,8 @@ class QueueDashboardTests(unittest.TestCase):
         self.add()
         self.set_sweep((0.3, 0.5, 2), (0.0, 0.01, 2))
         self.add()
-        # Narrower windows afterwards: no point of entry 2 stays within channel 1's +0.2 V.
-        for box, value in zip(self.window.gate_limit_boxes[1], (-0.2, 0.2)):
-            box.setValue(value)
-        self.window.on_gate_limits_changed()
+        # Narrower limits afterwards: no point of entry 2 stays within Keysight CH1's +0.2 V.
+        use_setup(self, {"smu:1": (-0.2, 0.2)})
         self.assertFalse(self.panel.run_queue())
         self.errors.assert_called_once()
         text = self.errors.call_args.args[2]
@@ -563,7 +567,7 @@ class QueueDashboardTests(unittest.TestCase):
         self.assertFalse(self.panel.run_queue())
         self.assertIn("Entry 2: Exposure: 20 s is outside", self.errors.call_args.args[2])
 
-    def test_the_entry_fields_match_the_tab_and_position_dgs_has_no_queue_button(self):
+    def test_the_entry_fields_match_the_tab_and_every_measurement_tab_has_a_queue_button(self):
         for key, (lowest, highest, decimals) in dgs_queue.NUMBER_FIELDS.items():
             box = getattr(self.window, dgs_queue.FIELD_WIDGETS[key])
             self.assertEqual((box.minimum(), box.maximum(), box.decimals()), (lowest, highest, decimals), key)
@@ -574,9 +578,15 @@ class QueueDashboardTests(unittest.TestCase):
         self.assertEqual(tuple(combo.itemText(index) for index in range(combo.count())), dgs_queue.SWEEP_MODES)
         layout = self.window.begin_btn.parentWidget().layout()
         self.assertEqual(layout.indexOf(self.dashboard.queue_add_button), layout.indexOf(self.window.begin_btn) + 1)
-        psdgs = self.dashboard.position_dgs_window
-        texts = [button.text() for button in psdgs.begin_btn.parentWidget().findChildren(QtWidgets.QPushButton)]
-        self.assertNotIn("+ Add to queue", texts)
+        # Since 26 Nov 2026 every measurement tab has one, next to its Begin (Single Spectra: Acquire).
+        self.assertEqual(set(self.dashboard.queue_add_buttons),
+                         {"dual_gate", "single_spectra", "bv_sweep", "vector_map", "scalar_map", "position_dgs",
+                          "capacitance", "transport"})
+        for key, button in self.dashboard.queue_add_buttons.items():
+            adapter = self.dashboard.queue_adapters[key]
+            begin = adapter.begin_button() if hasattr(adapter, "begin_button") else adapter.window.begin_btn
+            self.assertIs(button.parentWidget(), begin.parentWidget(), key)
+            self.assertEqual(button.text(), "+ Add to queue", key)
 
     def test_closing_the_dashboard_during_a_queued_run_keeps_its_data_and_record(self):
         for c1 in ((0.0, 0.01, 4), (0.0, 0.02, 2)):

@@ -1,12 +1,12 @@
 """Dual-Gate Sweep runs in the measurement queue (docs/MEASUREMENT_QUEUE.md).
 
 An entry holds the tab's sweep settings: what to sweep and how to acquire. The
-gate outputs (wiring), voltage windows, current limits, source modes, Output
-switches, ramp rates and the Single Spectra settings (frames per point, grating,
-centre wavelength) stay as they are set on the tab. The queue never changes
-them, and it checks every entry against them. A queued run puts the entry's
-values in the tab's fields and calls the tab's own ``begin_sweep()``, as
-pressing Begin does.
+gate outputs (wiring), current limits, source modes, Output switches, ramp rates
+and the Single Spectra settings (frames per point, grating, centre wavelength)
+stay as they are set on the tab, and the channel limits as they are in the
+Measurement setup. The queue never changes them, and it checks every entry
+against them. A queued run puts the entry's values in the tab's fields and calls
+the tab's own ``begin_sweep()``, as pressing Begin does.
 """
 import json
 import math
@@ -17,7 +17,9 @@ from pathlib import Path
 import numpy as np
 from PyQt6 import QtCore
 
+import channel_limits as cl
 import measurement_queue as mq
+import measurement_setup
 from dgs_gate_outputs import gate_output_label, is_dac_output, normalize_gate_outputs
 from measurement_data_paths import dated_measurement_filename, measurement_data_dir, measurement_device_modes
 from measurements import Dual_gate_sweep_gui as dgs
@@ -127,8 +129,10 @@ def field_problems(settings):
     return problems
 
 
-def sweep_parameters(settings, gate_outputs, gate_limits):
-    """The parameters Begin passes to validate_dgs_parameters, for these settings."""
+def sweep_parameters(settings, gate_outputs, limits=None, fixed=None):
+    """The parameters Begin passes to validate_dgs_parameters, for these settings. ``limits``:
+    the channel limits (the Measurement setup's when None); ``fixed``: the other outputs'
+    voltages, for difference limits."""
     return {
         'a': float(settings['coeff_a']), 'b': float(settings['coeff_b']),
         'c': float(settings['coeff_c']), 'd': float(settings['coeff_d']),
@@ -136,19 +140,21 @@ def sweep_parameters(settings, gate_outputs, gate_limits):
         'c1_pts': int(settings['c1_pts']),
         'c2_start': float(settings['c2_start']), 'c2_end': float(settings['c2_end']),
         'c2_pts': int(settings['c2_pts']),
-        'gate_outputs': dict(gate_outputs), 'gate_limits': gate_limits,
+        'gate_outputs': dict(gate_outputs),
+        'channel_limits': limits if limits is not None else measurement_setup.limits(),
+        'fixed_setpoints': dict(fixed or {}),
     }
 
 
-def entry_problems(settings, *, gate_outputs, gate_limits, source_modes=("VOLT", "VOLT"),
+def entry_problems(settings, *, gate_outputs, limits=None, fixed=None, source_modes=("VOLT", "VOLT"),
                    dac_connected=True):
     """Why this entry cannot run on the tab as it is set now; [] when it can.
 
     These are Begin's own checks, made before the first run: the whole sweep with
-    validate_dgs_parameters (the SMU's +/-210 V, the uVoltDAQ's +/-10 V, each gate's
-    voltage window, a singular matrix), voltage-source mode and a connected uVoltDAQ.
-    Also every value must fit its field exactly, and the tab must drive the gates
-    from the outputs the entry was made with. Nothing here touches an instrument.
+    validate_dgs_parameters (the channel limits of the Measurement setup, within the SMU's
+    +/-210 V and the uVoltDAQ's +/-10 V; a singular matrix), voltage-source mode and a
+    connected uVoltDAQ. Also every value must fit its field exactly, and the tab must drive
+    the gates from the outputs the entry was made with. Nothing here touches an instrument.
     """
     if not isinstance(settings, dict):
         return ["The entry has no settings."]
@@ -170,7 +176,7 @@ def entry_problems(settings, *, gate_outputs, gate_limits, source_modes=("VOLT",
     if any(is_dac_output(outputs[axis]) for axis in (1, 2)) and not dac_connected:
         problems.append("The uVoltDAQ is not initialized. Connect it in the Device Manager.")
     try:
-        dgs.validate_dgs_parameters(sweep_parameters(settings, outputs, gate_limits))
+        dgs.validate_dgs_parameters(sweep_parameters(settings, outputs, limits, fixed))
     except (RuntimeError, TypeError, ValueError) as exc:
         problems.append(str(exc))
     return problems
@@ -205,18 +211,18 @@ def _axis_values(settings, key):
     return np.linspace(start, float(settings[f"{key}_end"]), points) if points > 1 else np.array([start])
 
 
-def sweep_targets(settings, gate_limits=None):
+def sweep_targets(settings, limits=None, fixed=None):
     """The physical (V1, V2) of every point the sweep measures, in the order the sweep worker
     visits them. Points beyond a channel limit are skipped, as in the sweep (gate_sweep_plan)."""
-    params = sweep_parameters(settings, normalize_gate_outputs(settings.get("gate_outputs")), gate_limits)
+    params = sweep_parameters(settings, normalize_gate_outputs(settings.get("gate_outputs")), limits, fixed)
     params.update(sweep_mode=settings["sweep_mode"], serpentine=bool(settings.get("serpentine")))
     plan = dgs.plan_sweep(params)
     return np.array([(plan.v1[j, i], plan.v2[j, i]) for i, j in plan.order], dtype=float)
 
 
-def entry_estimate(settings, start, rates, *, frames, overhead, end_ramp=False, gate_limits=None):
+def entry_estimate(settings, start, rates, *, frames, overhead, end_ramp=False, limits=None, fixed=None):
     """(seconds, (V1, V2) afterwards): the Expected End model of sweep_timing, plus the end ramp."""
-    targets = sweep_targets(settings, gate_limits)
+    targets = sweep_targets(settings, limits, fixed)
     estimate = SweepEstimate(targets, start, rates, exposure=float(settings["exposure_time"]),
                              frames=frames, settling=float(settings["settling_time"]), overhead=overhead)
     seconds = estimate.total()
@@ -286,7 +292,8 @@ class DualGateQueueAdapter(QueueAdapter):
 
     def problems(self, settings):
         w = self.window
-        return entry_problems(settings, gate_outputs=w.gate_outputs, gate_limits=w.gate_limits(),
+        return entry_problems(settings, gate_outputs=w.gate_outputs, limits=measurement_setup.limits(),
+                              fixed=cl.known_setpoints(),
                               source_modes=(w.ch1_mode.currentText(), w.ch2_mode.currentText()),
                               dac_connected=getattr(w.station, "dac", None) is not None)
 
@@ -304,7 +311,7 @@ class DualGateQueueAdapter(QueueAdapter):
             overhead = default_point_overhead(frames) if stored is None else stored
             rates = (float(self.window.ch1_ramp_rate.value()), float(self.window.ch2_ramp_rate.value()))
             return entry_estimate(settings, start, rates, frames=frames, overhead=overhead, end_ramp=end_ramp,
-                                  gate_limits=self.window.gate_limits())
+                                  limits=measurement_setup.limits(), fixed=cl.known_setpoints())
         except Exception:
             return None, start
 
@@ -400,6 +407,8 @@ class DualGateQueueAdapter(QueueAdapter):
         return {
             "gate_outputs": {str(axis): w.gate_outputs[axis] for axis in (1, 2)},
             "gate_limits_V": {str(axis): list(window) for axis, window in w.gate_limits().items()},
+            "channel_limits": measurement_setup.limits().to_dict(),
+            "sample_name": measurement_setup.sample_name(),
             "ramp_rates_V_per_s": {"1": w.ch1_ramp_rate.value(), "2": w.ch2_ramp_rate.value()},
             "current_limits_A": current_limits,
             "source_modes": {"1": w.ch1_mode.currentText(), "2": w.ch2_mode.currentText()},

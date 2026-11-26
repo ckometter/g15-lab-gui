@@ -15,6 +15,19 @@
 
 Indices are positional; new tabs are appended so earlier indices stay valid.
 
+## Measurement setup (top bar)
+
+The sample name, the data folder and the channel limits are set once for every
+tab, in the window the top bar's **Measurement setup…** button opens
+([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md)); the bar shows them. Each tab that
+drives outputs shows their limits read-only (`setup_window.LimitsLine`) and
+takes them from `measurement_setup.limits()`; none keeps limits of its own. A
+new tab that drives outputs plans and checks its targets with
+`ChannelLimits.check()` or `allowed()`, orders its ramps with
+`channel_limits.plan_moves()` when a difference limit couples them, saves
+`measurement_setup.snapshot().file_attributes()` in its files and saves under
+`measurement_data_dir()`. The drivers refuse a step beyond the limits anyway.
+
 ## Data plotter (a separate program)
 
 Saved files open in the Data plotter, [`data_plotter.py`](../data_plotter.py),
@@ -49,13 +62,16 @@ changes to the dashboard's tab handling.
 
 ## Measurement queue
 
-A dock below the tabs runs Dual-Gate Sweeps one after another through that tab's
-own Begin ([MEASUREMENT_QUEUE.md](MEASUREMENT_QUEUE.md)). The runner
-(`measurements/queue_panel.py`) talks to a tab only through an adapter,
-`QueueAdapter`; the Dual-Gate adapter is in `measurements/dgs_queue.py`.
-While a queue runs, `LabMainWindow.measurement_active()` is True, also between
-its runs. So the tab lock, the Device Manager and the pollers treat the whole
-queue as one measurement. Another tab joins the queue by adding an adapter.
+A dock below the tabs runs measurements of any measurement tab one after another,
+each through its tab's own Begin ([MEASUREMENT_QUEUE.md](MEASUREMENT_QUEUE.md)).
+The runner (`measurements/queue_panel.py`) talks to a tab only through an adapter,
+`QueueAdapter`: the Dual-Gate adapter is in `measurements/dgs_queue.py`, the
+others in `measurements/tab_queues.py`, and each tab provides the hooks of
+`measurements/queue_hooks.py`. While a queue runs,
+`LabMainWindow.measurement_active()` is True, also between its runs. So the tab
+lock, the Device Manager and the pollers treat the whole queue as one
+measurement; only the queue itself opens the next entry's tab. A new measurement
+tab joins the queue with an adapter and those hooks.
 
 ## Evaluated and left separate
 

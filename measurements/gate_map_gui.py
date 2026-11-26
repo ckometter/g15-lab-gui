@@ -36,9 +36,11 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
+import channel_limits as cl
+import measurement_setup
 from drivers.stanford_sr830 import OVERLOAD_MASK, UNLOCK_MASK
 from electrode_outputs import DEFAULT_WIRING, OUTPUT_CHOICES, ElectrodeSet, MeasurementStopped, RunControl
-from electrode_sweep import (ELECTRODES, ELECTRODE_LABELS, ELECTRODE_SYMBOLS, ElectrodeLimits, build_sweep_plan,
+from electrode_sweep import (ELECTRODES, ELECTRODE_LABELS, ELECTRODE_SYMBOLS, build_sweep_plan,
                              coordinate_names, density_field, direct_voltages, electrode_voltages,
                              estimate_duration, plan_summary, transform_description)
 from gate_safety import GateRampCancelled
@@ -46,6 +48,9 @@ from measurement_data_paths import (dated_measurement_filename, dated_measuremen
                                     measurement_device_modes, measurement_start_text, new_measurement_start)
 from measurement_filenames import axis_token, number_token
 from measurements.Dual_gate_sweep_gui import ScientificDoubleSpinBox, ScientificPointSpinBox
+from measurements.queue_hooks import QueueRunHooks
+from measurements.setup_window import LimitsLine
+from measurements.setup_window import hub as setup_hub
 
 pg.setConfigOption('background', '#ffffff')
 pg.setConfigOption('foreground', '#1e293b')
@@ -65,11 +70,7 @@ COMMON_DEFAULTS = {
     "ramp_to_zero": True,
     "wiring": dict(DEFAULT_WIRING),
     "dac_ramp_rate": 1.0,
-    "max_abs": 10.0,
-    "max_top_sample": 10.0,
-    "max_bottom_sample": 10.0,
     "aux_adc": "none",
-    "sample_name": "",
     "comment": "",
 }
 # Per-point readbacks recorded by every gate-map tab (filled in by ``run_plan``).
@@ -331,8 +332,15 @@ def read_plan_datasets(f):
 # Window
 # ---------------------------------------------------------------------------
 
-class GateMapWindow(QtWidgets.QMainWindow):
+class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
     """Base dashboard tab for maps and line sweeps over the three electrodes."""
+
+    # After a run that Begin started: "finished", "error" or "stopped", and a message (queue_hooks.py).
+    run_ended = QtCore.pyqtSignal(str, str)
+
+    @property
+    def queue_title(self):
+        return self.TAB_NAME or self.MEASUREMENT_NAME
 
     STORAGE_KEY = ""
     DEFAULTS = COMMON_DEFAULTS
@@ -667,9 +675,7 @@ class GateMapWindow(QtWidgets.QMainWindow):
         form.addRow(self.transform_label)
         self.wiring_note = self._note()
         form.addRow(self.wiring_note)
-        self.sample_name_edit = QtWidgets.QLineEdit()
-        self.sample_name_edit.setPlaceholderText("Sample / device name")
-        form.addRow("Sample", self.sample_name_edit)
+        # The sample name is the Measurement setup's, shared by every tab.
         self.comment_edit = QtWidgets.QLineEdit()
         self.comment_edit.setPlaceholderText("Saved with the data")
         form.addRow("Comment", self.comment_edit)
@@ -778,12 +784,14 @@ class GateMapWindow(QtWidgets.QMainWindow):
         self.dac_rate_spin = self._spin(1.0, 1e-4, 10.0, "V/s", "Ramp rate for uVoltDAQ outputs. Keysight "
                                         "outputs keep the ramp rate set in the Dual-Gate tab.")
         form.addRow("DAC ramp rate", self.dac_rate_spin)
-        self.max_abs_spin = self._spin(10.0, 1e-3, 210, "V", "Maximum |V| on any electrode (after the transform).")
-        form.addRow("Max |V| electrode", self.max_abs_spin)
-        self.max_ts_spin = self._spin(10.0, 1e-3, 420, "V", "Maximum voltage across the top dielectric.")
-        form.addRow("Max |Vt - Vs|", self.max_ts_spin)
-        self.max_bs_spin = self._spin(10.0, 1e-3, 420, "V", "Maximum voltage across the bottom dielectric.")
-        form.addRow("Max |Vb - Vs|", self.max_bs_spin)
+        # The limits of the wired outputs, from the Measurement setup (set only there). Until
+        # 26 Nov 2026 this tab had its own Max |V| and dielectric limits.
+        self.limits_line = LimitsLine(lambda: tuple(output for output in (
+            combo.currentData() for combo in self.wiring_combos.values()) if output and output != "none"))
+        form.addRow(self.limits_line)
+        for combo in self.wiring_combos.values():
+            combo.currentIndexChanged.connect(lambda *_: self.limits_line.refresh())
+        setup_hub().changed.connect(self.schedule_preview)
         self.aux_combo = self._combo([("None", "none")] + [(f"uVoltDAQ ADC{n}", f"adc{n}") for n in range(4)],
                                      "Optional DC voltage recorded at every point (the scripts' ADC0).")
         form.addRow("Record ADC", self.aux_combo)
@@ -895,7 +903,7 @@ class GateMapWindow(QtWidgets.QMainWindow):
     def _connect_preview_signals(self):
         widgets = (self.v_fixed_spin, self.delta_spin, self.x_start_spin, self.x_end_spin, self.y_start_spin,
                    self.y_end_spin, self.point_settle_spin, self.line_settle_spin, self.dac_rate_spin,
-                   self.max_abs_spin, self.max_ts_spin, self.max_bs_spin, self.x_points_spin, self.y_points_spin,
+                   self.x_points_spin, self.y_points_spin,
                    self.fixed_combo, self.mode_combo, self.fast_combo, *self.wiring_combos.values(),
                    self.serpentine_check, self.ramp_zero_check, *self.detector_preview_widgets())
         for widget in widgets:
@@ -923,11 +931,7 @@ class GateMapWindow(QtWidgets.QMainWindow):
             "ramp_to_zero": self.ramp_zero_check.isChecked(),
             "wiring": {role: combo.currentData() for role, combo in self.wiring_combos.items()},
             "dac_ramp_rate": self.dac_rate_spin.value(),
-            "max_abs": self.max_abs_spin.value(),
-            "max_top_sample": self.max_ts_spin.value(),
-            "max_bottom_sample": self.max_bs_spin.value(),
             "aux_adc": self.aux_combo.currentData(),
-            "sample_name": self.sample_name_edit.text().strip(),
             "comment": self.comment_edit.text().strip(),
         }
         settings.update(self.collect_detector_settings())
@@ -969,12 +973,9 @@ class GateMapWindow(QtWidgets.QMainWindow):
         for role, combo in self.wiring_combos.items():
             self._set_combo(combo, wiring[role])
         self.dac_rate_spin.setValue(float(s["dac_ramp_rate"]))
-        self.max_abs_spin.setValue(float(s["max_abs"]))
-        self.max_ts_spin.setValue(float(s["max_top_sample"]))
-        self.max_bs_spin.setValue(float(s["max_bottom_sample"]))
         self._set_combo(self.aux_combo, s["aux_adc"])
-        self.sample_name_edit.setText(str(s["sample_name"]))
         self.comment_edit.setText(str(s["comment"]))
+        self.limits_line.refresh()
 
     def load_storage(self):
         storage_path = os.path.join(self.data_root(), "value_storage")
@@ -1021,11 +1022,12 @@ class GateMapWindow(QtWidgets.QMainWindow):
             x_points=settings["x_points"], y_start=settings["y_start"], y_end=settings["y_end"],
             y_points=settings["y_points"], fast_axis=settings["fast_axis"], serpentine=settings["serpentine"])
 
-    def make_electrodes(self, settings):
+    def make_electrodes(self, settings, read_setpoints=False):
+        """The electrodes with the Measurement setup's channel limits and, for difference
+        limits, the other outputs' last known voltages (read_setpoints=True reads them)."""
         return ElectrodeSet(self.station, settings["wiring"], fixed=settings["fixed"],
-                            fixed_voltage=settings["v_fixed"],
-                            limits=ElectrodeLimits(settings["max_abs"], settings["max_top_sample"],
-                                                   settings["max_bottom_sample"]),
+                            fixed_voltage=settings["v_fixed"], limits=measurement_setup.limits(),
+                            fixed_setpoints=cl.known_setpoints(read=read_setpoints),
                             dac_ramp_rate=settings["dac_ramp_rate"])
 
     @staticmethod
@@ -1040,10 +1042,11 @@ class GateMapWindow(QtWidgets.QMainWindow):
     def zero_targets(self, electrodes):
         return {role: (0.0 if output.driven else output.setpoint()) for role, output in electrodes.outputs.items()}
 
-    def validate_run(self, settings):
-        """Everything checkable without hardware; raises ValueError/RuntimeError."""
+    def validate_run(self, settings, read_setpoints=False):
+        """Everything checkable without hardware; raises ValueError/RuntimeError. Begin reads
+        the other outputs' voltages (read_setpoints) for the difference limits."""
         plan = self.build_plan(settings)
-        electrodes = self.make_electrodes(settings)
+        electrodes = self.make_electrodes(settings, read_setpoints=read_setpoints)
         electrodes.check(plan.vt, plan.vb, plan.vs, context="Sweep")
         extra = self.validate_targets(settings, plan, electrodes)
         if settings["ramp_to_zero"]:
@@ -1208,7 +1211,7 @@ class GateMapWindow(QtWidgets.QMainWindow):
         message = str(exc)
         self.lbl_status.setText(f"Status: Blocked ({message})")
         self.append_log(f"{title}: {message}")
-        QtWidgets.QMessageBox.critical(self, title, message)
+        self.refuse_begin(title, message, kind="critical")
 
     def append_log(self, text):
         stamp = time.strftime("%H:%M:%S")
@@ -1238,7 +1241,8 @@ class GateMapWindow(QtWidgets.QMainWindow):
             return
         settings = self.collect_settings()
         try:
-            plan, electrodes, extra = self.validate_run(settings)
+            plan, electrodes, extra = self.validate_run(settings, read_setpoints=True)
+            measurement_setup.require_confirmed(electrodes.driven_outputs().values())
             for name, label in self.REQUIRED_DEVICES:
                 if self.station.components.get(name) is None:
                     raise RuntimeError(f"The {label} is not initialized.")
@@ -1260,9 +1264,11 @@ class GateMapWindow(QtWidgets.QMainWindow):
         self.total_paused_time, self.pause_start_time = 0.0, None
         self.measurement_started_at = new_measurement_start(self.sweep_start_time)
         self.measurement_finished_at = None
+        self.measurement_setup_snapshot = measurement_setup.snapshot()
         self.measurement_device_modes = measurement_device_modes(self.station)
         self.electrode_modes = electrodes.simulated_modes()
         self.is_running, self.is_paused = True, False
+        self.open_queue_run()
         self.set_inputs_enabled(False)
         self.progress_bar.setValue(0)
         self.lbl_expected_end.setText(self.START_EXPECTED_END)
@@ -1386,11 +1392,11 @@ class GateMapWindow(QtWidgets.QMainWindow):
         self._update_buttons()
         QtCore.QTimer.singleShot(500, self.resume_status_worker)
         if outcome == "complete":
-            QtWidgets.QMessageBox.information(self, self.MEASUREMENT_NAME, "Measurement finished.")
+            self.tell_user("information", self.MEASUREMENT_NAME, "Measurement finished.")
         elif outcome == "error":
-            QtWidgets.QMessageBox.critical(self, f"{self.MEASUREMENT_NAME} failed",
-                                           f"{message}\n\nAcquired points were kept"
-                                           + (" and autosaved." if measured else "."))
+            self.tell_user("critical", f"{self.MEASUREMENT_NAME} failed",
+                           f"{message}\n\nAcquired points were kept" + (" and autosaved." if measured else "."))
+        self.report_run_end({"complete": "finished"}.get(outcome, outcome), message)
 
     # -- manual actions ----------------------------------------------------------
     def _start_manual(self, attribute, function, *args, stop_callbacks=()):
@@ -1420,7 +1426,7 @@ class GateMapWindow(QtWidgets.QMainWindow):
     def goto_point(self):
         settings = self.collect_settings()
         try:
-            electrodes = self.make_electrodes(settings)
+            electrodes = self.make_electrodes(settings, read_setpoints=True)
             targets = self.coordinate_targets(settings, self.goto_x_spin.value(), self.goto_y_spin.value())
             electrodes.check(targets["top"], targets["bottom"], targets["sample"], context="Go to")
         except Exception as exc:
@@ -1433,7 +1439,7 @@ class GateMapWindow(QtWidgets.QMainWindow):
     def ramp_to_zero(self):
         settings = self.collect_settings()
         try:
-            electrodes = self.make_electrodes(settings)
+            electrodes = self.make_electrodes(settings, read_setpoints=True)
             targets = self.zero_targets(electrodes)
             electrodes.check(targets["top"], targets["bottom"], targets["sample"], context="Ramp to 0 V")
         except Exception as exc:
@@ -1612,9 +1618,13 @@ class GateMapWindow(QtWidgets.QMainWindow):
             "measurement_finished_at": (self.measurement_finished_at.isoformat(timespec="seconds")
                                         if self.measurement_finished_at else ""),
             "status": self.run_outcome or "in progress", "status_message": self.run_message,
-            "sample_name": settings.get("sample_name", ""), "comment": settings.get("comment", ""),
+            "comment": settings.get("comment", ""),
             "lockin_overload_points": int(self._overloads), "reference_unlock_points": int(self._unlocks),
         }
+        # The sample name and every channel limit of the run (Measurement setup).
+        attrs.update((getattr(self, "measurement_setup_snapshot", None) or measurement_setup.snapshot()).file_attributes())
+        # For a queued run also its record, entry number and note (docs/MEASUREMENT_QUEUE.md).
+        attrs.update(self.queue_attributes())
         attrs.update(self.detector_file_attributes(settings))
         return attrs
 
@@ -1654,6 +1664,7 @@ class GateMapWindow(QtWidgets.QMainWindow):
             directory = measurement_data_dir(self.data_root(), self.measurement_started_at, autosave=True)
             name = self.default_filename("autosave_", "_interrupted" if was_interrupted else "")
             self._autosaved_path = self.save_data(file_path=os.path.join(directory, name))
+            self.last_autosave_path = self._autosaved_path
         except Exception as exc:
             print(f"{self.DATA_NOUN.capitalize()} autosave failed: {exc}")
 

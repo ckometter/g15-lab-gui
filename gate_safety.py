@@ -8,8 +8,11 @@ import math
 GATE_CURRENT_COMPLIANCE_A = 100e-9
 GATE_MIN_CURRENT_COMPLIANCE_A = 1e-9
 GATE_MAX_CURRENT_COMPLIANCE_A = 3.0
-# Instrument range, rather than an additional sample-specific software cap.
+# Instrument ranges, rather than sample-specific caps; those are the channel limits of the
+# Measurement setup (channel_limits.py). The uVoltDAQ's range is defined here, not in its driver,
+# so that channel_limits, which the drivers call, needs no driver import.
 GATE_MAX_ABS_VOLTAGE_V = 210
+DAC_RANGE_V = 10.0
 GATE_MAX_RAMP_STEP_V = 0.05
 DEFAULT_GATE_RAMP_RATE_V_PER_S = 0.1
 
@@ -89,47 +92,51 @@ def validate_map_gate_targets(params, x_values, y_values):
     return channels
 
 
-# Dual Gate's (lowest, highest) voltage per gate until the user sets them, also
-# used in place of a missing or unusable saved value.
+def map_gate_targets(params, x_values, y_values):
+    """{1: V, 2: V} grids (rows = y) of where a map takes the Keysight channels it drives at each
+    point, for the channel limits. A virtual-gate axis sets both channels (by the forward
+    transform), after any direct V1/V2 axis, so then both end there; otherwise each direct
+    axis sets its channel, the y axis last."""
+    import numpy as np
+
+    px, py = params['x_param'], params['y_param']
+    x = np.asarray(x_values, dtype=float)[None, :]
+    y = np.asarray(y_values, dtype=float)[:, None]
+    shape = (y.shape[0], x.shape[1])
+    first = ('Vc1', params.get('c1_name', 'Vc1'))
+    second = ('Vc2', params.get('c2_name', 'Vc2'))
+    if px in first + second or py in first + second:
+        c1, c2 = np.zeros(shape), np.zeros(shape)
+        for axis, values in ((px, x), (py, y)):
+            if axis in first:
+                c1 = np.broadcast_to(values, shape).astype(float)
+            elif axis in second:
+                c2 = np.broadcast_to(values, shape).astype(float)
+        return {1: params.get('coeff_a', 1.0) * c1 + params.get('coeff_b', 0.0) * c2,
+                2: params.get('coeff_c', 0.0) * c1 + params.get('coeff_d', 1.0) * c2}
+    targets = {}
+    for axis, values in ((px, x), (py, y)):
+        if axis in ('V1', 'V2'):
+            targets[int(axis[1])] = np.broadcast_to(values, shape).astype(float)
+    return targets
+
+
+# An output's (lowest, highest) voltage until the user sets it, also used in place of a
+# missing or unusable saved value (channel_limits.py).
 DEFAULT_GATE_LIMITS_V = (-1.0, 1.0)
 
 
-def validate_gate_limits(lowest, highest, channel=None):
-    """A user's voltage window for one gate: lowest <= 0 V <= highest, within the SMU range.
+def validate_gate_limits(lowest, highest, channel=None, max_abs=GATE_MAX_ABS_VOLTAGE_V, label=None):
+    """A user's voltage window for one output: lowest <= 0 V <= highest, within its range.
 
     Both sides include 0 V: switching an output on and the optional end ramp pass through it.
+    ``max_abs`` is the instrument's range (the SMU's 210 V by default, the uVoltDAQ's 10 V).
     """
-    lowest, highest = float(lowest), float(highest)
-    label = f"Channel {channel}" if channel is not None else "Gate channel"
-    if not (math.isfinite(lowest) and -GATE_MAX_ABS_VOLTAGE_V <= lowest <= 0):
-        raise ValueError(f"{label}: the lowest voltage must be between -{GATE_MAX_ABS_VOLTAGE_V:g} V and 0 V.")
-    if not (math.isfinite(highest) and 0 <= highest <= GATE_MAX_ABS_VOLTAGE_V):
-        raise ValueError(f"{label}: the highest voltage must be between 0 V and +{GATE_MAX_ABS_VOLTAGE_V:g} V.")
+    lowest, highest, max_abs = float(lowest), float(highest), float(max_abs)
+    label = label or (f"Channel {channel}" if channel is not None else "Gate channel")
+    if not (math.isfinite(lowest) and -max_abs <= lowest <= 0):
+        raise ValueError(f"{label}: the lowest voltage must be between -{max_abs:g} V and 0 V.")
+    if not (math.isfinite(highest) and 0 <= highest <= max_abs):
+        raise ValueError(f"{label}: the highest voltage must be between 0 V and +{max_abs:g} V.")
     return lowest, highest
-
-
-def check_gate_limits(channel_1_values, channel_2_values, limits):
-    """Refuse any physical target outside its gate's window before a write.
-
-    ``limits`` maps channel 1 and 2 to (lowest, highest) in volts; a channel without
-    one is not limited here (the SMU range still applies). Allows 1 nV for rounding in
-    the matrix. The message names the target farthest outside its window.
-    """
-    import numpy as np
-
-    for channel, values in enumerate((channel_1_values, channel_2_values), 1):
-        window = (limits or {}).get(channel)
-        if window is None:
-            continue
-        lowest, highest = validate_gate_limits(*window, channel)
-        array = np.asarray(values, dtype=float).ravel()
-        below, above = array < lowest - 1e-9, array > highest + 1e-9
-        if not (np.any(below) or np.any(above)):
-            continue
-        under = lowest - array[below].min() if np.any(below) else -1.0
-        over = array[above].max() - highest if np.any(above) else -1.0
-        if over >= under:
-            raise ValueError(f"Channel {channel} would reach {array[above].max():+.4g} V, "
-                             f"above its highest allowed {highest:+g} V.")
-        raise ValueError(f"Channel {channel} would reach {array[below].min():+.4g} V, "
-                         f"below its lowest allowed {lowest:+g} V.")
+# Targets are checked against these windows by channel_limits.ChannelLimits.check().
