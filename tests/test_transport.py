@@ -176,8 +176,9 @@ class TransportDashboardTests(unittest.TestCase):
         window = self.window(x_points=20, y_points=40)
         settings = window.collect_settings()
         self.assertEqual(settings["wiring"], {"top": "dac:1", "bottom": "dac:0", "sample": "none"})
-        self.assertEqual((settings["coordinate_mode"], settings["fixed"], settings["fast_axis"]),
-                         ("direct", "sample", "y"))
+        # The two gates' outputs as axes; the sample is held externally (through the lock-in).
+        self.assertEqual((settings["x_axis"], settings["y_axis"], settings["held"], settings["fast_axis"]),
+                         ("DAC1", "DAC0", [], "y"))
         plan = window.build_plan(settings)
         np.testing.assert_allclose(plan.x, np.linspace(-0.8, 0, 20))   # top gate, slow
         np.testing.assert_allclose(plan.y, np.linspace(-4.5, 0, 40))   # back gate, fast
@@ -190,7 +191,7 @@ class TransportDashboardTests(unittest.TestCase):
         self.assertTrue(window.measured_mask.all())
         files = self.files()
         self.assertEqual(len(files), 1)
-        self.assertIn("transport_4pt_V_top_m0p8-0V_V_bottom_m4p5-0V_5x4", files[0].name)
+        self.assertIn("transport_4pt_DAC1_m0p8-0V_DAC0_m4p5-0V_5x4", files[0].name)
         with h5py.File(files[0]) as data:
             self.assertEqual(data.attrs["schema"], "g15/transport_lockin/1")
             self.assertEqual(data.attrs["status"], "complete")

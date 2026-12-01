@@ -1,4 +1,9 @@
-# Proposed gate coordinates ? not implemented
+# Proposed gate coordinates (superseded)
+
+Superseded on 27 Nov 2026 by the sweep variables of the Measurement setup
+([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md#sweep-variables)): named sums of output
+voltages, as the Dual-Gate matrix defined them, set once for every tab, with any
+other variables held at a value. The offsets and presets below are not part of it.
 
 Define what the channels APPLY directly, instead of asking users to define a
 matrix that the program later inverts. Explicitly assign channel 1/2 to Top and

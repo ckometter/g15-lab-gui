@@ -13,12 +13,16 @@ from PyQt6 import QtCore, QtWidgets
 
 import channel_limits as cl
 import measurement_setup as ms
+import sweep_variables as sv
 from measurement_data_paths import is_network_path
+from theme import SCIENTIFIC_THEME_QSS
 
 NOTE_STYLE = ("background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; "
               "border-radius: 4px; padding: 6px;")
 ERROR_COLOR = "#b91c1c"
 WARNING_COLOR = "#b45309"
+NAME_WIDTH = 120
+COEFFICIENT_WIDTH = 86
 
 
 class SetupHub(QtCore.QObject):
@@ -71,7 +75,7 @@ def _same_folder(first, second):
 
 
 class MeasurementSetupDialog(QtWidgets.QDialog):
-    """Sample name, data folder and channel limits, filled in with ``setup``.
+    """Sample name, data folder, channel limits and sweep variables, filled in with ``setup``.
 
     ``focus``: 'smu' or 'dac' marks that instrument's rows (it just connected). ``setpoints``:
     {output: V} shown in the Now column, red when outside the limits being entered.
@@ -82,16 +86,21 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.setWindowTitle("Measurement setup")
         self.setModal(True)
+        # The dashboard's light theme, whichever window opens it: from the Device Manager it would
+        # otherwise take that window's light text onto its own light background.
+        self.setStyleSheet(SCIENTIFIC_THEME_QSS)
         self.code_dir = ms.code_folder(code_dir)
         self.setpoints = dict(setpoints or {})
         self.result_setup = None
         self.difference_rows = []
+        self.variable_rows = []
         layout = QtWidgets.QVBoxLayout(self)
 
         intro = QtWidgets.QLabel(
             "These hold for every tab until you change them here. The sample name goes into every "
             "file and files go to the data folder. No tab, queue entry or manual setpoint takes an "
-            "output beyond its limits; the Keysight and uVoltDAQ drivers refuse any step that would.")
+            "output beyond its limits; the Keysight and uVoltDAQ drivers refuse any step that would. "
+            "The tabs sweep the variables at the bottom.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
         self.note_label = QtWidgets.QLabel(note)
@@ -117,11 +126,13 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
         form.addRow("", self.folder_note)
         layout.addLayout(form)
 
-        group = QtWidgets.QGroupBox("Channel limits")
+        group = QtWidgets.QGroupBox("Channel limits and ramps")
         grid = QtWidgets.QGridLayout(group)
-        for column, text in enumerate(("Output", "Connected to", "Lowest", "Highest", "Now")):
+        for column, text in enumerate(("Output", "Connected to", "Lowest", "Highest", "Ramp rate", "Current limit",
+                                       "Now")):
             grid.addWidget(QtWidgets.QLabel(f"<b>{text}</b>"), 0, column)
         self.label_edits, self.low_boxes, self.high_boxes, self.now_labels = {}, {}, {}, {}
+        self.ramp_boxes, self.current_boxes = {}, {}
         for row, output in enumerate(cl.OUTPUTS, 1):
             name = QtWidgets.QLabel(cl.OUTPUT_NAMES[output])
             if focus and cl.instrument_of(output) == focus:
@@ -134,11 +145,34 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
                                                   f"(-{span:g} V to 0 V).")
             high_box = self._spin(0.0, span, high, f"The highest voltage {cl.OUTPUT_NAMES[output]} may get "
                                                    f"(0 V to +{span:g} V).")
+            ramp_box = QtWidgets.QDoubleSpinBox()
+            ramp_box.setRange(*ms.RAMP_RATE_RANGE_V_PER_S)
+            ramp_box.setDecimals(4)
+            ramp_box.setSingleStep(0.1)
+            ramp_box.setSuffix(" V/s")
+            ramp_box.setKeyboardTracking(False)
+            ramp_box.setValue(setup.outputs.ramp_rate(output))
+            ramp_box.setToolTip(f"How fast every tab and the Gates panel ramp {cl.OUTPUT_NAMES[output]}.")
+            if output in ms.KEYSIGHT_OUTPUTS:
+                current = QtWidgets.QDoubleSpinBox()
+                current.setRange(1.0, 3e9)
+                current.setDecimals(1)
+                current.setSingleStep(10.0)
+                current.setSuffix(" nA")
+                current.setKeyboardTracking(False)
+                current.setValue(setup.outputs.current_limit(output) * 1e9)
+                current.setToolTip(f"The current compliance of {cl.OUTPUT_NAMES[output]} (1 nA to 3 A). The "
+                                   "Keysight sets and confirms it before every ramp and output change.")
+                self.current_boxes[output] = current
+            else:
+                current = QtWidgets.QLabel("—")
+                current.setToolTip("The uVoltDAQ has no current limit or current readback.")
             now = QtWidgets.QLabel()
-            for column, widget in enumerate((name, label, low_box, high_box, now)):
+            for column, widget in enumerate((name, label, low_box, high_box, ramp_box, current, now)):
                 grid.addWidget(widget, row, column)
             self.label_edits[output], self.low_boxes[output] = label, low_box
             self.high_boxes[output], self.now_labels[output] = high_box, now
+            self.ramp_boxes[output] = ramp_box
         grid.setColumnStretch(1, 1)
         layout.addWidget(group)
 
@@ -156,6 +190,34 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
         layout.addWidget(self.difference_group)
         for limit in setup.limits.differences:
             self.add_difference_row(limit)
+
+        self.variable_group = QtWidgets.QGroupBox("Sweep variables")
+        column = QtWidgets.QVBoxLayout(self.variable_group)
+        hint = QtWidgets.QLabel(
+            "Each is a sum of output voltages, for example n0 = 0.7111·CH1 + 1.2889·CH2. Every tab "
+            "sweeps and holds these, and the outputs themselves. They need not be orthogonal: a sweep "
+            "only needs as many independent variables, swept or held, as the outputs they use.")
+        hint.setWordWrap(True)
+        column.addWidget(hint)
+        header = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel("<b>Name</b>")
+        title.setFixedWidth(NAME_WIDTH)
+        header.addWidget(title)
+        for output in cl.OUTPUTS:
+            title = QtWidgets.QLabel(f"<b>× {cl.SHORT_NAMES[output]}</b>")
+            title.setFixedWidth(COEFFICIENT_WIDTH)
+            title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            header.addWidget(title)
+        header.addStretch(1)
+        column.addLayout(header)
+        self.variable_layout = QtWidgets.QVBoxLayout()
+        column.addLayout(self.variable_layout)
+        add = QtWidgets.QPushButton("Add variable")
+        add.clicked.connect(lambda: self.add_variable_row())
+        column.addWidget(add, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.variable_group)
+        for variable in setup.variables:
+            self.add_variable_row(variable)
 
         self.error_label = QtWidgets.QLabel()
         self.error_label.setWordWrap(True)
@@ -226,6 +288,53 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
             entry[0].deleteLater()
         self.refresh()
 
+    def add_variable_row(self, variable=None):
+        widget = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        name = QtWidgets.QLineEdit(variable.name if variable else self.unused_variable_name())
+        name.setFixedWidth(NAME_WIDTH)
+        name.setMaxLength(sv.MAX_NAME_LENGTH)
+        name.setToolTip("The name the tabs show for this variable, e.g. n0.")
+        name.textChanged.connect(self.refresh)
+        row.addWidget(name)
+        boxes = {}
+        for output in cl.OUTPUTS:
+            box = QtWidgets.QDoubleSpinBox()
+            box.setRange(-sv.COEFFICIENT_LIMIT, sv.COEFFICIENT_LIMIT)
+            box.setDecimals(sv.COEFFICIENT_DECIMALS)
+            box.setSingleStep(0.1)
+            box.setKeyboardTracking(False)
+            box.setFixedWidth(COEFFICIENT_WIDTH)
+            box.setValue(variable.coefficient(output) if variable else 0.0)
+            box.setToolTip(f"The coefficient of {cl.OUTPUT_NAMES[output]}; 0 leaves it out.")
+            box.valueChanged.connect(self.refresh)
+            row.addWidget(box)
+            boxes[output] = box
+        remove = QtWidgets.QPushButton("Remove")
+        entry = (widget, name, boxes)
+        remove.clicked.connect(lambda: self.remove_variable_row(entry))
+        row.addWidget(remove)
+        row.addStretch(1)
+        self.variable_layout.addWidget(widget)
+        self.variable_rows.append(entry)
+        self.refresh()
+        return entry
+
+    def remove_variable_row(self, entry):
+        if entry in self.variable_rows:
+            self.variable_rows.remove(entry)
+            entry[0].setParent(None)
+            entry[0].deleteLater()
+        self.refresh()
+
+    def unused_variable_name(self):
+        taken = {name.text().strip().casefold() for _widget, name, _boxes in self.variable_rows}
+        number = 1
+        while f"vc{number}" in taken:
+            number += 1
+        return f"Vc{number}"
+
     def browse_folder(self):
         folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Data folder", self.folder_edit.text())
         if folder:
@@ -247,7 +356,11 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
         differences = [cl.DifferenceLimit(first.currentData(), second.currentData(), spin.value())
                        for _widget, first, second, spin in self.difference_rows]
         limits = cl.ChannelLimits(windows, labels, differences)
-        return ms.MeasurementSetup(self.sample_edit.text(), self.data_folder_value(), limits)
+        variables = sv.Variables([sv.Variable.define(name.text(), {output: box.value() for output, box in boxes.items()})
+                                  for _widget, name, boxes in self.variable_rows])
+        outputs = ms.OutputSettings(tuple((output, box.value()) for output, box in self.ramp_boxes.items()),
+                                    tuple((output, box.value() / 1e9) for output, box in self.current_boxes.items()))
+        return ms.MeasurementSetup(self.sample_edit.text(), self.data_folder_value(), limits, variables, outputs)
 
     def refresh(self, *args):
         if not hasattr(self, "error_label"):

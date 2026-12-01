@@ -282,6 +282,9 @@ class ExternalElectrode:
 
 
 def make_output(station, key, *, role, fixed_voltage, dac_ramp_rate):
+    """``dac_ramp_rate``: V/s, or {output: V/s} (the Measurement setup's ramp rates)."""
+    if isinstance(dac_ramp_rate, dict):
+        dac_ramp_rate = dac_ramp_rate.get(key, 1.0)
     if key == "none":
         return ExternalElectrode(role, fixed_voltage)
     kind, _, number = str(key).partition(":")
@@ -292,12 +295,13 @@ def make_output(station, key, *, role, fixed_voltage, dac_ramp_rate):
     raise ValueError(f"Unknown electrode output {key!r}.")
 
 
-def validate_wiring(wiring, fixed):
-    """Swept electrodes must be driven; no output may drive two electrodes."""
+def validate_wiring(wiring, fixed=None):
+    """Swept electrodes must be driven; no output may drive two electrodes. With sweep
+    variables (``fixed`` None, since 27 Nov 2026) the variables say which outputs move."""
     for role in ELECTRODES:
         if wiring.get(role) not in OUTPUT_LABELS:
             raise ValueError(f"{ELECTRODE_LABELS[role]}: choose a valid output.")
-    for role in swept_electrodes(fixed):
+    for role in (swept_electrodes(fixed) if fixed is not None else ()):
         if wiring[role] == "none":
             raise ValueError(f"{ELECTRODE_LABELS[role]} follows the sweep and must be driven "
                              "by a Keysight or DAC output.")

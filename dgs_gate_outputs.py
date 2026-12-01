@@ -12,6 +12,7 @@ import math
 
 import numpy as np
 
+import channel_limits as cl
 from drivers.qpg_uvoltdaq import DAC_RANGE_V, validate_dac_voltage
 from gate_safety import (DEFAULT_GATE_RAMP_RATE_V_PER_S, validate_gate_voltage,
                          validate_positive_ramp_value)
@@ -51,6 +52,89 @@ def normalize_gate_outputs(outputs=None):
     if result[1] == result[2]:
         raise ValueError(f"V1 and V2 cannot both be driven by {gate_output_label(result[1])}.")
     return result
+
+
+def gate_axes_matrix(variables, names, keysight_only=False):
+    """({1: output, 2: output}, (a, b, c, d)) for the Dual-Gate axes called ``names``.
+
+    Each axis is a sweep variable of the Measurement setup or an output (sweep_variables.py);
+    together they must use exactly two outputs, one able to drive V1 (Keysight CH1 or a DAC)
+    and one V2 (Keysight CH2 or a DAC). Then axis 1 = a*V1 + b*V2 and axis 2 = c*V1 + d*V2,
+    the matrix the sweep inverts. Raises ValueError naming what is wrong.
+    """
+    import sweep_variables as sv
+
+    first, second = (variables.require(name) for name in names)
+    if first.name == second.name:
+        raise ValueError(f"Both axes are {first.name}; choose two different variables.")
+    used = sv.used_outputs((first, second))
+    if len(used) != 2:
+        uses = ("only " if len(used) < 2 else "") + sv.output_list(used)
+        raise ValueError(f"A dual-gate sweep drives two outputs, but {first.name} and {second.name} use {uses}.")
+    if keysight_only and set(used) != {"smu:1", "smu:2"}:
+        raise ValueError(f"Position scans drive both gates with the Keysight only, but {first.name} and "
+                         f"{second.name} use {sv.output_list(used)}.")
+    outputs = normalize_gate_outputs(gate_slots(used))
+    if not sv.independent((first, second)):
+        raise ValueError(f"{first.name} and {second.name} depend on each other, so they do not fix "
+                         f"{sv.output_list(used)}.")
+    matrix = (first.coefficient(outputs[1]), first.coefficient(outputs[2]),
+              second.coefficient(outputs[1]), second.coefficient(outputs[2]))
+    return outputs, matrix
+
+
+def gate_slots(outputs):
+    """{1: key, 2: key}: the gates V1 and V2 for the outputs a sweep drives, at most two, routed as
+    the Dual-Gate sweep routes them: Keysight CH1 drives V1 and CH2 drives V2, DAC outputs take
+    the free gates in order. A gate that no output takes keeps its Keysight channel, which is
+    then only read, never written. Raises ValueError for more than two outputs."""
+    used = tuple(output for output in cl.OUTPUTS if output in set(outputs))
+    if len(used) > 2:
+        names = ", ".join(cl.SHORT_NAMES[output] for output in used)
+        raise ValueError(f"A gate sweep drives at most two outputs, but these variables use {names}.")
+    slots = {axis: key for axis, key in ((1, "smu:1"), (2, "smu:2")) if key in used}
+    rest = [key for key in used if key not in slots.values()]
+    for axis in (1, 2):
+        if axis not in slots:
+            slots[axis] = rest.pop(0) if rest else f"smu:{axis}"
+    return slots
+
+
+def slot_channels(station, slots, driven, ramp_rates=None):
+    """{axis: channel} for the gates of ``slots``: a driven DAC output as a DacGateChannel at its
+    ramp rate (``ramp_rates`` {output: V/s}, the Measurement setup's), a Keysight output as its
+    channel. A gate that drives nothing is read through its Keysight channel when there is an
+    SMU, else None."""
+    ramp_rates = ramp_rates or {}
+    channels = {}
+    for axis in (1, 2):
+        key = slots[axis]
+        if key in driven or getattr(station, "smu", None) is not None:
+            channels[axis] = resolve_gate_channel(station, key, axis,
+                                                  ramp_rates.get(key, DEFAULT_GATE_RAMP_RATE_V_PER_S))
+        else:
+            channels[axis] = None
+    return channels
+
+
+def require_driven_gates_ready(channels, slots, driven):
+    """Before any write: each driven Keysight gate in voltage mode at a valid voltage, each driven
+    DAC setpoint readable and within range; then the current compliance of the driven Keysight
+    channels. A gate that drives nothing is left untouched."""
+    for axis in (1, 2):
+        if slots[axis] not in driven:
+            continue
+        channel = channels[axis]
+        if is_dac_output(slots[axis]):
+            channel.validate_setpoint()
+        else:
+            if channel.source_mode() != "VOLT":
+                raise RuntimeError(f"{gate_output_label(slots[axis])} is not in voltage-source mode. "
+                                   "Gate sweep blocked.")
+            validate_gate_voltage(channel.volt(), axis)
+    for axis in (1, 2):
+        if slots[axis] in driven and not is_dac_output(slots[axis]):
+            channels[axis].enforce_current_compliance()
 
 
 def uses_keysight(outputs):

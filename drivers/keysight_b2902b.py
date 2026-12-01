@@ -407,6 +407,17 @@ class B2902BChannel(InstrumentChannel):
         import os
         import json
         try:
+            # The Measurement setup's ramp rate for this output (since 27 Nov 2026), when one is in use.
+            import measurement_setup
+            if measurement_setup.current() is not None:
+                val = measurement_setup.ramp_rate(self.output_key)
+                if self._ramp_rate != val:
+                    self._ramp_rate = val
+                    self._update_ramping()
+                return val
+        except Exception:
+            pass
+        try:
             driver_dir = os.path.dirname(os.path.abspath(__file__))
             workspace_dir = os.path.dirname(driver_dir)
             storage_path = os.path.join(workspace_dir, "value_storage")

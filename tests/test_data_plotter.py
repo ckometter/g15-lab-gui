@@ -101,7 +101,8 @@ def make_bv_file(path):
         f['background/wavelength'] = [1000, 1100, 1300]
         f['background/intensity'] = [2, 2, 2]
         f.attrs['device_modes'] = json.dumps({'magnet': 'simulated'})
-        f.attrs['control_coeff_ch1'], f.attrs['control_coeff_ch2'] = 1.0, 0.5
+        f.attrs['control_variable'] = 'n0'  # a sweep variable of the Measurement setup (27 Nov 2026)
+        f.attrs['control_variable_definition'] = 'n0 = 0.7111*CH1 + 1.2889*CH2'
     return path
 
 
@@ -498,7 +499,9 @@ class DataPlotterWindowTests(unittest.TestCase):
         np.testing.assert_array_equal(window.v_coords, [0, 0.5, 1])
         np.testing.assert_array_equal(window.b_coords, [0, 1])
         self.assertEqual((window.v_pts.value(), window.b_pts.value()), (3, 2))
-        self.assertEqual(window.control_coeff_ch2.value(), 0.5)
+        # The file's swept variable names the axis, though this viewer's setup has no n0.
+        self.assertEqual(window.sweep_variable_combo.name(), 'n0')
+        self.assertEqual(window.gatemap_win.getAxis('bottom').labelText, 'n0')
         self.assertEqual(window.gatemap_img.image.shape, (2, 3))
         self.assertGreater(window.gatemap_img.image[0, 0], 0)
         # The file's own background, not whatever the Spectrum tab shows.

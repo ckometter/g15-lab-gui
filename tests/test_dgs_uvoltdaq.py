@@ -11,6 +11,7 @@ import h5py
 import numpy as np
 from PyQt6 import QtCore, QtWidgets
 
+import channel_limits as cl
 import test_dashboard_workflow as dashboard_checks
 from dgs_gate_outputs import (DEFAULT_GATE_OUTPUTS, DacGateChannel, normalize_gate_outputs,
                               validate_gate_output_targets)
@@ -215,18 +216,24 @@ class DacSweepWorkerTests(unittest.TestCase):
         self.assertTrue(all(point[7] == 2e-9 and point[8] == 2e-9 for point in worker.points))
         self.assertEqual(self.dac.dac0.voltage(), 0.0)
 
-    def test_position_scan_refuses_uvoltdaq_gates_before_moving(self):
+    def test_a_position_scan_drives_uvoltdaq_gates_without_any_keysight_command(self):
+        # Until 27 Nov 2026 Position DGS refused DAC gates; it runs the Dual-Gate sweep at each pixel.
         offsets = {1: 9., 2: 32.}
         self.station.piezo300.get_axis_status.side_effect = lambda axis: {'offset': offsets[axis], 'mode': 'off'}
         self.station.piezo300.get_voltage.side_effect = offsets.__getitem__
         scan = dict(x=np.array([9.]), y=np.array([32.]), move_rate=.5, return_rate=.2, settle=0)
         store = Mock()
+        store.position_finished.return_value = True
         worker = self.worker(PositionSweepWorker, scan, store)
         worker.run()
-        self.assertIn('Keysight only', worker.failure)
-        self.station.piezo300.set_voltage.assert_not_called()
-        self.assertEqual(self.dac.dac0.voltage(), 0.0)
-        self.assertEqual(self.station.smu.ch1.set_r.volt.mock_calls, [])
+        self.assertEqual(worker.failure, '')
+        self.assertTrue(worker.completed)
+        self.assertEqual(store.write_point.call_count, 2)
+        self.assertAlmostEqual(self.dac.dac0.voltage(), .2)
+        self.assertAlmostEqual(self.dac.dac3.voltage(), -.3)
+        for channel in (self.station.smu.ch1, self.station.smu.ch2):
+            self.assertEqual(channel.set_r.volt.mock_calls, [])
+        self.station.smu.enforce_current_compliance.assert_not_called()
 
 
 class DgsUVoltDaqDashboardTests(unittest.TestCase):
@@ -241,8 +248,10 @@ class DgsUVoltDaqDashboardTests(unittest.TestCase):
         self.dashboard.tab_widget.setCurrentIndex(1)
 
     def select(self, axis, key, window=None):
-        combo = getattr(window or self.window, f"ch{axis}_output_combo")
-        combo.setCurrentIndex(combo.findData(key))
+        """Make axis {axis} the output itself, as choosing it in the axis list does: the gate
+        is then driven by that output (the axes' outputs drive V1 and V2)."""
+        combo = getattr(window or self.window, f"c{axis}_axis_combo")
+        combo.setCurrentIndex(combo.findText(cl.SHORT_NAMES[key]))
 
     def stored(self):
         return json.loads((self.directory / "value_storage").read_text())["dual_gate"]
@@ -283,10 +292,13 @@ class DgsUVoltDaqDashboardTests(unittest.TestCase):
     def test_one_dac_output_cannot_drive_both_gates(self):
         self.select(1, "dac:2")
         self.select(2, "dac:2")
-        self.warnings.assert_called_once()
-        self.assertIn("cannot both", self.warnings.call_args.args[2])
+        self.assertIn("Both axes are DAC2", self.window.det_label.text())
+        self.assertFalse(self.window.begin_btn.isEnabled())
         self.assertEqual(self.window.gate_outputs, {1: "dac:2", 2: "smu:2"})
         self.assertEqual(self.window.ch2_output_combo.currentData(), "smu:2")
+        self.warnings.assert_not_called()
+        # The output selectors only show what the axes use.
+        self.assertFalse(self.window.ch1_output_combo.isEnabled())
 
     def test_dac_sweep_records_nan_currents_setpoints_and_outputs(self):
         window = self.window
@@ -299,7 +311,7 @@ class DgsUVoltDaqDashboardTests(unittest.TestCase):
         window.exposure_box.setValue(0.01)
         window.settling_box.setValue(0)
         window.begin_sweep()
-        self.assertFalse(window.ch1_output_combo.isEnabled())
+        self.assertFalse(window.c1_axis_combo.isEnabled())
         self.wait_for(lambda: not window.is_running, timeout=10)
         self.assertTrue(np.all(window.data_measured_mask))
         self.assertTrue(np.all(np.isnan(window.data_current_ch1)))
@@ -308,7 +320,7 @@ class DgsUVoltDaqDashboardTests(unittest.TestCase):
         self.assertAlmostEqual(self.station.dac.dac0.voltage(), 0.01)
         self.assertEqual(self.station.smu.ch1.volt(), 0.0)
         self.assertEqual(self.station.smu.ch2.volt(), 0.0)
-        self.assertTrue(window.ch1_output_combo.isEnabled())
+        self.assertTrue(window.c1_axis_combo.isEnabled())
         self.assertFalse(window.ch1_out_btn.isEnabled())
         files = list(self.directory.rglob("*gate_sweep*.h5"))
         self.assertEqual(len(files), 1)
@@ -351,14 +363,16 @@ class DgsUVoltDaqDashboardTests(unittest.TestCase):
         self.errors.assert_not_called()
         self.warnings.assert_not_called()
 
-    def test_position_dgs_keeps_the_keysight_outputs(self):
-        self.select(1, "dac:0")
+    def test_position_dgs_drives_the_outputs_its_axis_variables_use(self):
+        # Until 27 Nov 2026 Position DGS drove both gates with the Keysight only.
         position = self.dashboard.position_dgs_window
-        self.assertTrue(position.ch1_output_row.isHidden())
-        position.load_storage()
         self.assertEqual(position.gate_outputs, DEFAULT_GATE_OUTPUTS)
-        self.assertTrue(position.ch1_out_btn.isEnabled())
-        self.assertEqual(self.stored()["gate_output_1"], "dac:0")
+        self.select(1, "dac:0", window=position)
+        self.assertEqual(position.gate_outputs, {1: "dac:0", 2: "smu:2"})
+        self.assertFalse(position.ch1_output_row.isHidden())
+        self.assertFalse(position.ch1_out_btn.isEnabled())  # a DAC has no output switch
+        self.assertIn("uVoltDAQ DAC0", position.ch1_box.title())
+        self.warnings.assert_not_called()
 
 
 if __name__ == "__main__":

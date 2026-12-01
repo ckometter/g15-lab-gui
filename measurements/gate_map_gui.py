@@ -41,8 +41,10 @@ import measurement_setup
 from drivers.stanford_sr830 import OVERLOAD_MASK, UNLOCK_MASK
 from electrode_outputs import DEFAULT_WIRING, OUTPUT_CHOICES, ElectrodeSet, MeasurementStopped, RunControl
 from electrode_sweep import (ELECTRODES, ELECTRODE_LABELS, ELECTRODE_SYMBOLS, build_sweep_plan,
-                             coordinate_names, density_field, direct_voltages, electrode_voltages,
-                             estimate_duration, plan_summary, transform_description)
+                             build_variable_plan, direct_voltages, electrode_voltages,
+                             estimate_duration, plan_summary, swept_electrodes)
+import channel_limits as cl
+import sweep_variables as sv
 from gate_safety import GateRampCancelled
 from measurement_data_paths import (dated_measurement_filename, dated_measurement_path, measurement_data_dir,
                                     measurement_device_modes, measurement_start_text, new_measurement_start)
@@ -51,16 +53,21 @@ from measurements.Dual_gate_sweep_gui import ScientificDoubleSpinBox, Scientific
 from measurements.queue_hooks import QueueRunHooks
 from measurements.setup_window import LimitsLine
 from measurements.setup_window import hub as setup_hub
+from measurements.variable_widgets import HoldPanel, VariableCombo, definitions_text
 
 pg.setConfigOption('background', '#ffffff')
 pg.setConfigOption('foreground', '#1e293b')
 
 # Settings every gate-map tab stores; a subclass adds its own to DEFAULTS.
 COMMON_DEFAULTS = {
-    "fixed": "bottom",
+    # The axes: sweep variables of the Measurement setup or wired outputs; the variables held at
+    # a value ([[name, V], ...]); the voltage of an electrode wired to no output (held externally).
+    # Until 27 Nov 2026: a coordinate mode (n0, p0 with delta, or direct), a fixed electrode at
+    # v_fixed (variables_from_coordinates).
+    "x_axis": "",
+    "y_axis": "",
+    "held": [],
     "v_fixed": 0.0,
-    "delta": 0.0,
-    "coordinate_mode": "density",
     "x_start": -1.0, "x_end": 1.0, "x_points": 101,
     "y_start": -1.0, "y_end": 1.0, "y_points": 1,
     "fast_axis": "x",
@@ -303,13 +310,18 @@ def write_file_attributes(f, attrs, schema):
 
 
 def write_plan_datasets(f, plan, grid):
-    """Sweep coordinates, requested electrode voltages and (n0, p0) of every target."""
+    """Sweep coordinates, requested electrode voltages and the axes' values at every target:
+    the sweep variables x and y (since 27 Nov 2026), or (n0, p0) before."""
     x_name, y_name = plan.names
     f.create_dataset("x_coords", data=plan.x).attrs.update(units="V", name=x_name)
     f.create_dataset("y_coords", data=plan.y).attrs.update(units="V", name=y_name)
     grid("target_v_top", plan.vt, "V", "Requested top-gate voltage")
     grid("target_v_bottom", plan.vb, "V", "Requested bottom-gate voltage")
     grid("target_v_sample", plan.vs, "V", "Requested sample voltage")
+    if plan.mode == "variables":
+        grid("x_values", plan.n0, "V", f"{x_name}, a sweep variable of the Measurement setup, at every point")
+        grid("y_values", plan.p0, "V", f"{y_name}, a sweep variable of the Measurement setup, at every point")
+        return
     grid("n0", plan.n0, "V", "Normalized density (1+delta)(Vt-Vs)+(1-delta)(Vb-Vs)")
     grid("p0", plan.p0, "V", "Normalized field (1+delta)(Vt-Vs)-(1-delta)(Vb-Vs)")
 
@@ -324,13 +336,38 @@ def write_metadata(f, settings, value_storage):
 def read_plan_datasets(f):
     return {"x": np.array(f["x_coords"]), "y": np.array(f["y_coords"]),
             "vt": np.array(f["target_v_top"]), "vb": np.array(f["target_v_bottom"]),
-            "vs": np.array(f["target_v_sample"]), "n0": np.array(f["n0"]), "p0": np.array(f["p0"]),
+            "vs": np.array(f["target_v_sample"]),
+            # The axes' values at every point: x_values/y_values since 27 Nov 2026, n0/p0 before.
+            "n0": np.array(f["x_values"] if "x_values" in f else f["n0"]),
+            "p0": np.array(f["y_values"] if "y_values" in f else f["p0"]),
             "order": np.array(f["acquisition_order"])}
 
 
 # ---------------------------------------------------------------------------
 # Window
 # ---------------------------------------------------------------------------
+
+def variables_from_coordinates(settings, wiring):
+    """(x_axis, y_axis, held) for the coordinates the gate-map tabs kept until 27 Nov 2026:
+    direct mode swept the two electrodes the fixed one leaves, by their outputs; density mode
+    swept n0 and p0, now the Measurement setup's variables of those names. A fixed electrode
+    on an output is held there at v_fixed; one wired to no output stays held externally."""
+    fixed = settings.get("fixed") if settings.get("fixed") in ELECTRODES else "bottom"
+    if settings.get("coordinate_mode") == "density":
+        names = ["n0", "p0"]
+    else:  # direct, or a new tab: the other two electrodes' outputs
+        names = [cl.SHORT_NAMES.get(wiring.get(role), "") for role in swept_electrodes(fixed)]
+    held = []
+    if wiring.get(fixed) in cl.OUTPUTS:
+        held = [[cl.SHORT_NAMES[wiring[fixed]], float(settings.get("v_fixed", 0.0))]]
+    return names[0], names[1], held
+
+
+def held_text(settings):
+    """'; holding p0 at 0.3 V and DAC1 at 0 V', or ''."""
+    held = settings.get("held") or []
+    return ("; holding " + " and ".join(f"{name} at {float(value):g} V" for name, value in held)) if held else ""
+
 
 class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
     """Base dashboard tab for maps and line sweeps over the three electrodes."""
@@ -490,8 +527,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         raise NotImplementedError
 
     def start_message(self, settings, plan):
-        return (f"Starting {self.MEASUREMENT_NAME.lower()}: {len(plan.order)} points; fixed "
-                f"{ELECTRODE_LABELS[settings['fixed']]} at {settings['v_fixed']:g} V.")
+        return f"Starting {self.MEASUREMENT_NAME.lower()}: {len(plan.order)} points{held_text(settings)}."
 
     def on_detector_event(self, event):
         """Subclass hook: task events other than log/status/electrodes/point/progress."""
@@ -662,15 +698,19 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         group = QtWidgets.QGroupBox("Measurement")
         form = self._form(group)
         self.add_measurement_rows(form)
-        self.fixed_combo = self._combo([(ELECTRODE_LABELS[name], name) for name in ELECTRODES], self.FIXED_TOOLTIP)
-        form.addRow("DC-fixed electrode", self.fixed_combo)
-        self.v_fixed_spin = self._spin(0.0, -210, 210, "V")
-        form.addRow("V_fixed", self.v_fixed_spin)
-        self.delta_spin = self._spin(0.0, -0.99, 0.99, tooltip="Gate asymmetry delta = (Ct - Cb) / (Ct + Cb)")
-        form.addRow("Asymmetry delta", self.delta_spin)
-        self.mode_combo = self._combo([("n0, p0 (density, field)", "density"),
-                                       ("Electrode voltages (direct)", "direct")])
-        form.addRow("Coordinates", self.mode_combo)
+        # The axes and held values: sweep variables of the Measurement setup over the outputs wired
+        # to the electrodes, or those outputs (sweep_variables.py). Every wired output must be fixed.
+        self.x_axis_combo = VariableCombo(self.wired_outputs)
+        self.x_axis_combo.setToolTip("A sweep variable of the Measurement setup, or a wired output.")
+        form.addRow("X axis", self.x_axis_combo)
+        self.y_axis_combo = VariableCombo(self.wired_outputs)
+        self.y_axis_combo.setToolTip("A sweep variable of the Measurement setup, or a wired output.")
+        form.addRow("Y axis", self.y_axis_combo)
+        self.hold_panel = HoldPanel(self.axis_names, self.wired_outputs, required=self.wired_outputs)
+        form.addRow(self.hold_panel)
+        self.v_fixed_spin = self._spin(0.0, -210, 210, "V", "The voltage of an electrode wired to no output "
+                                       "(held by another source, e.g. grounded through the lock-in).")
+        form.addRow("Electrode held externally at", self.v_fixed_spin)
         self.transform_label = self._note()
         form.addRow(self.transform_label)
         self.wiring_note = self._note()
@@ -688,8 +728,8 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(5)
-        self.x_header = QtWidgets.QLabel("n0")
-        self.y_header = QtWidgets.QLabel("p0")
+        self.x_header = QtWidgets.QLabel("X")
+        self.y_header = QtWidgets.QLabel("Y")
         for column, header in ((1, self.x_header), (2, self.y_header)):
             header.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             header.setStyleSheet("font-weight: bold;")
@@ -901,25 +941,49 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             widget.toggled.connect(self.schedule_preview)
 
     def _connect_preview_signals(self):
-        widgets = (self.v_fixed_spin, self.delta_spin, self.x_start_spin, self.x_end_spin, self.y_start_spin,
+        widgets = (self.v_fixed_spin, self.x_start_spin, self.x_end_spin, self.y_start_spin,
                    self.y_end_spin, self.point_settle_spin, self.line_settle_spin, self.dac_rate_spin,
                    self.x_points_spin, self.y_points_spin,
-                   self.fixed_combo, self.mode_combo, self.fast_combo, *self.wiring_combos.values(),
+                   self.x_axis_combo, self.y_axis_combo, self.fast_combo, *self.wiring_combos.values(),
                    self.serpentine_check, self.ramp_zero_check, *self.detector_preview_widgets())
         for widget in widgets:
             self._connect_preview(widget)
         for combo in self.wiring_combos.values():
-            combo.currentIndexChanged.connect(lambda: self._update_live_electrodes())
-        self.fixed_combo.currentIndexChanged.connect(lambda: self._update_live_electrodes())
+            combo.currentIndexChanged.connect(lambda: self.on_wiring_changed())
+        for combo in (self.x_axis_combo, self.y_axis_combo):
+            combo.currentTextChanged.connect(lambda _text: self.on_axis_changed())
+        self.hold_panel.changed.connect(self.schedule_preview)
+        self.hold_panel.changed.connect(lambda: self._update_live_electrodes())
         self.v_fixed_spin.valueChanged.connect(lambda: self._update_live_electrodes())
+
+    # -- axes ----------------------------------------------------------------------
+    def wired_outputs(self):
+        """The outputs wired to an electrode now (not "Not driven")."""
+        combos = getattr(self, "wiring_combos", None) or {}
+        wired = {combo.currentData() for combo in combos.values()} - {None, "none"}
+        return tuple(output for output in cl.OUTPUTS if output in wired)
+
+    def axis_names(self):
+        return [self.x_axis_combo.name(), self.y_axis_combo.name()]
+
+    def on_wiring_changed(self):
+        """Other outputs can be axes now; the held variables must fix the new ones too."""
+        for combo in (self.x_axis_combo, self.y_axis_combo):
+            combo.refresh()
+        self.hold_panel.refresh()
+        self._update_live_electrodes()
+
+    def on_axis_changed(self):
+        self.hold_panel.refresh()  # drops a hold of an axis, adds what the axes need
+        self._update_labels()
 
     # -- settings --------------------------------------------------------------
     def collect_settings(self):
         settings = {
-            "fixed": self.fixed_combo.currentData(),
+            "x_axis": self.x_axis_combo.name(),
+            "y_axis": self.y_axis_combo.name(),
+            "held": self.hold_panel.queue_value(),
             "v_fixed": self.v_fixed_spin.value(),
-            "delta": self.delta_spin.value(),
-            "coordinate_mode": self.mode_combo.currentData(),
             "x_start": self.x_start_spin.value(), "x_end": self.x_end_spin.value(),
             "x_points": self.x_points_spin.value(),
             "y_start": self.y_start_spin.value(), "y_end": self.y_end_spin.value(),
@@ -943,6 +1007,9 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         wiring = dict(self.DEFAULT_WIRING)
         if isinstance(settings.get("wiring"), dict):
             wiring.update({k: v for k, v in settings["wiring"].items() if k in ELECTRODES})
+        if not settings.get("x_axis") and ("coordinate_mode" in settings or not s.get("x_axis")):
+            # Saved before 27 Nov 2026, or a new tab without default axes: the old coordinates.
+            s["x_axis"], s["y_axis"], s["held"] = variables_from_coordinates(settings, wiring)
         widgets = [w for w in self.findChildren(QtWidgets.QWidget)
                    if isinstance(w, (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox, QtWidgets.QCheckBox,
                                      QtWidgets.QLineEdit))]
@@ -955,10 +1022,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
 
     def _apply_values(self, s, wiring):
         self.apply_detector_values(s)
-        self._set_combo(self.fixed_combo, s["fixed"])
         self.v_fixed_spin.setValue(float(s["v_fixed"]))
-        self.delta_spin.setValue(float(s["delta"]))
-        self._set_combo(self.mode_combo, s["coordinate_mode"])
         self.x_start_spin.setValue(float(s["x_start"]))
         self.x_end_spin.setValue(float(s["x_end"]))
         self.x_points_spin.setValue(int(s["x_points"]))
@@ -972,6 +1036,10 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.ramp_zero_check.setChecked(bool(s["ramp_to_zero"]))
         for role, combo in self.wiring_combos.items():
             self._set_combo(combo, wiring[role])
+        # The axes and held values after the wiring: the axes may be wired outputs.
+        for combo, key in ((self.x_axis_combo, "x_axis"), (self.y_axis_combo, "y_axis")):
+            combo.set_name(str(s[key]))
+        self.hold_panel.set_holds(s["held"] if isinstance(s["held"], list) else [])
         self.dac_rate_spin.setValue(float(s["dac_ramp_rate"]))
         self._set_combo(self.aux_combo, s["aux_adc"])
         self.comment_edit.setText(str(s["comment"]))
@@ -1016,6 +1084,17 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
     # -- derived settings ------------------------------------------------------
     @staticmethod
     def build_plan(settings):
+        if "x_axis" in settings:
+            # The run's own record of the variables (a file), or the Measurement setup's.
+            variables = (sv.Variables.from_list(settings["variables"]) if "variables" in settings
+                         else measurement_setup.variables())
+            return build_variable_plan(
+                variables=variables, wiring=settings["wiring"], x_axis=settings["x_axis"],
+                y_axis=settings["y_axis"], held=settings["held"], v_external=settings["v_fixed"],
+                x_start=settings["x_start"], x_end=settings["x_end"], x_points=settings["x_points"],
+                y_start=settings["y_start"], y_end=settings["y_end"], y_points=settings["y_points"],
+                fast_axis=settings["fast_axis"], serpentine=settings["serpentine"])
+        # A file saved before 27 Nov 2026: n0, p0 with delta, or direct electrode voltages.
         return build_sweep_plan(
             mode=settings["coordinate_mode"], fixed=settings["fixed"], delta=settings["delta"],
             v_fixed=settings["v_fixed"], x_start=settings["x_start"], x_end=settings["x_end"],
@@ -1025,13 +1104,18 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
     def make_electrodes(self, settings, read_setpoints=False):
         """The electrodes with the Measurement setup's channel limits and, for difference
         limits, the other outputs' last known voltages (read_setpoints=True reads them)."""
-        return ElectrodeSet(self.station, settings["wiring"], fixed=settings["fixed"],
+        return ElectrodeSet(self.station, settings["wiring"], fixed=settings.get("fixed"),
                             fixed_voltage=settings["v_fixed"], limits=measurement_setup.limits(),
                             fixed_setpoints=cl.known_setpoints(read=read_setpoints),
-                            dac_ramp_rate=settings["dac_ramp_rate"])
+                            dac_ramp_rate=measurement_setup.ramp_rates())
 
     @staticmethod
     def coordinate_targets(settings, x, y):
+        """{role: V} at the axes' values (x, y), with the held variables."""
+        if "x_axis" in settings:
+            plan = GateMapWindow.build_plan({**settings, "x_start": x, "x_end": x, "x_points": 1,
+                                             "y_start": y, "y_end": y, "y_points": 1})
+            return {"top": float(plan.vt[0, 0]), "bottom": float(plan.vb[0, 0]), "sample": float(plan.vs[0, 0])}
         if settings["coordinate_mode"] == "density":
             vt, vb, vs = electrode_voltages(x, y, delta=settings["delta"], v_fixed=settings["v_fixed"],
                                             fixed=settings["fixed"])
@@ -1057,7 +1141,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
 
     # -- labels and preview ------------------------------------------------------
     def _update_labels(self):
-        x_name, y_name = coordinate_names(self.mode_combo.currentData(), self.fixed_combo.currentData())
+        x_name, y_name = self.axis_names()
         self.x_header.setText(x_name)
         self.y_header.setText(y_name)
         cut_name = x_name if self.cut_combo.currentData() == "x" else y_name
@@ -1073,6 +1157,23 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         for plot in self._plot_widgets():
             configure_plot_axes(plot)
 
+    def transform_text(self, settings):
+        """What the axes and held variables are, from the Measurement setup."""
+        names = [settings["x_axis"], settings["y_axis"]] + [name for name, _value in settings["held"]]
+        parts = [definitions_text(names)] if definitions_text(names) else []
+        external = [ELECTRODE_LABELS[role] for role in ELECTRODES if settings["wiring"].get(role) == "none"]
+        if external:
+            parts.append(f"{' and '.join(external)} held externally at {settings['v_fixed']:g} V")
+        return " · ".join(parts) if parts else "The axes are wired outputs."
+
+    def axis_values_at(self, voltages, settings):
+        """(x, y): the axes' values at these electrode voltages ({role: V})."""
+        variables = (sv.Variables.from_list(settings["variables"]) if "variables" in settings
+                     else measurement_setup.variables())
+        by_output = {settings["wiring"][role]: value for role, value in voltages.items()
+                     if settings["wiring"].get(role) in cl.OUTPUTS}
+        return tuple(float(variables.require(name).value(by_output)) for name in (settings["x_axis"], settings["y_axis"]))
+
     def schedule_preview(self, *args):
         self._preview_timer.start()
 
@@ -1080,8 +1181,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self._update_labels()
         try:
             settings = self.collect_settings()
-            self.transform_label.setText(transform_description(settings["coordinate_mode"], settings["fixed"],
-                                                               settings["delta"], settings["v_fixed"]))
+            self.transform_label.setText(self.transform_text(settings))
         except Exception as exc:
             self.transform_label.setText(str(exc))
         try:
@@ -1118,11 +1218,11 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
 
     @staticmethod
     def ramp_rates(settings, electrodes):
-        """Per-electrode ramp rate: DAC from this tab, Keysight from the Dual-Gate setting."""
+        """Per-electrode ramp rate: the Measurement setup's for its output."""
         rates = {}
         for role, output in electrodes.outputs.items():
             if output.kind == "dac":
-                rates[role] = float(settings["dac_ramp_rate"])
+                rates[role] = float(measurement_setup.ramp_rate(settings["wiring"][role]))
             elif output.kind == "smu":
                 try:
                     rates[role] = float(output.channel.ramp_rate())
@@ -1239,7 +1339,8 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             return
         if self.busy():
             return
-        settings = self.collect_settings()
+        # The run keeps the variables' definitions with its settings, so its file is complete.
+        settings = {**self.collect_settings(), "variables": measurement_setup.variables().to_list()}
         try:
             plan, electrodes, extra = self.validate_run(settings, read_setpoints=True)
             measurement_setup.require_confirmed(electrodes.driven_outputs().values())
@@ -1475,9 +1576,8 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             lines.append(f"{ELECTRODE_SYMBOLS[role]:>9} {setpoint:+.5f} V{leak_text}")
         self._last_currents = currents
         try:
-            vt, vb, vs = (values[r][0] for r in ELECTRODES)
-            n0, p0 = density_field(vt, vb, vs, delta=self.delta_spin.value())
-            lines.append(f"       n0 {n0:+.5f} V   p0 {p0:+.5f} V")
+            here = self.axis_values_at({role: values[role][0] for role in ELECTRODES}, self.collect_settings())
+            lines.append("   ".join(f"{name} {value:+.5f} V" for name, value in zip(self.axis_names(), here)))
         except Exception:
             pass
         self.live_electrode_label.setText("\n".join(lines))
@@ -1609,8 +1709,10 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         settings = self.run_settings or {}
         x_name, y_name = self.plan.names
         attrs = {
-            "fixed_electrode": self.plan.fixed, "v_fixed_V": self.plan.v_fixed, "delta": self.plan.delta,
+            # The axes are sweep variables of the Measurement setup (its sweep_variables_json):
+            # x_name, y_name and the held variables; v_fixed_V is an electrode held externally.
             "coordinate_mode": self.plan.mode, "x_name": x_name, "y_name": y_name,
+            "held_variables": [list(item) for item in self.plan.held], "v_fixed_V": self.plan.v_fixed,
             "fast_axis": self.plan.fast_axis, "serpentine": self.plan.serpentine,
             "wiring": settings.get("wiring", {}), "electrode_modes": self.electrode_modes,
             "device_modes": self.measurement_device_modes,

@@ -12,17 +12,25 @@ dependency. The conventions are those of the qcodes-qpg scripts
 One electrode is held at ``v_fixed`` and the other two follow from (n0, p0),
 or, in direct mode, are swept directly. Every physical target of a sweep is
 built and checked before anything moves; nothing is clipped.
+
+Since 27 Nov 2026 the tabs sweep the Measurement setup's sweep variables instead
+(build_variable_plan, sweep_variables.py): any two of them or of the wired outputs as
+axes, the others held at a value, solved for the outputs wired to the electrodes. The
+(n0, p0, delta) coordinates above remain for the files saved before.
 """
 from dataclasses import dataclass, field
 import math
 
 import numpy as np
 
+import channel_limits as cl
+import sweep_variables as sv
+
 ELECTRODES = ("top", "bottom", "sample")
 ELECTRODE_LABELS = {"top": "Top gate", "bottom": "Bottom gate", "sample": "Sample"}
 ELECTRODE_SYMBOLS = {"top": "V_top", "bottom": "V_bottom", "sample": "V_sample"}
 
-COORDINATE_MODES = ("density", "direct")
+COORDINATE_MODES = ("density", "direct")  # files saved before 27 Nov 2026; since then "variables"
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +149,11 @@ class SweepPlan:
     fast_axis: str
     serpentine: bool
     order: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=int))
+    # "variables" mode: the axes' names and the held (name, value) pairs; n0 and p0 then hold
+    # the x and y values of every point.
+    x_name: str = ""
+    y_name: str = ""
+    held: tuple = ()
 
     @property
     def shape(self):
@@ -148,6 +161,8 @@ class SweepPlan:
 
     @property
     def names(self):
+        if self.mode == "variables":
+            return self.x_name, self.y_name
         return coordinate_names(self.mode, self.fixed)
 
     def targets(self, iy, ix):
@@ -205,6 +220,59 @@ def build_sweep_plan(*, mode, fixed, delta, v_fixed, x_start, x_end, x_points,
     order = np.column_stack([iy, ix]).astype(int)
     return SweepPlan(mode, fixed, delta, v_fixed, x, y, np.array(vt), np.array(vb),
                      np.array(vs), np.array(n0), np.array(p0), fast_axis, bool(serpentine), order)
+
+
+def acquisition_order(nx, ny, fast_axis, serpentine):
+    """(N, 2) array of (iy, ix): the fast axis inner, every second line reversed with serpentine."""
+    if fast_axis == "x":
+        iy, ix = np.divmod(np.arange(ny * nx), nx)
+        if serpentine:
+            ix = np.where(iy % 2 == 1, nx - 1 - ix, ix)
+    else:
+        ix, iy = np.divmod(np.arange(ny * nx), ny)
+        if serpentine:
+            iy = np.where(ix % 2 == 1, ny - 1 - iy, iy)
+    return np.column_stack([iy, ix]).astype(int)
+
+
+def build_variable_plan(*, variables, wiring, x_axis, y_axis, held=(), v_external=0.0, x_start, x_end,
+                        x_points, y_start, y_end, y_points, fast_axis="x", serpentine=False):
+    """Every electrode target of a sweep of two sweep variables (or wired outputs), with the
+    ``held`` (name, value) pairs, before any hardware access.
+
+    The variables are solved together for the outputs wired to the electrodes
+    (sweep_variables.solve); together they must fix every wired output. An electrode wired to
+    no output ("none") is held externally at ``v_external``.
+    """
+    if fast_axis not in ("x", "y"):
+        raise ValueError("Fast axis must be 'x' or 'y'.")
+    v_external = float(v_external)
+    if not math.isfinite(v_external):
+        raise ValueError("The voltage of an electrode held externally must be finite.")
+    x = axis_values(x_start, x_end, x_points)
+    y = axis_values(y_start, y_end, y_points)
+    if x.size * y.size > 1_000_000:
+        raise ValueError("A gate map is limited to 1,000,000 points.")
+    for name, label in ((x_axis, "X"), (y_axis, "Y")):
+        if not name or name in sv.OTHER_AXES:
+            raise ValueError(f"The {label} axis must be a sweep variable of the Measurement setup or a wired output.")
+    driven = {role: wiring.get(role) for role in ELECTRODES if wiring.get(role) not in (None, "none")}
+    outputs = tuple(output for output in cl.OUTPUTS if output in set(driven.values()))
+    xx, yy = np.meshgrid(x, y)
+    held = tuple((str(name), float(value)) for name, value in held)
+    settings = [(x_axis, xx), (y_axis, yy)] + list(held)
+    for name, _values in settings:
+        variable = variables.require(name)
+        stray = [output for output in variable.outputs if output not in outputs]
+        if stray:
+            raise ValueError(f"{variable.name} uses {sv.output_list(stray)}, which no electrode is wired to here.")
+    volts = sv.solve(variables, settings, required=outputs)
+    grids = {role: (np.array(volts[driven[role]], dtype=float) if role in driven
+                    else np.full(xx.shape, v_external)) for role in ELECTRODES}
+    order = acquisition_order(len(x), len(y), fast_axis, serpentine)
+    return SweepPlan("variables", None, None, v_external, x, y, grids["top"], grids["bottom"], grids["sample"],
+                     xx.copy(), yy.copy(), fast_axis, bool(serpentine), order,
+                     x_name=str(x_axis), y_name=str(y_axis), held=held)
 
 
 # ---------------------------------------------------------------------------

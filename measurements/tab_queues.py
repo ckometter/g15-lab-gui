@@ -20,20 +20,22 @@ from PyQt6 import QtCore, QtWidgets
 import channel_limits as cl
 import measurement_queue as mq
 import measurement_setup
-from electrode_sweep import ELECTRODE_LABELS, coordinate_names, estimate_duration
+from electrode_sweep import ELECTRODE_LABELS, estimate_duration
 from gate_safety import map_gate_targets, validate_gate_targets, validate_map_gate_targets
 from measurement_data_paths import dated_measurement_filename, measurement_data_dir, measurement_device_modes
+from dgs_gate_outputs import is_dac_output, validate_gate_output_targets
 from measurements.dgs_queue import DualGateQueueAdapter
 from measurements.queue_panel import QueueAdapter
 from position_dgs import MAX_SCAN_POSITIONS, scan_axis
 from scanner_safety import validate_map_scanner_targets
 
-KEYSIGHT = ("smu:1", "smu:2")
 
 
 # -- fields ------------------------------------------------------------------------------
 def widget_value(widget):
     """The value a field holds now, as an entry keeps it; text typed but not entered counts."""
+    if hasattr(widget, "queue_value"):  # e.g. the held variables (measurements/variable_widgets.py)
+        return widget.queue_value()
     if isinstance(widget, QtWidgets.QAbstractSpinBox):
         widget.interpretText()
         return int(widget.value()) if isinstance(widget, QtWidgets.QSpinBox) else float(widget.value())
@@ -47,7 +49,11 @@ def widget_value(widget):
 
 
 def set_widget_value(widget, value):
-    if isinstance(widget, QtWidgets.QAbstractSpinBox):
+    if hasattr(widget, "set_queue_value"):
+        widget.set_queue_value(value)
+    elif hasattr(widget, "set_name"):  # a sweep variable chooser shows a name the setup lacks, too
+        widget.set_name(value)
+    elif isinstance(widget, QtWidgets.QAbstractSpinBox):
         widget.setValue(value)
     elif isinstance(widget, QtWidgets.QCheckBox):
         widget.setChecked(bool(value))
@@ -59,6 +65,10 @@ def set_widget_value(widget, value):
 
 def widget_problem(label, widget, value):
     """Why the field cannot hold value exactly (it would clamp, round or ignore it), or None."""
+    if hasattr(widget, "queue_problem"):
+        return widget.queue_problem(label, value)
+    if hasattr(widget, "set_name"):
+        return None if isinstance(value, str) else f"{label} must be the name of a sweep variable."
     if isinstance(widget, QtWidgets.QCheckBox):
         return None if isinstance(value, bool) else f"{label} must be true or false."
     if isinstance(widget, QtWidgets.QComboBox):
@@ -344,11 +354,11 @@ class FieldQueueAdapter(QueueAdapter):
 class BVSweepQueueAdapter(FieldQueueAdapter):
     key, title = "bv_sweep", "B/V Sweep"
     FIELDS = {
-        "v_start": ("v_start", "Control start"), "v_end": ("v_end", "Control end"),
-        "v_pts": ("v_pts", "Control points"),
+        "sweep_variable": ("sweep_variable_combo", "Swept variable"),
+        "v_start": ("v_start", "Sweep start"), "v_end": ("v_end", "Sweep end"),
+        "v_pts": ("v_pts", "Sweep points"),
+        "held": ("hold_panel", "Held variables"),
         "b_start": ("b_start", "Field start"), "b_end": ("b_end", "Field end"), "b_pts": ("b_pts", "Field points"),
-        "control_coeff_ch1": ("control_coeff_ch1", "Control coefficient of CH1"),
-        "control_coeff_ch2": ("control_coeff_ch2", "Control coefficient of CH2"),
         "variable_order": ("variable_order", "Variable order"), "serpentine": ("serpentine", "Serpentine"),
         "settling_time": ("settling_box", "Settling time"), "exposure_time": ("exposure_box", "Exposure"),
         "faraday_comp": ("faraday_comp", "Faraday compensation"), "faraday_rot": ("faraday_rot", "Faraday rotation"),
@@ -358,11 +368,12 @@ class BVSweepQueueAdapter(FieldQueueAdapter):
 
     def summary(self, s):
         try:
-            parts = [f"{range_text('Control', s['v_start'], s['v_end'], s['v_pts'])} × "
-                     f"{range_text('B', s['b_start'], s['b_end'], s['b_pts'], 'T')}",
-                     f"control = {s['control_coeff_ch1']:g}·CH1 + {s['control_coeff_ch2']:g}·CH2",
-                     s["variable_order"] + (", serpentine" if s["serpentine"] else ""),
-                     f"{s['exposure_time']:g} s exposure, {s['settling_time']:g} s settling"]
+            parts = [f"{range_text(s['sweep_variable'], s['v_start'], s['v_end'], s['v_pts'])} × "
+                     f"{range_text('B', s['b_start'], s['b_end'], s['b_pts'], 'T')}"]
+            if s["held"]:
+                parts.append("hold " + ", ".join(f"{name} at {float(value):g} V" for name, value in s["held"]))
+            parts += [s["variable_order"] + (", serpentine" if s["serpentine"] else ""),
+                      f"{s['exposure_time']:g} s exposure, {s['settling_time']:g} s settling"]
             ends = [text for key, text in (("end_ramp_ground", "gates to 0 V"), ("end_ramp_zero", "field to 0 T"))
                     if s.get(key)]
             if ends:
@@ -372,13 +383,22 @@ class BVSweepQueueAdapter(FieldQueueAdapter):
             return "(these settings cannot be read)"
 
     def tab_problems(self, s):
-        from measurements.B_V_sweep_gui import control_to_gate_voltages
+        from measurements.B_V_sweep_gui import control_outputs, control_to_gate_voltages
         try:
-            v1, v2 = control_to_gate_voltages(axis_values(s["v_start"], s["v_end"], s["v_pts"]),
-                                              s["control_coeff_ch1"], s["control_coeff_ch2"])
+            # The outputs the variables drive are the gates; a gate they do not use stays where it
+            # is: read it, as Begin does.
+            variables = measurement_setup.variables()
+            slots, driven = control_outputs(variables, s["sweep_variable"], s["held"])
+            v1, v2 = control_to_gate_voltages(axis_values(s["v_start"], s["v_end"], s["v_pts"]), variables,
+                                              s["sweep_variable"], s["held"],
+                                              present=cl.known_setpoints(tuple(slots.values()), read=True))
             validate_gate_targets(v1, v2)
-            measurement_setup.limits().check({"smu:1": v1, "smu:2": v2}, fixed=fixed_outputs(KEYSIGHT))
-            measurement_setup.require_confirmed(KEYSIGHT)
+            validate_gate_output_targets(v1, v2, slots)
+            measurement_setup.limits().check({slots[axis]: values for axis, values in ((1, v1), (2, v2))
+                                              if slots[axis] in driven}, fixed=fixed_outputs(driven))
+            measurement_setup.require_confirmed(driven)
+            if any(is_dac_output(output) for output in driven) and getattr(self.window.station, "dac", None) is None:
+                raise RuntimeError("The uVoltDAQ is not initialized. Connect it in the Device Manager.")
         except (ValueError, RuntimeError) as exc:
             return [str(exc)]
         return []
@@ -398,34 +418,18 @@ class BVSweepQueueAdapter(FieldQueueAdapter):
 
 
 # -- Vector Map, Scalar Map ----------------------------------------------------------------
-def map_coefficients(storage_path):
-    """(a, b, c, d) of the maps' virtual gates, as their Begin reads them from value_storage."""
-    a, b, c, d = 1.0, 0.0, 0.0, 1.0
-    try:
-        storage = json.loads(Path(storage_path).read_text(encoding="utf-8"))
-        shared, dual, bv = (storage.get(key) or {} for key in ("shared", "dual_gate", "bv_sweep"))
-        a = shared.get("coeff_a", dual.get("dg_coeff_a", bv.get("bv_coeff_a", 1.0)))
-        b = shared.get("coeff_b", dual.get("dg_coeff_b", bv.get("bv_coeff_b", 0.0)))
-        c = shared.get("coeff_c", dual.get("dg_coeff_c", bv.get("bv_coeff_c", 0.0)))
-        d = shared.get("coeff_d", dual.get("dg_coeff_d", bv.get("bv_coeff_d", 1.0)))
-    except (OSError, ValueError, AttributeError):
-        pass
-    return float(a), float(b), float(c), float(d)
-
-
 class MapQueueAdapter(FieldQueueAdapter):
     COPY_PREFIX = "map"
     FIELDS = {
         "x_param": ("x_param_cb", "X parameter"), "y_param": ("y_param_cb", "Y parameter"),
         "x_start": ("x_start_spin", "X start"), "x_end": ("x_end_spin", "X end"), "x_pts": ("x_pts_spin", "X points"),
         "y_start": ("y_start_spin", "Y start"), "y_end": ("y_end_spin", "Y end"), "y_pts": ("y_pts_spin", "Y points"),
+        "held": ("hold_panel", "Held variables"),
     }
 
     def map_params(self, s):
-        w = self.window
-        a, b, c, d = map_coefficients(Path(self.data_root()) / "value_storage")
-        return {**s, "coeff_a": a, "coeff_b": b, "coeff_c": c, "coeff_d": d,
-                "c1_name": getattr(w, "c1_name", "Vc1"), "c2_name": getattr(w, "c2_name", "Vc2")}
+        """What the map's Begin passes for the gates: the setup's sweep variables (gate_safety.map_gate_targets)."""
+        return {**s, "variables": measurement_setup.variables()}
 
     def summary(self, s):
         try:
@@ -433,7 +437,10 @@ class MapQueueAdapter(FieldQueueAdapter):
                 name = s[f"{prefix}_param"]
                 return range_text(name, s[f"{prefix}_start"], s[f"{prefix}_end"], s[f"{prefix}_pts"],
                                   "T" if name == "B" else "V")
-            return f"{axis('x')} × {axis('y')}"
+            text = f"{axis('x')} × {axis('y')}"
+            if s["held"]:
+                text += " · hold " + ", ".join(f"{name} at {float(value):g} V" for name, value in s["held"])
+            return text
         except (KeyError, TypeError, ValueError):
             return "(these settings cannot be read)"
 
@@ -444,10 +451,12 @@ class MapQueueAdapter(FieldQueueAdapter):
         try:
             validate_map_scanner_targets(getattr(self.window.station, "piezo300", None), params, x, y)
             validate_map_gate_targets(params, x, y)
-            targets = {f"smu:{number}": values for number, values in map_gate_targets(params, x, y).items()}
+            targets = map_gate_targets(params, x, y)  # {output: grid}, Keysight channels or DACs
             if targets:
-                measurement_setup.limits().check(targets, fixed=fixed_outputs(KEYSIGHT), context="Map")
+                measurement_setup.limits().check(targets, fixed=fixed_outputs(targets), context="Map")
                 measurement_setup.require_confirmed(targets)
+                if any(is_dac_output(output) for output in targets) and getattr(self.window.station, "dac", None) is None:
+                    raise RuntimeError("The uVoltDAQ is not initialized. Connect it in the Device Manager.")
         except (ValueError, RuntimeError) as exc:
             return [str(exc)]
         return []
@@ -535,10 +544,10 @@ class GateMapQueueAdapter(FieldQueueAdapter):
 
     def summary(self, s):
         try:
-            x_name, y_name = coordinate_names(s["coordinate_mode"], s["fixed"])
-            parts = [f"{range_text(x_name, s['x_start'], s['x_end'], s['x_points'])} × "
-                     f"{range_text(y_name, s['y_start'], s['y_end'], s['y_points'])}",
-                     f"{ELECTRODE_LABELS[s['fixed']].lower()} at {float(s['v_fixed']):g} V"]
+            parts = [f"{range_text(s['x_axis'], s['x_start'], s['x_end'], s['x_points'])} × "
+                     f"{range_text(s['y_axis'], s['y_start'], s['y_end'], s['y_points'])}"]
+            if s["held"]:
+                parts.append("hold " + ", ".join(f"{name} at {float(value):g} V" for name, value in s["held"]))
             if s.get("ramp_to_zero"):
                 parts.append("then 0 V")
             return " · ".join(parts)

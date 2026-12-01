@@ -28,8 +28,9 @@ The loop order is **Y line → X pixel → full standalone DGS**: hold one gate
 fixed while sweeping the other, repeat for every value of the held gate, and
 only then move to the next X pixel. The sweep-mode selector and serpentine
 checkbox affect the gates within that pixel; they do not change the scanner
-raster. Scanner X/Y voltages are separate from the Keysight gate voltages and
-never enter the gate transformation. At the next pixel, the same complete gate
+raster. Scanner X/Y voltages are separate from the gate voltages and never enter
+the gate transformation. The gates are the outputs the axis variables use, Keysight
+or uVoltDAQ, as in Dual-Gate (until 27 Nov 2026 the Keysight only). At the next pixel, the same complete gate
 sequence starts again. The status shows the acquiring scanner pixel and gate
 point count, while the selected-pixel label identifies the DGS being displayed.
 An unexpectedly incomplete DGS stops the scan before another scanner move.

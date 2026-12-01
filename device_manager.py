@@ -10,6 +10,7 @@ from datetime import datetime
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 import channel_limits
+import measurement_setup
 import station_setup
 from measurements.setup_window import hub as setup_hub
 from station_devices import DEVICE_LABELS, DEVICE_NAMES, configure_device, ensure_simulated_devices
@@ -416,6 +417,9 @@ class DeviceManagerWindow(QtWidgets.QMainWindow):
         component = self.station.components.get(name)
         previous = self._output_instruments.get(name)
         self._output_instruments[name] = component
+        if component is not None and component is not previous:
+            # A new Keysight takes the Measurement setup's current limits (confirmed before any ramp).
+            measurement_setup.apply_output_settings(self.station)
         if component is None or component is previous or getattr(component, "simulated", True):
             return
         guard = channel_limits.guard()

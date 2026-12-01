@@ -11,8 +11,8 @@ import h5py
 import numpy as np
 from PyQt6 import QtCore
 
-from measurements.Dual_gate_sweep_gui import SweepWorker, validate_dgs_parameters, require_voltage_source_modes
-from dgs_gate_outputs import DEFAULT_GATE_OUTPUTS, normalize_gate_outputs
+from measurements.Dual_gate_sweep_gui import SweepWorker, validate_dgs_parameters
+from dgs_gate_outputs import normalize_gate_outputs, require_gate_outputs_ready
 from scanner_safety import SafeScannerMotion
 
 # The PSDGS scanner safety limit lives here. Applies to X/Y offsets, NOT gates.
@@ -239,11 +239,12 @@ class PositionSweepWorker(SweepWorker):
                 for value in np.concatenate((x, y)):
                     self.station.piezo300.scanner_settings.validate(value)
             plan = validate_dgs_parameters(self.params)
-            if normalize_gate_outputs(self.params.get('gate_outputs')) != DEFAULT_GATE_OUTPUTS:
-                raise ValueError('Position scans drive both gates with the Keysight only.')
+            outputs = normalize_gate_outputs(self.params.get('gate_outputs'))
             scanner_state(self.station.piezo300)  # Both axes before any write.
-            require_voltage_source_modes(self.station.smu)
-            self.station.smu.enforce_current_compliance()
+            # The gates as the Dual-Gate sweep checks them: a Keysight channel in voltage mode with
+            # its compliance confirmed, a uVoltDAQ DAC's setpoint within range (DAC gates since
+            # 27 Nov 2026; before, Position DGS drove both gates with the Keysight only).
+            require_gate_outputs_ready(self.gate, outputs)
             self.store.set_status('running')
             count = 0
             gate_points = plan.points  # only the gate points within the channel limits

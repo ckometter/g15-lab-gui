@@ -1,11 +1,13 @@
-"""The Measurement setup: the sample name, the data folder and the channel limits.
+"""The Measurement setup: the sample name, the data folder, the channel limits, how each output
+ramps and the sweep variables.
 
 These belong to the sample and the cooldown, not to a tab, so they are set in one place:
 the dashboard asks for them when it opens from the Device Manager (filled in with the last
 values), and again after the Keysight or the uVoltDAQ connects, for that instrument's outputs.
 Every tab uses them: the limits (channel_limits.py), the folder files go to
-(measurement_data_paths.py) and the sample name, which every data file records together with
-the limits it ran with. They are saved in measurement_setup.json next to the code, not in
+(measurement_data_paths.py), the sweep variables its axes and held values are made of
+(sweep_variables.py) and the sample name, which every data file records together with the
+limits and variables it ran with. They are saved in measurement_setup.json next to the code, not in
 value_storage, so that a tab saving its own settings cannot overwrite them. A missing or
 unreadable file gives -1 V to +1 V for every output, never the instruments' full range.
 """
@@ -13,15 +15,71 @@ import json
 import math
 import os
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import channel_limits as cl
 import measurement_data_paths
+import sweep_variables as sv
+from gate_safety import (DEFAULT_GATE_RAMP_RATE_V_PER_S, GATE_CURRENT_COMPLIANCE_A,
+                         validate_current_compliance)
 
 SETUP_FILENAME = "measurement_setup.json"
 CODE_DIR = Path(__file__).resolve().parent
-VERSION = 1
+VERSION = 3  # 2: with the sweep variables, 3: with the ramp rates and current limits (27 Nov 2026)
+RAMP_RATE_RANGE_V_PER_S = (1e-4, 10.0)
+KEYSIGHT_OUTPUTS = ("smu:1", "smu:2")
+
+
+@dataclass(frozen=True)
+class OutputSettings:
+    """How every tab and the Gates panel move each output: its ramp rate (V/s) and, for a Keysight
+    channel, its current limit (A). Until 27 Nov 2026 the Dual-Gate tab kept both for its two
+    gates, and Capacitance and Transport a DAC ramp rate of their own."""
+    ramp_rates: tuple = ()      # ((output, V/s), ...): outputs left out ramp at the default
+    current_limits: tuple = ()  # (("smu:1", A), ("smu:2", A)): left out, the gate default
+
+    def __post_init__(self):
+        rates, limits = dict(self.ramp_rates), dict(self.current_limits)
+        for output, rate in rates.items():
+            if output not in cl.OUTPUTS:
+                raise ValueError(f"there is no output {output!r}")
+            low, high = RAMP_RATE_RANGE_V_PER_S
+            if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not low <= float(rate) <= high:
+                raise ValueError(f"the ramp rate of {cl.SHORT_NAMES[output]} must be {low:g} to {high:g} V/s")
+        for output, limit in limits.items():
+            if output not in KEYSIGHT_OUTPUTS:
+                raise ValueError(f"only Keysight CH1 and CH2 have a current limit, not {output!r}")
+            if isinstance(limit, bool) or not isinstance(limit, (int, float)):
+                raise ValueError(f"the current limit of {cl.SHORT_NAMES[output]} must be a number")
+            validate_current_compliance(limit)
+        # Only what differs from the defaults, so that equal settings compare equal.
+        object.__setattr__(self, "ramp_rates", tuple(
+            (output, float(rates[output])) for output in cl.OUTPUTS
+            if output in rates and not math.isclose(float(rates[output]), DEFAULT_GATE_RAMP_RATE_V_PER_S,
+                                                    rel_tol=1e-9, abs_tol=0)))
+        object.__setattr__(self, "current_limits", tuple(
+            (output, float(limits[output])) for output in KEYSIGHT_OUTPUTS
+            if output in limits and not math.isclose(float(limits[output]), GATE_CURRENT_COMPLIANCE_A,
+                                                     rel_tol=1e-9, abs_tol=0)))
+
+    def ramp_rate(self, output):
+        return dict(self.ramp_rates).get(output, DEFAULT_GATE_RAMP_RATE_V_PER_S)
+
+    def current_limit(self, output):
+        return dict(self.current_limits).get(output, GATE_CURRENT_COMPLIANCE_A)
+
+    def to_dict(self):
+        return {"ramp_rates": dict(self.ramp_rates), "current_limits": dict(self.current_limits)}
+
+    @classmethod
+    def from_dict(cls, data):
+        if not isinstance(data, dict):
+            raise ValueError("the output settings are not a table")
+        rates, limits = data.get("ramp_rates", {}), data.get("current_limits", {})
+        if not isinstance(rates, dict) or not isinstance(limits, dict):
+            raise ValueError("the ramp rates or current limits are not tables")
+        return cls(tuple(rates.items()), tuple(limits.items()))
 ROLE_LABELS = {"top": "top gate", "bottom": "bottom gate", "sample": "sample"}
 
 
@@ -30,6 +88,8 @@ class MeasurementSetup:
     sample_name: str = ""
     data_folder: str = ""  # "" means the data folder inside the code folder
     limits: cl.ChannelLimits = field(default_factory=cl.ChannelLimits)
+    variables: sv.Variables = field(default_factory=sv.Variables)
+    outputs: OutputSettings = field(default_factory=OutputSettings)
 
     def __post_init__(self):
         object.__setattr__(self, "sample_name", " ".join(str(self.sample_name or "").split()))
@@ -40,7 +100,8 @@ class MeasurementSetup:
 
     def to_dict(self):
         return {"version": VERSION, "sample_name": self.sample_name, "data_folder": self.data_folder,
-                "channel_limits": self.limits.to_dict()}
+                "channel_limits": self.limits.to_dict(), "sweep_variables": self.variables.to_list(),
+                "output_settings": self.outputs.to_dict()}
 
     @classmethod
     def from_dict(cls, data):
@@ -49,12 +110,16 @@ class MeasurementSetup:
         name, folder = data.get("sample_name", ""), data.get("data_folder", "")
         if not isinstance(name, str) or not isinstance(folder, str):
             raise ValueError("the sample name or the data folder is not text")
-        return cls(name, folder, cl.ChannelLimits.from_dict(data.get("channel_limits", {})))
+        return cls(name, folder, cl.ChannelLimits.from_dict(data.get("channel_limits", {})),
+                   sv.Variables.from_list(data.get("sweep_variables", [])),
+                   OutputSettings.from_dict(data.get("output_settings", {})))
 
     def file_attributes(self):
         """What every data file records about the setup it ran with."""
         return {"sample_name": self.sample_name,
-                "channel_limits_json": json.dumps(self.limits.to_dict(), sort_keys=True)}
+                "channel_limits_json": json.dumps(self.limits.to_dict(), sort_keys=True),
+                "sweep_variables_json": json.dumps(self.variables.to_list()),
+                "output_settings_json": json.dumps(self.outputs.to_dict(), sort_keys=True)}
 
 
 def code_folder(code_dir=None):
@@ -129,30 +194,103 @@ def limits_from_tab_settings(storage):
     return limits, notes
 
 
+def output_settings_from_tab_settings(storage):
+    """(OutputSettings, notes): the ramp rates and current limits the tabs kept in value_storage
+    until 27 Nov 2026: Dual-Gate's ramp rate of each gate for the output driving it and its current
+    limits of Keysight CH1 and CH2; Capacitance's and Transport's DAC ramp rate for the DAC outputs
+    they wired to an electrode (where Dual-Gate gave none)."""
+    storage = storage if isinstance(storage, dict) else {}
+    dual = storage.get("dual_gate") if isinstance(storage.get("dual_gate"), dict) else {}
+    rates, limits, notes = {}, {}, []
+    low, high = RAMP_RATE_RANGE_V_PER_S
+    for axis in (1, 2):
+        output = dual.get(f"gate_output_{axis}", f"smu:{axis}")
+        rate = _number(dual.get(f"ramprate{axis}"))
+        if output in cl.OUTPUTS and rate is not None and low <= rate <= high:
+            rates[output] = rate
+            notes.append(f"{cl.SHORT_NAMES[output]} ramps at {rate:g} V/s (Dual-Gate)")
+        limit = _number(dual.get(f"v{axis}_compliance"))
+        if limit is not None and limit > 0:
+            try:
+                limits[f"smu:{axis}"] = validate_current_compliance(limit)
+            except ValueError:
+                pass
+    for tab, title in (("capacitance", "Capacitance"), ("transport", "Transport")):
+        settings = storage.get(tab) if isinstance(storage.get(tab), dict) else {}
+        wiring = settings.get("wiring") if isinstance(settings.get("wiring"), dict) else {}
+        rate = _number(settings.get("dac_ramp_rate"))
+        if rate is None or not low <= rate <= high:
+            continue
+        for output in wiring.values():
+            if isinstance(output, str) and output.startswith("dac:") and output in cl.OUTPUTS and output not in rates:
+                rates[output] = rate
+                notes.append(f"{cl.SHORT_NAMES[output]} ramps at {rate:g} V/s ({title})")
+    return OutputSettings(tuple(rates.items()), tuple(limits.items())), notes
+
+
+def _storage(code_dir):
+    """value_storage as a table, or None."""
+    try:
+        storage = json.loads((Path(code_dir) / "value_storage").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return storage if isinstance(storage, dict) else None
+
+
+def _variable_note(notes):
+    return ". ".join(notes) + "." if notes else ""
+
+
 def load_setup(code_dir=None):
     """(setup, note): the saved setup; on the first start without one, the limits the tabs kept
-    in value_storage; otherwise -1 V to +1 V for every output. The note says which."""
+    in value_storage and the Dual-Gate matrix as the sweep variables; otherwise -1 V to +1 V for
+    every output and no variables. The note says which."""
     code_dir = code_folder(code_dir)
     path = setup_path(code_dir)
     if path.exists():
         try:
-            return MeasurementSetup.from_dict(json.loads(path.read_text(encoding="utf-8"))), ""
+            data = json.loads(path.read_text(encoding="utf-8"))
+            setup = MeasurementSetup.from_dict(data)
         except (OSError, ValueError) as exc:
             return MeasurementSetup(), (f"{SETUP_FILENAME} could not be read ({exc}), so every output starts "
-                                        "at -1 V to +1 V. Check every limit before you measure.")
-    try:
-        storage = json.loads((Path(code_dir) / "value_storage").read_text(encoding="utf-8"))
-        if not isinstance(storage, dict):
-            raise ValueError("no table")
-    except (OSError, ValueError):
-        return MeasurementSetup(), "No setup saved yet, so every output starts at -1 V to +1 V."
+                                        "at -1 V to +1 V and there are no sweep variables. Check every limit "
+                                        "before you measure.")
+        storage, notes = None, []
+        if "sweep_variables" not in data:
+            # Saved before the setup held the sweep variables: they come from the Dual-Gate matrix.
+            storage = _storage(code_dir) or {}
+            variables, variable_notes = sv.variables_from_tab_settings(storage)
+            setup = replace(setup, variables=variables)
+            notes.append("The Measurement setup now holds the sweep variables, which every tab sweeps and holds. "
+                         + (_variable_note(variable_notes) if variable_notes
+                            else "There are none yet: add the ones you sweep."))
+        if "output_settings" not in data:
+            # Saved before the setup held the ramp rates and current limits: the tabs' own.
+            storage = _storage(code_dir) or {} if storage is None else storage
+            outputs, output_notes = output_settings_from_tab_settings(storage)
+            setup = replace(setup, outputs=outputs)
+            notes.append("It also holds each output's ramp rate and the Keysight current limits, which "
+                         "Dual-Gate, Capacitance and Transport kept until now"
+                         + (": " + "; ".join(output_notes) if output_notes else "") + ".")
+        if not notes:
+            return setup, ""
+        return setup, " ".join(notes) + " Check them before you measure."
+    storage = _storage(code_dir)
+    if storage is None:
+        return MeasurementSetup(), ("No setup saved yet, so every output starts at -1 V to +1 V and there "
+                                    "are no sweep variables.")
     limits, notes = limits_from_tab_settings(storage)
+    variables, variable_notes = sv.variables_from_tab_settings(storage)
+    outputs, _output_notes = output_settings_from_tab_settings(storage)
     names = {str((storage.get(tab) or {}).get("sample_name") or "").strip()
              for tab in ("capacitance", "transport") if isinstance(storage.get(tab), dict)} - {""}
     note = ("First start with the Measurement setup: the limits below come from the tabs' own settings"
             + (" (" + "; ".join(notes) + ")" if notes else "")
-            + ". Outputs without one start at -1 V to +1 V. Check them before you measure.")
-    return MeasurementSetup(sample_name=names.pop() if len(names) == 1 else "", limits=limits), note
+            + ". Outputs without one start at -1 V to +1 V. "
+            + (_variable_note(variable_notes) + " " if variable_notes else "")
+            + "Check them before you measure.")
+    return MeasurementSetup(sample_name=names.pop() if len(names) == 1 else "", limits=limits,
+                            variables=variables, outputs=outputs), note
 
 
 def save_setup(setup, code_dir=None):
@@ -182,6 +320,36 @@ def limits():
 
 def sample_name():
     return _current.sample_name if _current is not None else ""
+
+
+def variables():
+    """The sweep variables in effect; without a setup none, so only the outputs themselves."""
+    return _current.variables if _current is not None else sv.Variables()
+
+
+def ramp_rate(output):
+    """The ramp rate (V/s) of an output: the setup's, or the gate default without one."""
+    return _current.outputs.ramp_rate(output) if _current is not None else DEFAULT_GATE_RAMP_RATE_V_PER_S
+
+
+def ramp_rates():
+    """{output: V/s} for every output, as a run records them at Begin."""
+    return {output: ramp_rate(output) for output in cl.OUTPUTS}
+
+
+def current_limit(output):
+    """The current limit (A) of a Keysight channel: the setup's, or the gate default."""
+    return _current.outputs.current_limit(output) if _current is not None else GATE_CURRENT_COMPLIANCE_A
+
+
+def apply_output_settings(station):
+    """Give the Keysight channels the setup's current limits as their runtime target: the driver
+    sets and confirms it before every ramp and output change (enforce_current_compliance)."""
+    smu = getattr(station, "smu", None)
+    for number in (1, 2):
+        channel = getattr(smu, f"ch{number}", None)
+        if channel is not None and hasattr(channel, "current_compliance_target"):
+            channel.current_compliance_target = current_limit(f"smu:{number}")
 
 
 def require_confirmed(outputs):

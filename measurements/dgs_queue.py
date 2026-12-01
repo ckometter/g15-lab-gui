@@ -20,7 +20,7 @@ from PyQt6 import QtCore
 import channel_limits as cl
 import measurement_queue as mq
 import measurement_setup
-from dgs_gate_outputs import gate_output_label, is_dac_output, normalize_gate_outputs
+from dgs_gate_outputs import gate_axes_matrix, gate_output_label, is_dac_output, normalize_gate_outputs
 from measurement_data_paths import dated_measurement_filename, measurement_data_dir, measurement_device_modes
 from measurements import Dual_gate_sweep_gui as dgs
 from measurements.queue_panel import QueueAdapter
@@ -56,7 +56,7 @@ FIELD_WIDGETS = {
 }
 # "gate_outputs" is recorded only to check that the tab still drives the gates the same way.
 SETTING_KEYS = (*FIELD_WIDGETS, "gate_outputs")
-LABELS = {"c1_name": "Virtual gate 1 name", "c2_name": "Virtual gate 2 name",
+LABELS = {"c1_name": "Axis 1 variable", "c2_name": "Axis 2 variable",
           "coeff_a": "Matrix a", "coeff_b": "Matrix b", "coeff_c": "Matrix c", "coeff_d": "Matrix d",
           "sweep_mode": "Variable order", "serpentine": "Serpentine",
           "ramp_to_zero": "Ramp gates to 0 V when complete", "exposure_time": "Exposure",
@@ -146,15 +146,37 @@ def sweep_parameters(settings, gate_outputs, limits=None, fixed=None):
     }
 
 
+def axis_problems(settings, variables=None, keysight_only=False):
+    """Why the entry's axes are not what the Measurement setup's variables of those names are
+    now (their matrix and the outputs they use), or []."""
+    variables = measurement_setup.variables() if variables is None else variables
+    names = (settings["c1_name"], settings["c2_name"])
+    try:
+        outputs, matrix = gate_axes_matrix(variables, names, keysight_only=keysight_only)
+    except ValueError as exc:
+        return [f"Axes: {exc}"]
+    recorded = tuple(float(settings[f"coeff_{key}"]) for key in "abcd")
+    recorded_outputs = normalize_gate_outputs(settings["gate_outputs"])
+    if any(abs(now - then) > 1e-9 for now, then in zip(matrix, recorded)) or outputs != recorded_outputs:
+        def described(values, wiring):
+            return "({:g}, {:g}; {:g}, {:g})".format(*values) + (f" on {gate_output_label(wiring[1])} and "
+                                                                    f"{gate_output_label(wiring[2])}")
+        return [f"{names[0]} and {names[1]} are not what they were when the entry was made: the entry has the "
+                f"matrix {described(recorded, recorded_outputs)}, the Measurement setup's variables now give "
+                f"{described(matrix, outputs)}. Replace the entry."]
+    return []
+
+
 def entry_problems(settings, *, gate_outputs, limits=None, fixed=None, source_modes=("VOLT", "VOLT"),
-                   dac_connected=True):
+                   dac_connected=True, variables=None, keysight_only=False):
     """Why this entry cannot run on the tab as it is set now; [] when it can.
 
     These are Begin's own checks, made before the first run: the whole sweep with
     validate_dgs_parameters (the channel limits of the Measurement setup, within the SMU's
     +/-210 V and the uVoltDAQ's +/-10 V; a singular matrix), voltage-source mode and a
-    connected uVoltDAQ. Also every value must fit its field exactly, and the tab must drive
-    the gates from the outputs the entry was made with. Nothing here touches an instrument.
+    connected uVoltDAQ. Also every value must fit its field exactly, the tab must drive
+    the gates from the outputs the entry was made with, and the setup's sweep variables of
+    the entry's axis names must still give its matrix. Nothing here touches an instrument.
     """
     if not isinstance(settings, dict):
         return ["The entry has no settings."]
@@ -171,6 +193,7 @@ def entry_problems(settings, *, gate_outputs, limits=None, fixed=None, source_mo
             problems.append(f"The entry was made with V{axis} on {gate_output_label(recorded[axis])}, but the "
                             f"tab drives V{axis} with {gate_output_label(outputs[axis])}. Check the wiring, "
                             "then set the tab's Output or replace the entry.")
+    problems.extend(axis_problems(settings, variables, keysight_only))
     if tuple(source_modes) != ("VOLT", "VOLT"):
         problems.append("Gate sweeps require both DC sources in voltage mode.")
     if any(is_dac_output(outputs[axis]) for axis in (1, 2)) and not dac_connected:
@@ -295,7 +318,9 @@ class DualGateQueueAdapter(QueueAdapter):
         return entry_problems(settings, gate_outputs=w.gate_outputs, limits=measurement_setup.limits(),
                               fixed=cl.known_setpoints(),
                               source_modes=(w.ch1_mode.currentText(), w.ch2_mode.currentText()),
-                              dac_connected=getattr(w.station, "dac", None) is not None)
+                              dac_connected=getattr(w.station, "dac", None) is not None,
+                              variables=measurement_setup.variables(),
+                              keysight_only=not w.allow_dac_gate_outputs)
 
     def summary(self, settings):
         return entry_summary(settings)
@@ -343,6 +368,13 @@ class DualGateQueueAdapter(QueueAdapter):
         # What on_timing_params_changed and on_sweep_range_changed do after an edit.
         w.stored_settings["exposure_time"] = w.exposure_box.value()
         w.stored_settings["settling_time"] = w.settling_box.value()
+        # The axes: the setup's variables of the entry's names (problems() checks that they still
+        # give the entry's matrix), which also put their coefficients in the matrix fields.
+        for axis in (1, 2):
+            combo = getattr(w, f"c{axis}_axis_combo")
+            with QtCore.QSignalBlocker(combo):
+                combo.set_name(settings[f"c{axis}_name"])
+        w.apply_axis_variables()
         w.update_step_calculations()
         w.update_variable_names()
         w.update_coordinates_from_ui()

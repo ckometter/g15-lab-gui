@@ -30,8 +30,8 @@ from station_setup import initialize_station, simulated_devices
 from gate_safety import (DEFAULT_GATE_RAMP_RATE_V_PER_S, GATE_CURRENT_COMPLIANCE_A, GATE_MAX_ABS_VOLTAGE_V,
                          GATE_MAX_RAMP_STEP_V, GateRampCancelled, validate_gate_targets,
                          validate_gate_voltage, validate_current_compliance)
-from dgs_gate_outputs import (DEFAULT_GATE_OUTPUTS, find_dac, gate_output_label, gate_output_options,
-                              is_dac_output, normalize_gate_outputs, require_gate_outputs_ready,
+from dgs_gate_outputs import (DEFAULT_GATE_OUTPUTS, find_dac, gate_axes_matrix, gate_output_label,
+                              gate_output_options, is_dac_output, normalize_gate_outputs, require_gate_outputs_ready,
                               resolve_gate_channel, uses_keysight, validate_gate_output_targets)
 from drivers.qpg_uvoltdaq import DAC_RANGE_V
 from gui_safety import install_parameter_wheel_guard
@@ -46,6 +46,7 @@ import measurement_setup
 # transform_c_to_v lives with the sweep plan; other modules still import it from here.
 from gate_sweep_plan import plan_sweep, sweep_limits, transform_c_to_v
 from measurements.setup_window import LimitsLine
+from measurements.variable_widgets import VariableCombo
 
 # Setup pyqtgraph themes (Light Theme)
 pg.setConfigOption('background', '#ffffff')
@@ -1279,6 +1280,9 @@ class MainWindow(QtWidgets.QMainWindow):
             print(f"Startup warning: could not sync SMU states ({e})")
         # A gate on a uVoltDAQ output has no Keysight output, mode or compliance.
         self.apply_gate_output_ui()
+
+        # The axes' matrix and gate outputs, as the Measurement setup defines the axis variables.
+        self.apply_axis_variables()
 
         self.view_control_popup = ViewControlPopup(self, has_grid=True)
 
@@ -2585,8 +2589,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "ramprate1": 0.1,
             "ramprate2": 0.1,
             "ramp_step": 0.05,
-            "c1_name": "Vc1",
-            "c2_name": "Vc2",
+            "c1_name": "CH1",  # the axes: outputs, or sweep variables of the setup
+            "c2_name": "CH2",
             "v1_compliance": GATE_CURRENT_COMPLIANCE_A,
             "v1_voltage_compliance": 10.0,
             "v2_compliance": GATE_CURRENT_COMPLIANCE_A,
@@ -2646,9 +2650,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 if "ramp_rate_2" in raw_data:
                     self.stored_settings.setdefault("ramprate2", raw_data["ramp_rate_2"])
                 if str(self.stored_settings.get("c1_name", "")).strip().lower() in ("c1", ""):
-                    self.stored_settings["c1_name"] = "Vc1"
+                    self.stored_settings["c1_name"] = "CH1"
                 if str(self.stored_settings.get("c2_name", "")).strip().lower() in ("c2", ""):
-                    self.stored_settings["c2_name"] = "Vc2"
+                    self.stored_settings["c2_name"] = "CH2"
             except Exception as e:
                 print(f"Error loading value_storage: {e}")
         self.gate_outputs = self.stored_gate_outputs()
@@ -2789,6 +2793,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.c2_name_edit.blockSignals(True)
         self.c2_name_edit.setText(self.stored_settings.get("c2_name", "Vc2"))
         self.c2_name_edit.blockSignals(False)
+        for axis in (1, 2):
+            combo = getattr(self, f"c{axis}_axis_combo")
+            with QtCore.QSignalBlocker(combo):
+                combo.set_name(self.stored_settings.get(f"c{axis}_name", f"Vc{axis}"))
 
         self.ch1_ramp_rate.blockSignals(True)
         self.ch1_ramp_rate.setValue(self.stored_settings.get("ramprate1", 0.1))
@@ -2878,6 +2886,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.set_gate_output_combos()
         self.apply_gate_output_ui()
         self.on_channel_limits_changed()
+        self.apply_axis_variables()
 
     def create_scientific_validator(self, minimum, maximum, decimals):
         validator = QtGui.QDoubleValidator(minimum, maximum, decimals, self)
@@ -2920,6 +2929,8 @@ class MainWindow(QtWidgets.QMainWindow):
         scroll_area = QtWidgets.QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setFixedWidth(680)
+        # The controls fit this width and scroll down only, never sideways.
+        scroll_area.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll_area.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         left_widget = QtWidgets.QWidget()
         left_layout = QtWidgets.QVBoxLayout(left_widget)
@@ -3210,16 +3221,28 @@ class MainWindow(QtWidgets.QMainWindow):
         gate_layout = QtWidgets.QVBoxLayout(gate_box)
         gate_layout.setSpacing(10)
 
-        # Name fields
+        # The two axes: sweep variables of the Measurement setup, or outputs (sweep_variables.py).
+        # Only the setup defines them; the matrix below shows their coefficients, and V1 and V2
+        # are the two outputs they use.
         names_layout = QtWidgets.QGridLayout()
         names_layout.setSpacing(10)
-        names_layout.addWidget(QtWidgets.QLabel("Virtual Gate 1 name:"), 0, 0)
+        self.c1_axis_combo = VariableCombo(self.allowed_gate_outputs)
+        self.c2_axis_combo = VariableCombo(self.allowed_gate_outputs)
+        for row, (combo, name) in enumerate(((self.c1_axis_combo, c1_default_name),
+                                             (self.c2_axis_combo, c2_default_name))):
+            combo.set_name(name)
+            combo.setToolTip("A sweep variable of the Measurement setup, or an output. The two axes "
+                             "together use two outputs, which drive V1 and V2.")
+            names_layout.addWidget(QtWidgets.QLabel(f"Axis {row + 1}:"), row, 0)
+            names_layout.addWidget(combo, row, 1)
+        names_layout.setColumnStretch(2, 1)
+        # The axes' names, as the files and the Data plotter keep them; not edited here.
         self.c1_name_edit = QtWidgets.QLineEdit(c1_default_name)
-        names_layout.addWidget(self.c1_name_edit, 0, 1)
-        
-        names_layout.addWidget(QtWidgets.QLabel("Virtual Gate 2 name:"), 1, 0)
         self.c2_name_edit = QtWidgets.QLineEdit(c2_default_name)
-        names_layout.addWidget(self.c2_name_edit, 1, 1)
+        for column, edit in enumerate((self.c1_name_edit, self.c2_name_edit)):
+            edit.setReadOnly(True)
+            names_layout.addWidget(edit, 2, column)
+            edit.hide()
         gate_layout.addLayout(names_layout)
 
         # 2x2 grid for formulas
@@ -3277,6 +3300,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.v2_c2_label = QtWidgets.QLabel(f" * {c2_default_name}")
         matrix_grid.addWidget(self.v2_c2_label, 1, 4)
+        # The coefficients come from the Measurement setup's variables, and are set only there.
+        for box in (self.coeff_a, self.coeff_b, self.coeff_c, self.coeff_d):
+            box.setReadOnly(True)
+            box.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+            box.setToolTip("The axis variable's coefficient, from the Measurement setup (set it there).")
 
         gate_layout.addLayout(matrix_grid)
         # The limits of the outputs driving the gates, from the Measurement setup (set only there):
@@ -3285,6 +3313,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.limits_line.setVisible(not getattr(self, "plotter_mode", False))
         from measurements.setup_window import hub as setup_hub
         setup_hub().changed.connect(self.on_channel_limits_changed)
+        setup_hub().changed.connect(self.on_setup_variables_changed)
         gate_layout.addWidget(self.limits_line)
         self.det_label = QtWidgets.QLabel()
         self.det_label.setWordWrap(True)
@@ -3296,6 +3325,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.c2_name_edit.textChanged.connect(self.update_variable_names)
         self.c1_name_edit.editingFinished.connect(self.save_storage)
         self.c2_name_edit.editingFinished.connect(self.save_storage)
+        self.c1_axis_combo.currentTextChanged.connect(self.on_axis_variable_changed)
+        self.c2_axis_combo.currentTextChanged.connect(self.on_axis_variable_changed)
 
         # Connect coefficient updates to automatically recalculate coordinates
         self.coeff_a.editingFinished.connect(self.on_sweep_range_changed)
@@ -3427,6 +3458,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.status_lbl = QtWidgets.QLabel("Status: Idle")
         self.status_lbl.setStyleSheet("color: #0F172A; font-style: italic; font-weight: bold;")
+        # A long status (an error, the outputs driving the gates) wraps instead of widening the panel.
+        self.status_lbl.setWordWrap(True)
         meas_layout.addWidget(self.status_lbl)
 
         self.lbl_target_vc1 = QtWidgets.QLabel("V1 = --‑‑ V")
@@ -3848,10 +3881,12 @@ class MainWindow(QtWidgets.QMainWindow):
         combo.setToolTip(
             f"Instrument output driving V{axis}. A uVoltDAQ output (±{DAC_RANGE_V:g} V, lower noise) "
             "has no current readback, current compliance or output switch: its currents are saved "
-            "as NaN. Changing this never changes a voltage; wire the gate to the selected output.")
+            "as NaN. It follows the axis variables: the outputs they use drive V1 and V2.")
         with QtCore.QSignalBlocker(combo):
             combo.setCurrentIndex(combo.findData(self.gate_outputs[axis]))
         combo.currentIndexChanged.connect(lambda _index, a=axis: self.on_gate_output_changed(a))
+        # It shows the output the axis variables use; they are chosen in the Gate Variable box.
+        combo.setEnabled(False)
         layout.addWidget(combo, 0, 1)
         info = QtWidgets.QLabel()
         info.setWordWrap(True)
@@ -3880,35 +3915,48 @@ class MainWindow(QtWidgets.QMainWindow):
         return " SIMULATED: connect it in the Device Manager." if getattr(dac, "simulated", False) else ""
 
     def on_gate_output_changed(self, axis):
-        """Route V{axis} to another output. Never writes to an instrument."""
+        """Route V{axis} to the output its selector shows. The selectors only show the outputs
+        the axis variables use (apply_axis_variables). Never writes to an instrument."""
         combo = getattr(self, f"ch{axis}_output_combo")
         requested = dict(self.gate_outputs)
         requested[axis] = combo.currentData()
+        problem = self.route_gate_outputs(requested)
+        if problem:
+            QtWidgets.QMessageBox.warning(self, "Gate output", problem)
+
+    def route_gate_outputs(self, requested):
+        """Drive V1 and V2 from these outputs ({1: key, 2: key}): '' when done, otherwise why
+        not. Never writes to an instrument."""
         ramp = self.ramp_worker
         dashboard = getattr(self, "dashboard", None)
         try:
-            if not self.allow_dac_gate_outputs:
+            requested = normalize_gate_outputs(requested)
+            if not self.allow_dac_gate_outputs and requested != DEFAULT_GATE_OUTPUTS:
                 raise ValueError("This panel drives both gates with the Keysight.")
             if (self.plotter_mode or self.is_running or (ramp is not None and ramp.isRunning())
                     or (dashboard is not None and dashboard.measurement_active())):
                 raise ValueError("Finish the active measurement or ramp before changing a gate output.")
-            requested = normalize_gate_outputs(requested)
-            if is_dac_output(requested[axis]):
+            if any(is_dac_output(key) for key in requested.values()):
                 find_dac(self.station)
         except Exception as exc:
             self.set_gate_output_combos()
-            QtWidgets.QMessageBox.warning(self, "Gate output", str(exc))
-            return
+            return str(exc)
+        changed = [axis for axis in (1, 2) if requested[axis] != self.gate_outputs[axis]]
         self.gate_outputs = requested
-        if not is_dac_output(requested[axis]):
-            self.sync_keysight_channel(axis)
+        for axis in changed:
+            if not is_dac_output(requested[axis]):
+                self.sync_keysight_channel(axis)
+        self.set_gate_output_combos()
         self.apply_gate_output_ui()
-        self.show_gate_setpoint(axis)
-        # The gate now has the limits of its new output.
+        for axis in changed:
+            self.show_gate_setpoint(axis)
+        # The gates now have the limits of their new outputs.
         self.on_channel_limits_changed()
         self.save_storage()
-        self.status_lbl.setText(f"Status: V{axis} is driven by {gate_output_label(requested[axis])}. "
-                                "No voltage was changed.")
+        if changed:
+            self.status_lbl.setText("Status: " + "; ".join(f"V{axis} is driven by {gate_output_label(requested[axis])}"
+                                                            for axis in changed) + ". No voltage was changed.")
+        return ""
 
     def sync_keysight_channel(self, axis):
         """Show a Keysight channel's actual output state and source mode (read only)."""
@@ -4100,6 +4148,47 @@ class MainWindow(QtWidgets.QMainWindow):
         outputs = normalize_gate_outputs(getattr(self, 'gate_outputs', None) or DEFAULT_GATE_OUTPUTS)
         return outputs[1], outputs[2]
 
+    def allowed_gate_outputs(self):
+        """The outputs the axes may use: any (Dual-Gate), Keysight CH1 and CH2 (Position DGS)."""
+        return cl.OUTPUTS if self.allow_dac_gate_outputs else ("smu:1", "smu:2")
+
+    def axis_names(self):
+        return self.c1_axis_combo.name(), self.c2_axis_combo.name()
+
+    def on_axis_variable_changed(self, *args):
+        self.apply_axis_variables()
+
+    def on_setup_variables_changed(self):
+        """The Measurement setup changed: its variables may mean something else now."""
+        if not self.is_running:
+            self.apply_axis_variables()
+
+    def apply_axis_variables(self, *args):
+        """Show the axis variables' coefficients and drive V1 and V2 from the outputs they use,
+        as the Measurement setup defines them. Writes no voltage. A problem disables Begin."""
+        if getattr(self, "plotter_mode", False) or not hasattr(self, "c1_axis_combo"):
+            return
+        names = self.axis_names()
+        try:
+            outputs, matrix = gate_axes_matrix(measurement_setup.variables(), names,
+                                               keysight_only=not self.allow_dac_gate_outputs)
+            problem = ""
+        except ValueError as exc:
+            outputs, matrix, problem = None, None, str(exc)
+        if outputs is not None and outputs != normalize_gate_outputs(self.gate_outputs):
+            problem = self.route_gate_outputs(outputs)
+            if problem:
+                matrix = None  # the outputs stay as they were, so their matrix does too
+        self.axis_problem = problem
+        for edit, name in ((self.c1_name_edit, names[0]), (self.c2_name_edit, names[1])):
+            with QtCore.QSignalBlocker(edit):
+                edit.setText(name)
+        if matrix is not None:
+            for box, value in zip((self.coeff_a, self.coeff_b, self.coeff_c, self.coeff_d), matrix):
+                with QtCore.QSignalBlocker(box):
+                    box.setValue(value)
+        self.update_variable_names()
+
     def gate_limits(self):
         """{1: (lowest, highest), 2: (...)} in volts: the Measurement setup's limits for the
         outputs driving V1 and V2 (difference limits: measurement_setup.limits())."""
@@ -4160,6 +4249,10 @@ class MainWindow(QtWidgets.QMainWindow):
         except ValueError as error:
             valid = False
             text = f"Sweep disabled: {error}"
+        problem = '' if getattr(self, 'plotter_mode', False) else getattr(self, 'axis_problem', '')
+        if problem:
+            valid = False
+            text = f"Sweep disabled: {problem}"
         fields = ('c1_start', 'c1_end', 'c1_pts', 'c2_start', 'c2_end', 'c2_pts')
         if valid and not getattr(self, 'plotter_mode', False) and all(hasattr(self, name) for name in fields):
             try:
@@ -4197,10 +4290,12 @@ class MainWindow(QtWidgets.QMainWindow):
         # Update formula row labels (channel names are fixed; VG names update the row prefix)
         self.v1_formula_label.setText(f"{c1_name} =")
         self.v2_formula_label.setText(f"{c2_name} =")
-        self.v1_c1_label.setText(" * ch1  + ")
-        self.v1_c2_label.setText(" * ch2")
-        self.v2_c1_label.setText(" * ch1  + ")
-        self.v2_c2_label.setText(" * ch2")
+        outputs = normalize_gate_outputs(getattr(self, 'gate_outputs', None) or DEFAULT_GATE_OUTPUTS)
+        first, second = cl.SHORT_NAMES[outputs[1]], cl.SHORT_NAMES[outputs[2]]
+        self.v1_c1_label.setText(f" × {first}  + ")
+        self.v1_c2_label.setText(f" × {second}")
+        self.v2_c1_label.setText(f" × {first}  + ")
+        self.v2_c2_label.setText(f" × {second}")
         self.update_det_label()
 
         # Format axes label strings
@@ -4568,7 +4663,12 @@ class MainWindow(QtWidgets.QMainWindow):
         for axis in (1, 2):
             combo = getattr(self, f'ch{axis}_output_combo', None)
             if combo is not None:
-                combo.setEnabled(enabled)
+                # It shows the output the axis variables use; they are chosen above.
+                combo.setEnabled(False)
+                combo.setToolTip("Follows the axis variables, which the Measurement setup defines.")
+            axis_combo = getattr(self, f'c{axis}_axis_combo', None)
+            if axis_combo is not None:
+                axis_combo.setEnabled(enabled)
         self.ch1_out_btn.setEnabled(enabled and not self.gate_is_dac(1))
         self.ch2_out_btn.setEnabled(enabled and not self.gate_is_dac(2))
         self.ch1_setpoint.setEnabled(enabled)
@@ -4628,6 +4728,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.begin_blocked_reason = None
 
         try:
+            # The axes as the Measurement setup defines their variables now: their matrix and
+            # the outputs they use (refused when they do not fix two outputs).
+            self.apply_axis_variables()
+            if getattr(self, 'axis_problem', ''):
+                raise ValueError(self.axis_problem)
             # Which points are measured: those within the channel limits (gate_sweep_plan),
             # with the other outputs where they are now.
             self.sweep_plan_inputs = self.sweep_plan_params(read_setpoints=True)
@@ -4792,7 +4897,8 @@ class MainWindow(QtWidgets.QMainWindow):
             'num_pixels': num_pixels,
             'wl_axis': wavelengths,
             'gate_outputs': dict(self.gate_outputs),
-            'gate_ramp_rates': {1: self.ch1_ramp_rate.value(), 2: self.ch2_ramp_rate.value()},
+            # Each gate's output ramps at its rate in the Measurement setup.
+            'gate_ramp_rates': {axis: measurement_setup.ramp_rate(self.gate_outputs[axis]) for axis in (1, 2)},
             # The same limits and other outputs' voltages the plan was made with.
             'channel_limits': self.sweep_plan_inputs['channel_limits'],
             'fixed_setpoints': self.sweep_plan_inputs['fixed_setpoints'],
@@ -5933,6 +6039,12 @@ class MainWindow(QtWidgets.QMainWindow):
                     print(f"Failed to embed value_storage in HDF5: {e}")
                 f.attrs["c1_name"] = self.c1_name_edit.text()
                 f.attrs["c2_name"] = self.c2_name_edit.text()
+                # Each axis as the Measurement setup defines it (sweep_variables_json lists them all).
+                variables = setup.variables
+                for axis in (1, 2):
+                    variable = variables.get(getattr(self, f"c{axis}_name_edit").text())
+                    if variable is not None:
+                        f.attrs[f"c{axis}_definition"] = variable.text(ascii=True)
                 f.attrs["exposure_time"] = self.exposure_box.value()
                 f.attrs["settling_time"] = self.settling_box.value()
                 f.attrs["timestamp"] = timestamp

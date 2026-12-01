@@ -24,6 +24,8 @@ import measurement_queue as mq
 from limits_helpers import use_setup
 from lab_gui import LabMainWindow
 from measurements import dgs_queue
+import sweep_variables as sv
+from dgs_gate_outputs import normalize_gate_outputs
 from measurements.position_tab import PositionTab
 
 KEYSIGHT = {"1": "smu:1", "2": "smu:2"}
@@ -43,8 +45,21 @@ def dgs_settings(**changes):
     return settings
 
 
+def entry_variables(settings):
+    """Sweep variables of the entry's axis names that give its matrix on its outputs, as the
+    Measurement setup had them when the entry was made; none where the entry is broken."""
+    try:
+        outputs = normalize_gate_outputs(settings["gate_outputs"])
+        return sv.Variables([sv.Variable.define(settings[f"c{axis}_name"], {outputs[1]: settings[first],
+                                                                            outputs[2]: settings[second]})
+                             for axis, first, second in ((1, "coeff_a", "coeff_b"), (2, "coeff_c", "coeff_d"))])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return sv.Variables()
+
+
 def problems(settings, **envelope):
-    envelope = {"gate_outputs": {1: "smu:1", 2: "smu:2"}, "limits": WINDOWS, **envelope}
+    envelope = {"gate_outputs": {1: "smu:1", 2: "smu:2"}, "limits": WINDOWS,
+                "variables": entry_variables(settings), **envelope}
     return dgs_queue.entry_problems(settings, **envelope)
 
 
@@ -128,7 +143,7 @@ class DualGateEntryTests(unittest.TestCase):
             "c1_end": (True, "Vc1 end must be a finite number"),
             "serpentine": ("yes", "Serpentine must be true or false."),
             "sweep_mode": ("Hold both", "Variable order must be"),
-            "c1_name": (3, "Virtual gate 1 name must be text."),
+            "c1_name": (3, "Axis 1 variable must be text."),
         }
         for key, (value, message) in cases.items():
             with self.subTest(key):
@@ -164,6 +179,26 @@ class DualGateEntryTests(unittest.TestCase):
                             for p in problems(dgs_settings(), **dac)))
         self.assertIn("Gate sweeps require both DC sources in voltage mode.",
                       problems(dgs_settings(), source_modes=("CURR", "VOLT")))
+
+    def test_the_axes_must_still_mean_what_they_meant_when_the_entry_was_made(self):
+        entry = dgs_settings(c1_name="n0", c2_name="p0", coeff_a=0.7111, coeff_b=1.2889, coeff_c=0.7111,
+                             coeff_d=-1.2889)
+        self.assertEqual(problems(entry), [])
+        changed = sv.Variables([sv.Variable.define("n0", {"smu:1": 0.7, "smu:2": 1.3}),
+                                sv.Variable.define("p0", {"smu:1": 0.7111, "smu:2": -1.2889})])
+        found = problems(entry, variables=changed)
+        self.assertIn("n0 and p0 are not what they were when the entry was made: the entry has the matrix "
+                      "(0.7111, 1.2889; 0.7111, -1.2889) on Keysight CH1 and Keysight CH2, the Measurement "
+                      "setup's variables now give (0.7, 1.3; 0.7111, -1.2889) on Keysight CH1 and Keysight CH2. "
+                      "Replace the entry.", found)
+        # Variables now on other outputs, or gone.
+        moved = sv.Variables([sv.Variable.define("n0", {"dac:0": 0.7111, "dac:1": 1.2889}),
+                              sv.Variable.define("p0", {"dac:0": 0.7111, "dac:1": -1.2889})])
+        self.assertTrue(any("on uVoltDAQ DAC0 and uVoltDAQ DAC1" in p for p in problems(entry, variables=moved)))
+        self.assertIn("Axes: n0 is not a sweep variable of the Measurement setup.",
+                      problems(entry, variables=sv.Variables()))
+        # The outputs themselves are axes too: CH1 x CH2 is the identity matrix.
+        self.assertEqual(problems(dgs_settings(c1_name="CH1", c2_name="CH2"), variables=sv.Variables()), [])
 
     def test_targets_follow_the_sweep_workers_order(self):
         # Hold C1, sweep C2, serpentine: every second row runs backwards.

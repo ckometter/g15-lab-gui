@@ -18,7 +18,8 @@ run gets its own files, and a record lists what ran.
   - The panel can be dragged out as its own window.
 - Each entry is one line: its tab, and its ranges and point counts with what
   else distinguishes it (for a Dual-Gate entry the matrix, the variable order,
-  exposure, settling time and the end ramp).
+  exposure, settling time and the end ramp; held variables, for example
+  `hold p0 at 0.3 V`).
 - **Time** is the estimate. For Dual-Gate and Position DGS it is the model of
   Expected End ([SWEEP_TIMING.md](SWEEP_TIMING.md)), starting where the previous
   run of the tab leaves the gates; for Capacitance and Transport their tab's own
@@ -43,11 +44,11 @@ and protected stays as set, for every entry of the queue:
 
 | Tab | In the entry | Stays as set |
 |---|---|---|
-| Dual-Gate Sweep | C1/C2 start, end and points; virtual-gate names; matrix a–d; variable order, serpentine; **Ramp gates to 0 V when complete**; exposure, settling time; filename wavelength | V1/V2 **Output** (the wiring); current limits, source modes, **Output on**; ramp rates; Single Spectra settings: frames per point, grating, centre wavelength, background and reference |
+| Dual-Gate Sweep | the axes' sweep variables (names), with the matrix a–d and V1/V2 outputs they had when the entry was made; C1/C2 start, end and points; variable order, serpentine; **Ramp gates to 0 V when complete**; exposure, settling time; filename wavelength | the sweep variables' definitions (Measurement setup); current limits, source modes, **Output on**; ramp rates; Single Spectra settings: frames per point, grating, centre wavelength, background and reference |
 | Position DGS | the Dual-Gate entry, plus the scanner raster: X/Y start, size and step, forward and return rates, position settling. The entry's start is the scan origin: the scanner ramps there from where it is | as Dual-Gate |
-| B/V Sweep | control and field start, end and points; the control's CH1/CH2 coefficients; variable order, serpentine; exposure, settling; Faraday compensation and rotation; **End ramp to zero field** and **End ramp to ground** | ramp rates, current limits, frames per point, the magnet's rate |
-| Vector Map, Scalar Map | X and Y parameter; start, end and points of each | the virtual-gate matrix, exposure and settling (shared settings), scanner and magnet settings |
-| Capacitance, Transport | the tab's settings as its Save records them: coordinates, ranges and points, fixed electrode and voltage, settling, **Ramp to 0 V when complete**, the lock-in and AWG settings, comment | the electrode wiring (Electrodes and limits) |
+| B/V Sweep | the swept variable, its start, end and points; the held variables and their values; field start, end and points; variable order, serpentine; exposure, settling; Faraday compensation and rotation; **End ramp to zero field** and **End ramp to ground** | the sweep variables' definitions, ramp rates, current limits, frames per point, the magnet's rate |
+| Vector Map, Scalar Map | X and Y parameter; start, end and points of each; the held variables and their values | the sweep variables' definitions, exposure and settling (shared settings), scanner and magnet settings |
+| Capacitance, Transport | the tab's settings as its Save records them: X and Y axes, ranges and points, the held variables, the voltage of an electrode held externally, settling, **Ramp to 0 V when complete**, the lock-in and AWG settings, comment | the electrode wiring (Electrodes and limits), the sweep variables' definitions |
 | Single Spectra | exposure, acquisitions, accumulation: one **Acquire** of the signal | grating, centre wavelength, background and reference. After the run the tab's own exposure and acquisitions come back, so the sweeps after it keep their frames per point |
 
 For every tab the channel limits are the Measurement setup's
@@ -55,7 +56,10 @@ For every tab the channel limits are the Measurement setup's
 right-hand column, and it checks every entry against it. Ramp rates and frames
 per point are therefore the same for every run of a queue. An entry made with
 other gate outputs (Dual-Gate, Position DGS) or other electrode wiring
-(Capacitance, Transport) is refused, because the wiring cannot change overnight.
+(Capacitance, Transport) is refused, because the wiring cannot change overnight;
+so is a Dual-Gate entry whose axis variables now have another matrix or outputs
+in the Measurement setup ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md#sweep-variables)).
+Every entry uses the variables' definitions of the setup in use when it runs.
 
 ## Running
 
@@ -64,15 +68,18 @@ Press **Run queue**:
 1. It is refused while another measurement or movement is active.
 2. Every entry not yet done is checked with its tab's own Begin checks, without
    any instrument command:
-   - Dual-Gate and Position DGS: the sweep, through `validate_dgs_parameters`: a
+   - Dual-Gate and Position DGS: the axis variables, which must still give the
+     entry's matrix and outputs; the sweep, through `validate_dgs_parameters`: a
      singular matrix, and at least one point within the channel limits (±210 V,
      the uVoltDAQ's ±10 V, the channel limits of the Measurement setup). As with
      Begin, points beyond those limits are skipped, and the queue's time
      estimate leaves them out too. Voltage-source mode, a connected uVoltDAQ for
      DAC gates and the V1/V2 outputs the entry was made with. Position DGS also
      its raster: the scanner limit, the number of positions, the return rate;
-   - B/V Sweep and the maps: every gate target within the channel limits
-     (refused, not skipped, as on the tab), the scanner targets of the maps;
+   - B/V Sweep and the maps: the swept and held variables, which must fix their
+     outputs (at most two, Keysight or uVoltDAQ, with a connected uVoltDAQ for DAC
+     gates); every gate target within the channel limits (refused, not skipped,
+     as on the tab), the scanner targets of the maps;
    - Capacitance and Transport: the tab's own preview checks (every electrode
      target, the lock-ins and the AWG) with the tab's wiring;
    - for every tab: that the limits of the instruments it drives are confirmed,

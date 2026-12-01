@@ -13,7 +13,14 @@ import numpy as np
 
 import capacitance_bridge as cb
 import channel_limits as cl
+import sweep_variables as sv
 from limits_helpers import use_setup, wide_limits
+from measurements.setup_window import hub as setup_hub
+
+# n0 = (Vt - Vs) + (Vb - Vs) and p0 = (Vt - Vs) - (Vb - Vs), the Capacitance tab's own (delta = 0)
+# until 27 Nov 2026, as sweep variables over the default wiring: top DAC0, bottom DAC3, sample DAC1.
+CAP_N0 = sv.Variable.define("n0", {"dac:0": 1, "dac:3": 1, "dac:1": -2})
+CAP_P0 = sv.Variable.define("p0", {"dac:0": 1, "dac:3": -1})
 from electrode_outputs import ElectrodeSet, MeasurementStopped, RunControl, validate_wiring
 from drivers.qpg_uvoltdaq import QPGuVoltDAQ, UVoltDacChannel
 from drivers.siglent_sdg import SiglentSDG2042X, parse_fields, parse_number
@@ -413,9 +420,14 @@ class CapacitanceDashboardTests(unittest.TestCase):
         window = self.dashboard.capacitance_window
         defaults = dict(x_points=11, y_points=2, point_settle=0.0, line_settle=0.0)
         max_abs = values.pop("max_abs", None)
-        if max_abs is not None:
-            # Since 26 Nov 2026 the limits are the Measurement setup's: every DAC output within +/-max_abs.
-            use_setup(self, wide_limits(**{f"dac_{number}": (-max_abs, max_abs) for number in range(4)}))
+        # Since 26 Nov 2026 the limits are the Measurement setup's: every DAC output within +/-max_abs,
+        # and since 27 Nov 2026 its sweep variables are the axes: n0 by p0, the bottom gate held at 0 V.
+        windows = {f"dac_{number}": (-max_abs, max_abs) for number in range(4)} if max_abs is not None else {}
+        use_setup(self, wide_limits(**windows), variables=(CAP_N0, CAP_P0))
+        setup_hub().changed.emit()
+        for combo, name in ((window.x_axis_combo, "n0"), (window.y_axis_combo, "p0")):
+            combo.setCurrentIndex(combo.findText(name))
+        self.assertEqual(window.hold_panel.holds(), [("DAC3", 0.0)])
         defaults.update(values)
         widgets = {"x_points": window.x_points_spin, "y_points": window.y_points_spin,
                    "point_settle": window.point_settle_spin, "line_settle": window.line_settle_spin,
@@ -444,7 +456,11 @@ class CapacitanceDashboardTests(unittest.TestCase):
         self.assertIn("capacitance_C_P_n0_m1-1V_p0_m1-1V_11x2", files[0].name)
         with h5py.File(files[0]) as data:
             self.assertEqual(data.attrs["status"], "complete")
-            self.assertEqual(data.attrs["fixed_electrode"], "bottom")
+            self.assertEqual((data.attrs["coordinate_mode"], data.attrs["x_name"], data.attrs["y_name"]),
+                             ("variables", "n0", "p0"))
+            self.assertEqual(json.loads(data.attrs["held_variables"]), [["DAC3", 0.0]])
+            self.assertEqual([item["name"] for item in json.loads(data.attrs["sweep_variables_json"])], ["n0", "p0"])
+            np.testing.assert_allclose(data["x_values"][()], np.tile(np.linspace(-1, 1, 11), (2, 1)))
             self.assertEqual(json.loads(data.attrs["device_modes"])["lockin"], "simulated")
             self.assertEqual(data["capacitance_ratio"].shape, (2, 11))
             self.assertTrue(bool(data["balance/converged"][0]))
@@ -539,13 +555,15 @@ class CapacitanceDashboardTests(unittest.TestCase):
         from lab_gui import CAPACITANCE_TAB
         window = self.window()
         window.v_fixed_spin.setValue(-0.415)
-        window.delta_spin.setValue(0.214285)
+        window.hold_panel.rows[0].spin.setValue(0.25)  # DAC3, the bottom gate
         window.wiring_combos["sample"].setCurrentIndex(window.wiring_combos["sample"].findData("dac:2"))
         window._set_combo(window.rebalance_combo, "line")
         window.c_ref_spin.setValue(2.5)
         self.dashboard.tab_widget.setCurrentIndex(0)
         stored = json.loads((self.directory / "value_storage").read_text())["capacitance"]
         self.assertEqual(stored["v_fixed"], -0.415)
+        self.assertEqual((stored["x_axis"], stored["y_axis"]), ("n0", "p0"))
+        self.assertEqual(stored["held"], [["DAC3", 0.25]])
         self.assertEqual(stored["wiring"]["sample"], "dac:2")
         self.assertAlmostEqual(stored["c_ref"], 2.5e-12)
         with patch.object(UVoltDacChannel, "_write_step") as write:
@@ -556,7 +574,8 @@ class CapacitanceDashboardTests(unittest.TestCase):
             write.assert_not_called()
         window = self.dashboard.capacitance_window
         self.assertEqual(window.v_fixed_spin.value(), -0.415)
-        self.assertEqual(window.delta_spin.value(), 0.214285)
+        self.assertEqual((window.x_axis_combo.name(), window.y_axis_combo.name()), ("n0", "p0"))
+        self.assertEqual(window.hold_panel.holds(), [("DAC3", 0.25)])
         self.assertEqual(window.wiring_combos["sample"].currentData(), "dac:2")
         self.assertEqual(window.rebalance_combo.currentData(), "line")
         self.assertAlmostEqual(window.c_ref_spin.value(), 2.5)

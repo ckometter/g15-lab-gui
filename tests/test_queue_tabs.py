@@ -102,8 +102,8 @@ class QueueTabsTests(unittest.TestCase):
 
     def add_map(self, key, window, index):
         self.dashboard.tab_widget.setCurrentIndex(index)
-        window.x_param_cb.setCurrentText("V1")
-        window.y_param_cb.setCurrentText("V2")
+        window.x_param_cb.setCurrentText("CH1")
+        window.y_param_cb.setCurrentText("CH2")
         for name, value in (("x_start_spin", 0.0), ("x_end_spin", 0.01), ("x_pts_spin", 2),
                             ("y_start_spin", 0.0), ("y_end_spin", 0.0), ("y_pts_spin", 1)):
             getattr(window, name).setValue(value)
@@ -203,18 +203,23 @@ class QueueTabsTests(unittest.TestCase):
         self.add_single_spectrum()
         window.num_spectra_box.setValue(3)  # what the sweeps after it would take per point
         window.exposure_box.setValue(0.02)
+        # A camera status poll taken before these edits would put the old values back in the
+        # fields (and value_storage); start once a poll taken after them has arrived.
+        self.wait_for(lambda: window.spectrometer_status.get("num_frames") == 3
+                      and window.num_spectra_box.value() == 3 and window.exposure_box.value() == 0.02, timeout=10)
         self.assertTrue(self.panel.run_queue())
         self.wait_for(lambda: not self.panel.runner.running())
         QtTest.QTest.qWait(50)
         record = json.loads(self.panel.runner.record.path.read_text(encoding="utf-8"))
         self.assertEqual(record["entries"][0]["result"]["status"], "done", record["run"]["message"])
-        self.assertEqual(window.num_spectra_box.value(), 3)
         storage = json.loads((self.directory / "value_storage").read_text())
         self.assertEqual(storage["single_spectra"]["num_spectra"], 3)
-        # The camera has the tab's exposure again. The field follows the camera's status poll, so
-        # a poll from during the run may show the entry's exposure there until the next one.
+        # The camera has the tab's exposure and frames again. The fields follow the camera's status
+        # poll, so a poll from during the run may show the entry's values there until the next one.
         self.assertEqual(self.station.camera.exposure_time(), 0.02)
+        self.assertEqual(self.station.camera.num_frames(), 3)
         self.wait_for(lambda: window.exposure_box.value() == 0.02, timeout=10)
+        self.wait_for(lambda: window.num_spectra_box.value() == 3, timeout=10)
 
     def test_a_queue_with_several_tabs_survives_its_file(self):
         self.add_bv_sweep()

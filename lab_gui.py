@@ -287,6 +287,8 @@ class LabMainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(parent, "Measurement setup", f"The setup is used now, but it could not "
                                           f"be saved ({exc}). The next start will ask with the old values.")
         measurement_setup.apply(setup)
+        # The Keysight's current limits from the setup (it confirms them before any ramp).
+        measurement_setup.apply_output_settings(self.station)
         guard = channel_limits.guard()
         if guard is not None:
             guard.confirm(*channel_limits.INSTRUMENTS)
@@ -976,6 +978,7 @@ def main():
         channel_limits.install(setup.limits)
         measurement_setup.apply(setup)
         station = create_station(os.path.join(current_dir, "my_measurement_data.db"))
+        measurement_setup.apply_output_settings(station)
         manager = None
 
         def open_dashboard():

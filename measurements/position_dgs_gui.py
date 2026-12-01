@@ -26,8 +26,8 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 class PositionDGSWindow(MainWindow):
     editable_current_compliance = False
-    # Position scans drive both gates with the Keysight; no uVoltDAQ selection here.
-    allow_dac_gate_outputs = False
+    # The gates are the outputs the axis variables use, Keysight or uVoltDAQ, as in Dual-Gate
+    # (until 27 Nov 2026 Position DGS drove both gates with the Keysight only).
     # Expected End shows the gate point count across all positions instead (on_progress_updated).
     estimate_sweep_time = False
 
@@ -216,7 +216,7 @@ class PositionDGSWindow(MainWindow):
             scanner_state(self.station.piezo300)
             transform_c_to_v(0, 0, self.coeff_a.value(), self.coeff_b.value(), self.coeff_c.value(), self.coeff_d.value())
             if self.ch1_mode.currentText() != 'VOLT' or self.ch2_mode.currentText() != 'VOLT':
-                raise ValueError('Dual-gate position scans require both Keysight source modes to be VOLT.')
+                raise ValueError('Dual-gate position scans require their Keysight gates in voltage mode (VOLT).')
             self._pending_scan = scan
             super().begin_sweep()
         except Exception as exc:

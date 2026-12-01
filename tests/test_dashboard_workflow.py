@@ -18,6 +18,7 @@ from qcodes.station import Station
 from lab_gui import LabMainWindow
 import channel_limits as cl
 import measurement_setup as ms
+import sweep_variables as sv
 from limits_helpers import use_setup
 from measurements.setup_window import hub as setup_hub
 from measurements.position_tab import PositionTab
@@ -849,8 +850,12 @@ class DashboardWorkflowTests(unittest.TestCase):
         self.errors.assert_not_called()
 
     def set_channel_limits(self, ch1, ch2, differences=()):
-        """The Measurement setup's limits for Keysight CH1 and CH2, the Dual-Gate gates by default."""
-        use_setup(self, {"smu:1": ch1, "smu:2": ch2}, differences=differences, sample_name="G15")
+        """The Measurement setup's limits for Keysight CH1 and CH2, the Dual-Gate gates by default,
+        and its sweep variables VG1 = CH1 + CH2 and VG2 = CH1 - CH2."""
+        variables = (sv.Variable.define("VG1", {"smu:1": 1, "smu:2": 1}),
+                     sv.Variable.define("VG2", {"smu:1": 1, "smu:2": -1}))
+        use_setup(self, {"smu:1": ch1, "smu:2": ch2}, differences=differences, sample_name="G15",
+                  variables=variables)
         setup_hub().changed.emit()
 
     def test_channel_limits_skip_matrix_points_outside_them_and_are_saved(self):
@@ -858,9 +863,11 @@ class DashboardWorkflowTests(unittest.TestCase):
         self.set_channel_limits((-1, 1), (-1, 1))
         self.assertIn("Limits: CH1 -1 V to +1 V · CH2 -1 V to +1 V", window.limits_line.label.text())
         # VG1 = ch1 + ch2 and VG2 = ch1 - ch2: ch1 = (VG1 + VG2) / 2 runs from 0 to +0.4 V and
-        # ch2 = (VG1 - VG2) / 2 from -0.2 to +0.2 V.
-        for name, value in (("coeff_a", 1), ("coeff_b", 1), ("coeff_c", 1), ("coeff_d", -1)):
-            getattr(window, name).setValue(value)
+        # ch2 = (VG1 - VG2) / 2 from -0.2 to +0.2 V. The matrix comes from the setup's variables.
+        for axis, name in ((1, "VG1"), (2, "VG2")):
+            combo = getattr(window, f"c{axis}_axis_combo")
+            combo.setCurrentIndex(combo.findText(name))
+        self.assertEqual([getattr(window, f"coeff_{key}").value() for key in "abcd"], [1, 1, 1, -1])
         for axis in (1, 2):
             getattr(window, f"c{axis}_end").setValue(0.4)
         # Until 26 Nov 2026 a point beyond a limit disabled the sweep; now only that point is skipped.

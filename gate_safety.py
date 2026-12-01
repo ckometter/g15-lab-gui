@@ -59,66 +59,54 @@ def validate_positive_ramp_value(value, label):
 
 
 def validate_map_gate_targets(params, x_values, y_values):
-    """Preflight every direct and forward-transformed map gate target.
-
-    Map modules historically use a forward transform. Keep that convention and
-    validate intermediate direct writes too when a virtual axis also appears.
-    Return the physical channels used, so nongate maps need no connected SMU.
-    """
+    """Preflight every gate target of a map against its output's range (the SMU's ±210 V, the
+    uVoltDAQ's ±10 V), and return the outputs it drives, so a map without gate axes or held
+    variables needs no gate output at all (map_gate_targets)."""
     import numpy as np
+    import channel_limits as cl
+    from drivers.qpg_uvoltdaq import DAC_RANGE_V
 
-    px, py = params['x_param'], params['y_param']
-    x = np.asarray(x_values, dtype=float)[None, :]
-    y = np.asarray(y_values, dtype=float)[:, None]
-    channels = set()
-    for axis, values in ((px, x), (py, y)):
-        if axis in ('V1', 'V2'):
-            channel = int(axis[-1])
-            validate_gate_targets(values if channel == 1 else 0,
-                                  values if channel == 2 else 0)
-            channels.add(channel)
-    c1_name, c2_name = params.get('c1_name', 'Vc1'), params.get('c2_name', 'Vc2')
-    if px in ('Vc1', 'Vc2', c1_name, c2_name) or py in ('Vc1', 'Vc2', c1_name, c2_name):
-        c1 = c2 = 0.0
-        for axis, values in ((px, x), (py, y)):
-            if axis in ('Vc1', c1_name):
-                c1 = values
-            elif axis in ('Vc2', c2_name):
-                c2 = values
-        v1 = params.get('coeff_a', 1.0) * c1 + params.get('coeff_b', 0.0) * c2
-        v2 = params.get('coeff_c', 0.0) * c1 + params.get('coeff_d', 1.0) * c2
-        validate_gate_targets(v1, v2)
-        channels.update((1, 2))
-    return channels
+    targets = map_gate_targets(params, x_values, y_values)
+    for output, values in targets.items():
+        if output in ('smu:1', 'smu:2'):
+            validate_gate_targets(values if output == 'smu:1' else 0.0, values if output == 'smu:2' else 0.0)
+            continue
+        bad = ~np.isfinite(values) | (np.abs(values) > DAC_RANGE_V)
+        if np.any(bad):
+            raise ValueError(f"{cl.OUTPUT_NAMES[output]}: a map target of {float(values[bad].flat[0]):g} V is outside "
+                             f"its ±{DAC_RANGE_V:g} V range. Map blocked before any output changed.")
+    return set(targets)
 
 
 def map_gate_targets(params, x_values, y_values):
-    """{1: V, 2: V} grids (rows = y) of where a map takes the Keysight channels it drives at each
-    point, for the channel limits. A virtual-gate axis sets both channels (by the forward
-    transform), after any direct V1/V2 axis, so then both end there; otherwise each direct
-    axis sets its channel, the y axis last."""
-    import numpy as np
+    """{output: V grid} (rows = y) of where a map takes the gates at each point.
 
-    px, py = params['x_param'], params['y_param']
+    Its gate axes, sweep variables of the Measurement setup (params['variables']) or outputs
+    (CH1 ... DAC3; V1 and V2 were CH1 and CH2 until 27 Nov 2026), and the variables it holds
+    (params['held'], [(name, value)]) are solved together (sweep_variables.solve), so every
+    point fixes each output they use: Keysight channels or uVoltDAQ DACs, at most two, which
+    drive the gates V1 and V2 (dgs_gate_outputs.gate_slots). An output none of them uses is
+    left out: it stays where it is. Until 27 Nov 2026 the maps applied the Dual-Gate matrix the
+    wrong way round (V1 = a*Vc1 + b*Vc2), held the other virtual gate at 0 and drove only the
+    Keysight. Raises ValueError when the variables do not fix their outputs, or use more than two.
+    """
+    import numpy as np
+    import sweep_variables as sv
+    from dgs_gate_outputs import gate_slots
+
+    variables = params.get('variables')
+    variables = variables if variables is not None else sv.Variables()
     x = np.asarray(x_values, dtype=float)[None, :]
     y = np.asarray(y_values, dtype=float)[:, None]
     shape = (y.shape[0], x.shape[1])
-    first = ('Vc1', params.get('c1_name', 'Vc1'))
-    second = ('Vc2', params.get('c2_name', 'Vc2'))
-    if px in first + second or py in first + second:
-        c1, c2 = np.zeros(shape), np.zeros(shape)
-        for axis, values in ((px, x), (py, y)):
-            if axis in first:
-                c1 = np.broadcast_to(values, shape).astype(float)
-            elif axis in second:
-                c2 = np.broadcast_to(values, shape).astype(float)
-        return {1: params.get('coeff_a', 1.0) * c1 + params.get('coeff_b', 0.0) * c2,
-                2: params.get('coeff_c', 0.0) * c1 + params.get('coeff_d', 1.0) * c2}
-    targets = {}
-    for axis, values in ((px, x), (py, y)):
-        if axis in ('V1', 'V2'):
-            targets[int(axis[1])] = np.broadcast_to(values, shape).astype(float)
-    return targets
+    settings = [(axis, np.broadcast_to(values, shape))
+                for axis, values in ((params['x_param'], x), (params['y_param'], y)) if axis not in sv.OTHER_AXES]
+    settings += [(name, float(value)) for name, value in params.get('held') or ()]
+    if not settings:
+        return {}
+    volts = sv.solve(variables, settings)
+    gate_slots(volts)  # at most two outputs
+    return {output: np.broadcast_to(values, shape).astype(float) for output, values in volts.items()}
 
 
 # An output's (lowest, highest) voltage until the user sets it, also used in place of a

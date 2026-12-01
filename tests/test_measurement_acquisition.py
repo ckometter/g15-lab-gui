@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+import sweep_variables as sv
 from measurement_acquisition import acquire_sweep_spectrum
 from measurements.Dual_gate_sweep_gui import SweepWorker
 from measurements.B_V_sweep_gui import BVSweepWorker
@@ -44,7 +45,7 @@ class AcquisitionTests(unittest.TestCase):
                       c2_start=0, c2_end=0, c2_pts=1, sweep_mode="Hold C2, sweep C1",
                       serpentine=False, exposure_time=0.05, settling_time=0,
                       num_pixels=2, wl_axis=[1100, 1101], v_start=0, v_end=0, v_pts=1,
-                      control_coeff_ch1=1, control_coeff_ch2=0,
+                      variables=sv.Variables(), sweep_variable="CH1", held=[("CH2", 0.0)], present={},
                       b_start=0, b_end=0, b_pts=1, variable_order="Hold B, scan Control",
                       faraday_comp=False, faraday_rot=0, end_ramp_zero=False, end_ramp_ground=False,
                       x_start=0, x_end=0, x_pts=1, y_start=0, y_end=0, y_pts=1,

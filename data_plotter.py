@@ -282,8 +282,8 @@ def _read_bv(f, result):
     result['data'] = {**_spectra_fields(f, shape, energy.size),
                       **_grid_fields(f, shape, ('current_ch1', 'current_ch2', 'measured_mask'),
                                      ('measured_v1', 'measured_v2', 'measured_b'))}
-    result['control'] = [float(f.attrs[name]) if name in f.attrs else None
-                         for name in ('control_coeff_ch1', 'control_coeff_ch2')]
+    # What v_coords is: the swept variable, or "Control" (= a*CH1 + b*CH2) before 27 Nov 2026.
+    result['control_name'] = _text(f.attrs['control_variable']) if 'control_variable' in f.attrs else 'Control'
     return result
 
 
@@ -904,9 +904,9 @@ def _show_bv(window, data):
     for prefix, coords in (('v', window.v_coords), ('b', window.b_coords)):
         for suffix, value in (('start', coords[0]), ('end', coords[-1]), ('pts', len(coords))):
             _set_control(getattr(window, f'{prefix}_{suffix}'), value)
-    for box, value in zip((window.control_coeff_ch1, window.control_coeff_ch2), data['control']):
-        if value is not None:
-            _set_control(box, value)
+    with QtCore.QSignalBlocker(window.sweep_variable_combo):
+        window.sweep_variable_combo.set_name(data['control_name'])
+    window.update_variable_names()
     redraw_gate_data(window, initialize_regions=True)
 
 
@@ -919,7 +919,13 @@ def _show_map(window, data):
     if 'measured_b' not in data['data']:
         window.data_measured_b = np.zeros(shape)
     for combo, key in ((window.x_param_cb, 'x_param'), (window.y_param_cb, 'y_param')):
-        index = combo.findText(str(data['params'].get(key, '')))
+        name = str(data['params'].get(key, ''))
+        if hasattr(combo, 'set_name') and name:
+            # A sweep variable chooser shows the file's name even when this setup has no such variable.
+            with QtCore.QSignalBlocker(combo):
+                combo.set_name(name)
+            continue
+        index = combo.findText(name)
         if index >= 0:
             _set_control(combo, index)
     if data['kind'] == 'vector_map':

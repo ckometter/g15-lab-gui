@@ -29,12 +29,12 @@ from capacitance_bridge import (BalanceCancelled, MEASUREMENT_TYPES, LinearBridg
                                 SimulatedSample, ac_scale_factor, vector_phase_deg)
 from drivers.stanford_sr830 import TIME_CONSTANTS, VOLTAGE_SENSITIVITIES, describe_status, lockin_wait_time
 from electrode_outputs import DEFAULT_WIRING, MeasurementStopped
-from electrode_sweep import ELECTRODE_LABELS, density_field
+from electrode_sweep import ELECTRODE_LABELS
 from measurement_filenames import axis_token
 from measurements.gate_map_gui import (COMMON_DEFAULTS, GateMapLiveWorker, GateMapTask, GateMapWindow,  # noqa: F401
-                                       finite_levels, format_si, grid_writer, image_extent, read_plan_datasets,
-                                       run_move, run_plan, write_file_attributes, write_metadata,
-                                       write_plan_datasets)
+                                       finite_levels, format_si, grid_writer, held_text, image_extent,
+                                       read_plan_datasets, run_move, run_plan, write_file_attributes,
+                                       write_metadata, write_plan_datasets)
 
 STORAGE_KEY = "capacitance"
 FILE_SCHEMA = "g15/capacitance_bridge/1"
@@ -428,7 +428,8 @@ class CapacitanceWindow(GateMapWindow):
     # -- UI --------------------------------------------------------------------
     def add_measurement_rows(self, form):
         self.type_combo = self._combo([(spec["label"], key) for key, spec in MEASUREMENT_TYPES.items()],
-                                      "Selecting a type sets its usual DC-fixed (measurement) electrode.")
+                                      "What the bridge measures; hold the measurement electrode's output at "
+                                      "its DC voltage below.")
         self.type_combo.currentIndexChanged.connect(self.on_type_changed)
         form.addRow("Type", self.type_combo)
 
@@ -634,8 +635,6 @@ class CapacitanceWindow(GateMapWindow):
 
     # -- labels and preview ------------------------------------------------------
     def on_type_changed(self):
-        key = self.type_combo.currentData()
-        self._set_combo(self.fixed_combo, MEASUREMENT_TYPES[key]["fixed"])
         self._update_labels()
         self.schedule_preview()
 
@@ -702,8 +701,7 @@ class CapacitanceWindow(GateMapWindow):
 
     def start_message(self, settings, plan):
         return (f"Starting {MEASUREMENT_TYPES[settings['measurement_type']]['label']}: "
-                f"{len(plan.order)} points; fixed {ELECTRODE_LABELS[settings['fixed']]} at "
-                f"{settings['v_fixed']:g} V.")
+                f"{len(plan.order)} points{held_text(settings)}.")
 
     def on_detector_event(self, event):
         kind = event.get("kind")
@@ -773,10 +771,8 @@ class CapacitanceWindow(GateMapWindow):
             return
         settings["here"] = [math.nan, math.nan]
         try:
-            setpoints = electrodes.setpoints()
-            n0, p0 = density_field(setpoints["top"], setpoints["bottom"], setpoints["sample"],
-                                   delta=settings["delta"])
-            settings["here"] = [float(n0), float(p0)]
+            # Where the axes are now, at the electrodes' setpoints.
+            settings["here"] = list(self.axis_values_at(electrodes.setpoints(), settings))
         except Exception:
             pass
         self.bind_simulation(settings, electrodes)

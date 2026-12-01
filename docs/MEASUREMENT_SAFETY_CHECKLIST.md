@@ -12,7 +12,7 @@
 - [x] Recorded physical grids/calibrations retained; missing points stay visibly missing.
 - [x] Last completed live spectrum retained; automatic scaling yields to manual zoom/pan.
 - [x] Latest-frame display avoids stale-frame queues and the former 100 ms artificial delay.
-- [x] Direct gate-coefficient proposal documented; existing transform not migrated.
+- [x] Gate coordinates: one definition, the Measurement setup's sweep variables, for every tab (27 Nov 2026). A sweep's swept and held variables must be independent and fix every output they use, or it is refused. The maps no longer apply the Dual-Gate matrix the wrong way round ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md#sweep-variables)).
 - [x] Native Qt shutdown crash reproduced, isolated and fixed while keeping wheel protection active.
 - [x] Optional Dual-Gate end ramp: both gates to 0 V together, only after a complete sweep (off by default).
 - [x] Dual-Gate outputs: Keysight or a uVoltDAQ DAC per gate; DAC gates checked against +/-10 V, currents saved as NaN.

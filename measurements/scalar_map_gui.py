@@ -26,6 +26,10 @@ if parent_dir not in sys.path:
 import channel_limits as cl
 import measurement_setup
 from gate_safety import GateRampCancelled, map_gate_targets, validate_gate_voltage, validate_map_gate_targets
+from dgs_gate_outputs import gate_output_label, gate_slots, is_dac_output, require_driven_gates_ready, slot_channels
+import sweep_variables as sv
+from measurements.variable_widgets import HoldPanel, VariableCombo
+
 from measurements.queue_hooks import QueueRunHooks
 from measurement_data_paths import dated_measurement_filename, dated_measurement_path
 from measurement_data_paths import measurement_data_dir, measurement_start_text, new_measurement_start, measurement_device_modes
@@ -156,6 +160,8 @@ class ScalarMapWorker(QtCore.QThread):
         self.params = params
         self._running = True
         self._is_paused = False
+        # The gates V1 and V2 and the outputs driving them (preflight_gate_scan).
+        self.slots, self.driven, self.gate_channels = {1: 'smu:1', 2: 'smu:2'}, (), {}
         self.mutex = QtCore.QMutex()
         self.pause_cond = QtCore.QWaitCondition()
 
@@ -174,14 +180,15 @@ class ScalarMapWorker(QtCore.QThread):
         self.mutex.lock()
         self._running = False
         self._is_paused = False
-        try:
-            self.station.smu.ch1.ramp_stop_requested = True
-        except Exception:
-            pass
-        try:
-            self.station.smu.ch2.ramp_stop_requested = True
-        except Exception:
-            pass
+        channels = [channel for channel in self.gate_channels.values() if channel is not None]
+        if not channels:
+            smu = getattr(self.station, 'smu', None)
+            channels = [getattr(smu, 'ch1', None), getattr(smu, 'ch2', None)]
+        for channel in channels:
+            try:
+                channel.ramp_stop_requested = True
+            except Exception:
+                pass
         self.pause_cond.wakeAll()
         self.mutex.unlock()
 
@@ -201,30 +208,28 @@ class ScalarMapWorker(QtCore.QThread):
 
     def preflight_gate_scan(self, x_vals, y_vals):
         validate_map_scanner_targets(getattr(self.station, 'piezo300', None), self.params, x_vals, y_vals)
-        channels = validate_map_gate_targets(self.params, x_vals, y_vals)
-        # The Measurement setup's limits for where every point takes the Keysight channels.
-        targets = {f'smu:{number}': values for number, values in map_gate_targets(self.params, x_vals, y_vals).items()}
+        # The outputs the gate axes and held variables use, Keysight channels or uVoltDAQ DACs,
+        # drive the gates V1 and V2; within their ranges and the Measurement setup's limits.
+        self.driven = tuple(output for output in cl.OUTPUTS
+                            if output in validate_map_gate_targets(self.params, x_vals, y_vals))
+        targets = map_gate_targets(self.params, x_vals, y_vals)
         if targets:
             self.map_limits().check(targets, fixed=self.fixed_setpoints(), context='Map blocked')
             measurement_setup.require_confirmed(targets)
-        if channels:
-            smu = getattr(self.station, 'smu', None)
-            if smu is None:
-                raise RuntimeError('A gate scan requires a connected SMU.')
-            for number in sorted(channels):
-                channel = getattr(smu, f'ch{number}')
-                if channel.source_mode() != 'VOLT':
-                    raise RuntimeError(f'Channel {number} must be in voltage-source mode for a gate scan.')
-                validate_gate_voltage(channel.volt(), number)
+        self.slots = gate_slots(self.driven)
+        self.gate_channels = slot_channels(self.station, self.slots, self.driven, self.params.get('ramp_rates'))
+        if self.driven:
             if not self.check_pause_and_stop():
                 raise GateRampCancelled('Map stopped before gate preparation.')
-            smu.enforce_current_compliance()
+            require_driven_gates_ready(self.gate_channels, self.slots, self.driven)
 
-    def set_smu_volt(self, ch, val):
-        validate_gate_voltage(val, ch)
+    def ramp_output(self, output, val):
+        """Ramp one driven gate output to val, stopping with the map."""
+        axis = 1 if self.slots[1] == output else 2
+        validate_gate_voltage(val, axis)
         if not self.check_pause_and_stop():
             raise GateRampCancelled('Map stopped before gate ramp.')
-        channel = getattr(self.station.smu, f'ch{ch}')
+        channel = self.gate_channels[axis]
         self.mutex.lock()
         try:
             if not self._running:
@@ -246,21 +251,21 @@ class ScalarMapWorker(QtCore.QThread):
     def fixed_setpoints(self):
         """The voltages of the outputs a map does not drive (for difference limits)."""
         return {output: value for output, value in (self.params.get('fixed_setpoints') or {}).items()
-                if output not in ('smu:1', 'smu:2')}
+                if output not in self.driven}
 
     def move_gates(self, targets):
-        """Ramp Keysight channels to {number: V}: CH1 first, as always, unless a difference limit
-        between them needs another order or small steps to hold on the way."""
+        """Ramp the driven gates to {output: V}: V1 first, as always, unless a difference limit
+        with them needs another order or small steps to hold on the way."""
         limits = self.map_limits()
-        keys = {f'smu:{number}': value for number, value in sorted(targets.items())}
-        if len(keys) == 2 and any(set(limit.outputs) == set(keys) for limit in limits.differences):
-            smu = self.station.smu
-            start = {key: float(getattr(smu, f'ch{key[-1]}').volt()) for key in keys}
-            for key, value in cl.plan_moves(limits, start, keys, fixed=self.fixed_setpoints(), order=list(keys)):
-                self.set_smu_volt(int(key[-1]), value)
+        order = [output for output in (self.slots[1], self.slots[2]) if output in targets]
+        if not any(set(limit.outputs) & set(targets) for limit in limits.differences):
+            for output in order:
+                self.ramp_output(output, targets[output])
             return
-        for number, value in sorted(targets.items()):
-            self.set_smu_volt(number, value)
+        channel_of = {self.slots[axis]: self.gate_channels[axis] for axis in (1, 2)}
+        start = {output: float(channel_of[output].volt()) for output in order}
+        for output, value in cl.plan_moves(limits, start, targets, fixed=self.fixed_setpoints(), order=order):
+            self.ramp_output(output, value)
 
     def set_magnet(self, val):
         try:
@@ -298,7 +303,7 @@ class ScalarMapWorker(QtCore.QThread):
         #    virtual-gate transform), CH1 first unless a difference limit needs another order.
         targets = map_gate_targets({**self.params, 'x_param': px, 'y_param': py}, [vx], [vy])
         if targets:
-            self.move_gates({number: float(values[0, 0]) for number, values in targets.items()})
+            self.move_gates({output: float(values[0, 0]) for output, values in targets.items()})
 
     def run(self):
         smu = getattr(self.station, "smu", None)
@@ -391,23 +396,18 @@ class ScalarMapWorker(QtCore.QThread):
                     base = 1e-6
                     power_val = amplitude * np.exp(-dist_sq / 2.0) + base + np.random.normal(0, 1e-8)
 
-                # Read SMU currents and voltages if SMU is present
-                curr_ch1, meas_v1 = 0.0, 0.0
-                curr_ch2, meas_v2 = 0.0, 0.0
-                smu = getattr(self.station, 'smu', None)
-                if smu:
+                # Read the gates: a Keysight channel's current and voltage while it is on, a DAC's
+                # setpoint (it has no current readback: NaN).
+                readings = {}
+                for axis in (1, 2):
+                    channel = self.gate_channels.get(axis)
                     try:
-                        ch1_on = bool(smu.ch1.output())
-                        curr_ch1 = smu.ch1.measure_curr() if ch1_on else 0.0
-                        meas_v1 = smu.ch1.measure_volt() if ch1_on else 0.0
+                        on = channel is not None and bool(channel.output())
+                        readings[axis] = (channel.measure_curr() if on else 0.0, channel.measure_volt() if on else 0.0)
                     except Exception as e:
-                        print(f"ScalarMapWorker error measuring SMU ch1: {e}")
-                    try:
-                        ch2_on = bool(smu.ch2.output())
-                        curr_ch2 = smu.ch2.measure_curr() if ch2_on else 0.0
-                        meas_v2 = smu.ch2.measure_volt() if ch2_on else 0.0
-                    except Exception as e:
-                        print(f"ScalarMapWorker error measuring SMU ch2: {e}")
+                        print(f"ScalarMapWorker error measuring gate V{axis}: {e}")
+                        readings[axis] = (0.0, 0.0)
+                (curr_ch1, meas_v1), (curr_ch2, meas_v2) = readings[1], readings[2]
 
                 meas_b = 0.0
                 magnet = getattr(self.station, 'magnet', None)
@@ -644,19 +644,21 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         param_layout = QtWidgets.QFormLayout(param_group)
         left_layout.addWidget(param_group)
 
-        self.x_param_cb = QtWidgets.QComboBox()
-        self.y_param_cb = QtWidgets.QComboBox()
-        param_list = ["position X", "position Y", "V1", "V2", getattr(self, "c1_name", "Vc1"), getattr(self, "c2_name", "Vc2"), "B"]
-        self.x_param_cb.addItems(param_list)
-        self.y_param_cb.addItems(param_list)
+        # Each axis: the scanner, B, or a sweep variable of the Measurement setup (or CH1, CH2).
+        # The variables held below fix the gates together with the gate axes (sweep_variables.py).
+        self.x_param_cb = VariableCombo(lambda: cl.OUTPUTS, before=("position X", "position Y"), after=("B",))
+        self.y_param_cb = VariableCombo(lambda: cl.OUTPUTS, before=("position X", "position Y"), after=("B",))
         param_layout.addRow("X parameter", self.x_param_cb)
         param_layout.addRow("Y parameter", self.y_param_cb)
-        # The Keysight channels a gate axis drives stay within the Measurement setup's limits.
+        self.hold_panel = HoldPanel(self.axis_names, lambda: cl.OUTPUTS)
+        param_layout.addRow(self.hold_panel)
+        # The Keysight channels the gate axes and held variables drive stay within the Measurement setup's limits.
         from measurements.setup_window import LimitsLine
         self.limits_line = LimitsLine(self.driven_outputs)
         param_layout.addRow(self.limits_line)
-        self.x_param_cb.currentTextChanged.connect(lambda *_: self.limits_line.refresh())
-        self.y_param_cb.currentTextChanged.connect(lambda *_: self.limits_line.refresh())
+        self.x_param_cb.currentTextChanged.connect(self.on_axis_changed)
+        self.y_param_cb.currentTextChanged.connect(self.on_axis_changed)
+        self.hold_panel.changed.connect(self.on_holds_changed)
 
         self.scan_group = QtWidgets.QGroupBox("Scan area")
         scan_layout = QtWidgets.QGridLayout(self.scan_group)
@@ -1054,17 +1056,28 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
     # --- Live status label updates ---
     def update_live_labels(self, b_val, v1_val, v2_val):
         self.lbl_current_b.setText(f"B = {b_val:.4f} T")
-        self.lbl_target_vc1.setText(f"{getattr(self, 'c1_name', 'Vc1')} = {v1_val:.4f} V")
-        self.lbl_target_vc2.setText(f"{getattr(self, 'c2_name', 'Vc2')} = {v2_val:.4f} V")
+        self.lbl_target_vc1.setText(f"CH1 = {v1_val:.4f} V")
+        self.lbl_target_vc2.setText(f"CH2 = {v2_val:.4f} V")
 
     # --- Sweep Control Logic ---
+    def axis_names(self):
+        return [self.x_param_cb.currentText(), self.y_param_cb.currentText()]
+
     def driven_outputs(self):
-        """The Keysight channels the chosen map axes drive."""
-        axes = {self.x_param_cb.currentText(), self.y_param_cb.currentText()}
-        virtual = {"Vc1", "Vc2", getattr(self, "c1_name", "Vc1"), getattr(self, "c2_name", "Vc2")}
-        if axes & virtual:
-            return ("smu:1", "smu:2")
-        return tuple(f"smu:{axis[1]}" for axis in ("V1", "V2") if axis in axes)
+        """The Keysight channels the gate axes and the held variables move."""
+        variables = measurement_setup.variables()
+        names = (self.hold_panel.names() if hasattr(self, "hold_panel")
+                 else [name for name in self.axis_names() if name not in sv.OTHER_AXES])
+        rows = [variables.get(name) for name in names]
+        return sv.used_outputs([row for row in rows if row is not None])
+
+    def on_axis_changed(self, *args):
+        self.hold_panel.refresh()  # drops a hold of an axis, adds what the axes need
+        self.limits_line.refresh()
+
+    def on_holds_changed(self):
+        if hasattr(self, "limits_line"):
+            self.limits_line.refresh()
 
     def begin_sweep(self):
         if self.is_paused:
@@ -1087,6 +1100,11 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.pause_sweep()
 
     def start_sweep(self):
+        # The gate axes and the held variables must fix every channel they use.
+        problem = self.hold_panel.problem()
+        if problem:
+            self.refuse_begin("Map", problem)
+            return
         # Pause status worker
         self.live_status_worker.pause()
         self.station.live_status_paused = True
@@ -1102,44 +1120,31 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
 
         self._autosaved_this_run = False
 
-        # Load virtual gate coefficients
-        a, b, c, d = 1.0, 0.0, 0.0, 1.0
-        try:
-            storage_path = os.path.join(parent_dir, "value_storage")
-            if os.path.exists(storage_path):
-                with open(storage_path, "r") as f:
-                    vs = json.load(f)
-                shared_data = vs.get("shared", {})
-                dg_data = vs.get("dual_gate", {})
-                bv_data = vs.get("bv_sweep", {})
-                a = shared_data.get("coeff_a", dg_data.get("dg_coeff_a", bv_data.get("bv_coeff_a", 1.0)))
-                b = shared_data.get("coeff_b", dg_data.get("dg_coeff_b", bv_data.get("bv_coeff_b", 0.0)))
-                c = shared_data.get("coeff_c", dg_data.get("dg_coeff_c", bv_data.get("bv_coeff_c", 0.0)))
-                d = shared_data.get("coeff_d", dg_data.get("dg_coeff_d", bv_data.get("bv_coeff_d", 1.0)))
-        except Exception:
-            pass
 
         params = {
             'x_param': self.x_param_cb.currentText(),
             'y_param': self.y_param_cb.currentText(),
+            # The setup's sweep variables, and those held while the axes are swept.
+            'variables': measurement_setup.variables(),
+            'held': self.hold_panel.holds(),
+            # Each output's ramp rate, from the Measurement setup.
+            'ramp_rates': measurement_setup.ramp_rates(),
             'x_start': self.x_start_spin.value(),
             'x_end'  : self.x_end_spin.value(),
             'x_pts'  : self.x_pts_spin.value(),
             'y_start': self.y_start_spin.value(),
             'y_end'  : self.y_end_spin.value(),
             'y_pts'  : self.y_pts_spin.value(),
-            'coeff_a': a,
-            'coeff_b': b,
-            'coeff_c': c,
-            'coeff_d': d,
             'settling_time': self.value_storage.get("shared", {}).get("settling_time", self.value_storage.get("settling_time", 0.1)) if isinstance(self.value_storage, dict) else 0.1,
-            'c1_name': getattr(self, 'c1_name', 'Vc1'),
-            'c2_name': getattr(self, 'c2_name', 'Vc2'),
             # The Measurement setup's limits, and where the other outputs are now.
             'channel_limits': measurement_setup.limits(),
             'fixed_setpoints': cl.known_setpoints(read=True),
         }
         self.value_storage['params'] = params
+        try:  # the outputs that drive the gates V1 and V2, for the file
+            self.measurement_slots = gate_slots(map_gate_targets(params, [params['x_start']], [params['y_start']]))
+        except ValueError:
+            self.measurement_slots = {1: 'smu:1', 2: 'smu:2'}
         self.measurement_setup_snapshot = measurement_setup.snapshot()
 
         self.x_coords = np.linspace(params['x_start'], params['x_end'], params['x_pts'])
@@ -1262,8 +1267,8 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.data_measured_mask[iy, ix] = True
 
         self.lbl_current_b.setText(f"B = {meas_b:.4f} T")
-        self.lbl_target_vc1.setText(f"{getattr(self, 'c1_name', 'Vc1')} = {meas_v1:.4f} V")
-        self.lbl_target_vc2.setText(f"{getattr(self, 'c2_name', 'Vc2')} = {meas_v2:.4f} V")
+        self.lbl_target_vc1.setText(f"CH1 = {meas_v1:.4f} V")
+        self.lbl_target_vc2.setText(f"CH2 = {meas_v2:.4f} V")
 
         self.update_map_plot()
 
@@ -1474,6 +1479,13 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
 
             with h5py.File(filename, "w") as f:
                 f.attrs["device_modes"] = json.dumps(getattr(self, "measurement_device_modes", {}))
+                # The outputs that drove the gates V1 and V2 (measured_v1, current_ch1 ...).
+                slots = getattr(self, "measurement_slots", None) or {1: "smu:1", 2: "smu:2"}
+                for axis in (1, 2):
+                    f.attrs[f"gate_output_ch{axis}"] = slots[axis]
+                    f.attrs[f"gate_output_ch{axis}_label"] = gate_output_label(slots[axis])
+                    if is_dac_output(slots[axis]):
+                        f.attrs[f"current_ch{axis}_note"] = "Not measured: the uVoltDAQ has no current readback (NaN)."
                 f.attrs["measurement_started_at"] = measurement_start_text(
                     getattr(self, "measurement_started_at", None)
                 )
@@ -1543,6 +1555,7 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             "y_pts": 11,
             "pixel_x": 1.0,
             "pixel_y": 1.0,
+            "held": [],  # [[sweep variable, value], ...]
         }
         self.stored_settings = defaults.copy()
         c1_name = "Vc1"
@@ -1564,25 +1577,15 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.c1_name = c1_name
         self.c2_name = c2_name
 
-        self.x_param_cb.blockSignals(True)
-        self.y_param_cb.blockSignals(True)
-        self.x_param_cb.clear()
-        self.y_param_cb.clear()
-        param_list = ["position X", "position Y", "V1", "V2", c1_name, c2_name, "B"]
-        self.x_param_cb.addItems(param_list)
-        self.y_param_cb.addItems(param_list)
-
-        x_val = self.stored_settings["x_param"]
-        if x_val == "Vc1": x_val = c1_name
-        elif x_val == "Vc2": x_val = c2_name
-        y_val = self.stored_settings["y_param"]
-        if y_val == "Vc1": y_val = c1_name
-        elif y_val == "Vc2": y_val = c2_name
-
-        self.x_param_cb.setCurrentText(x_val)
-        self.y_param_cb.setCurrentText(y_val)
-        self.x_param_cb.blockSignals(False)
-        self.y_param_cb.blockSignals(False)
+        # An axis called V1 or V2 is CH1 or CH2 now; Vc1 and Vc2 were the Dual-Gate names.
+        names = {"V1": "CH1", "V2": "CH2", "Vc1": c1_name, "Vc2": c2_name}
+        for combo, key in ((self.x_param_cb, "x_param"), (self.y_param_cb, "y_param")):
+            with QtCore.QSignalBlocker(combo):
+                combo.set_name(names.get(self.stored_settings[key], self.stored_settings[key]))
+        with QtCore.QSignalBlocker(self.hold_panel):
+            held = self.stored_settings.get("held")
+            self.hold_panel.set_holds(held if isinstance(held, list) else [])
+            self.hold_panel.refresh()  # adds what the axes need, e.g. p0 for an n0 axis
 
         self.x_start_spin.setValue(self.stored_settings["x_start"])
         self.x_end_spin.setValue(self.stored_settings["x_end"])
@@ -1614,6 +1617,7 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
                 
             current_data["scalar_map"]["x_param"] = self.x_param_cb.currentText()
             current_data["scalar_map"]["y_param"] = self.y_param_cb.currentText()
+            current_data["scalar_map"]["held"] = self.hold_panel.queue_value()
             current_data["scalar_map"]["x_start"] = self.x_start_spin.value()
             current_data["scalar_map"]["x_end"] = self.x_end_spin.value()
             current_data["scalar_map"]["x_pts"] = self.x_pts_spin.value()
@@ -1645,6 +1649,7 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
     def set_inputs_enabled(self, enabled: bool):
         self.x_param_cb.setEnabled(enabled)
         self.y_param_cb.setEnabled(enabled)
+        self.hold_panel.set_editable(enabled)
         self.scan_group.setEnabled(enabled)
 
     def centralWidget(self):
