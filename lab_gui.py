@@ -11,6 +11,7 @@ from PyQt6 import QtWidgets, QtGui, QtCore
 import channel_limits
 import measurement_setup
 import station_setup
+import theme
 from measurements.setup_window import MeasurementSetupDialog, compact_summary, confirmation_text
 from measurements.setup_window import hub as setup_hub
 from measurements.single_spectra_gui import SingleSpectraWindow
@@ -141,6 +142,19 @@ class LabMainWindow(QtWidgets.QMainWindow):
         self.setup_toolbar.addWidget(self.setup_label)
         self.addToolBar(self.setup_toolbar)
         self.addToolBar(self.plotter_toolbar)
+        # Light or dark theme (theme.py): switches every tab, dialog and plot while running.
+        self.theme_toolbar = QtWidgets.QToolBar('Theme', self)
+        self.theme_toolbar.setMovable(False)
+        self.theme_switch = QtWidgets.QCheckBox('Dark theme')
+        self.theme_switch.setToolTip(
+            'Dark colours for every tab, the measurement queue, the Measurement setup and the plots. '
+            'It switches now and is saved for the next start; an open Data plotter follows. '
+            'The Device Manager keeps its own dark look, and file dialogs keep the Windows colours.')
+        self.theme_switch.setChecked(theme.mode() == theme.DARK)
+        self.theme_switch.toggled.connect(self.set_dark_theme)
+        self.theme_toolbar.addWidget(self.theme_switch)
+        self.addToolBar(self.theme_toolbar)
+        theme.notifier().changed.connect(self.show_theme)
         setup_hub().edit_requested.connect(self.edit_measurement_setup)
         setup_hub().changed.connect(self.refresh_setup_summary)
         self.refresh_setup_summary()
@@ -303,9 +317,23 @@ class LabMainWindow(QtWidgets.QMainWindow):
         return True
 
     def apply_theme(self):
-        """Premium light theme styling matching Single Spectra applied globally to the main dashboard window, tab bar, and unstyled tabs."""
-        from theme import SCIENTIFIC_THEME_QSS
-        self.setStyleSheet(SCIENTIFIC_THEME_QSS)
+        """The dashboard's stylesheet for every tab, and the plots in the theme in use (theme.py)."""
+        self.setStyleSheet(theme.SCIENTIFIC_THEME_QSS)
+        theme.restyle_plots(self)  # the tabs drew their plots for the light theme
+
+    def set_dark_theme(self, dark):
+        """The Dark theme switch: use the theme now and save it for the next start."""
+        chosen = theme.DARK if dark else theme.LIGHT
+        theme.set_mode(chosen)
+        try:
+            theme.save_mode(chosen)
+        except OSError as exc:
+            self.statusBar().showMessage(f'The theme is used now, but it could not be saved ({exc}); '
+                                         'the next start uses the previous one.', 10000)
+
+    def show_theme(self, mode):
+        with QtCore.QSignalBlocker(self.theme_switch):
+            self.theme_switch.setChecked(mode == theme.DARK)
 
     def show_device_manager(self):
         self.device_manager.show()
@@ -791,7 +819,8 @@ class LabMainWindow(QtWidgets.QMainWindow):
             self.queue_panel.abort("The dashboard was closed.")
         # A closed dashboard no longer opens the Measurement setup or shows it.
         for signal, slot in ((setup_hub().edit_requested, self.edit_measurement_setup),
-                             (setup_hub().changed, self.refresh_setup_summary)):
+                             (setup_hub().changed, self.refresh_setup_summary),
+                             (theme.notifier().changed, self.show_theme)):
             try:
                 signal.disconnect(slot)
             except TypeError:
@@ -915,6 +944,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
             pass
         if self.device_manager is not None:
             self.device_manager.close()
+        theme.forget(self)
         super().closeEvent(event)
 
     def setup_measurement_queue(self):
@@ -1026,6 +1056,7 @@ def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("G15 QCoDeS Lab Dashboard")
     app.setQuitOnLastWindowClosed(True)
+    theme.set_mode(theme.saved_mode())  # as the Dark theme switch left it
     lock, acquired = acquire_lock(current_dir)
     if not acquired:
         if lock.error() == QtCore.QLockFile.LockError.LockFailedError:
@@ -1064,6 +1095,7 @@ def main():
                 QtWidgets.QMessageBox.critical(manager, "Dashboard startup failed", str(exc))
 
         manager = DeviceManagerWindow(station, open_dashboard)
+        theme.keep_fixed(manager)  # already dark (device_manager_theme.py) in both themes
         original_stdout, original_stderr = sys.stdout, sys.stderr
         stdout_stream = GuiLogStream(original_stdout, manager)
         stderr_stream = GuiLogStream(original_stderr, manager)
