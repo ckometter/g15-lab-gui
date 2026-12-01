@@ -11,6 +11,7 @@ from PyQt6 import QtWidgets, QtGui, QtCore
 import channel_limits
 import measurement_setup
 import station_setup
+import theme
 from measurements.setup_window import MeasurementSetupDialog, compact_summary, confirmation_text
 from measurements.setup_window import hub as setup_hub
 from measurements.single_spectra_gui import SingleSpectraWindow
@@ -24,6 +25,7 @@ from measurements.position_dgs_gui import PositionDGSWindow
 from measurements.capacitance_gui import CapacitanceWindow
 from measurements.transport_gui import TransportWindow
 from measurements.levelmeter_panel import LevelmeterPanel, LevelmeterStatusLabel, LevelmeterWorker
+from measurements.bronkhorst_panel import BronkhorstPanel, BronkhorstWorker
 initialize_station = station_setup.initialize_station
 
 # Tab indices are positional; new tabs are appended so earlier indices are unchanged.
@@ -110,7 +112,9 @@ class LabMainWindow(QtWidgets.QMainWindow):
         # save_storage(), reload_gui_from_storage(), live_status_worker, shutdown().
         self.gate_map_tabs = {CAPACITANCE_TAB: self.capacitance_window, TRANSPORT_TAB: self.transport_window}
 
-        for window in (self.single_window, self.dual_window):
+        # The Gates panel moves outputs: no sweep begins meanwhile (manual_moves.panel_moving).
+        for window in (self.single_window, self.dual_window, self.bv_window, self.pl_map_window,
+                       self.scalar_map_window):
             window.dashboard = self
         # Saved data open in the separate Data plotter program (data_plotter.py), so
         # loading and plotting never compete with a running acquisition.
@@ -139,6 +143,19 @@ class LabMainWindow(QtWidgets.QMainWindow):
         self.setup_toolbar.addWidget(self.setup_label)
         self.addToolBar(self.setup_toolbar)
         self.addToolBar(self.plotter_toolbar)
+        # Light or dark theme (theme.py): switches every tab, dialog and plot while running.
+        self.theme_toolbar = QtWidgets.QToolBar('Theme', self)
+        self.theme_toolbar.setMovable(False)
+        self.theme_switch = QtWidgets.QCheckBox('Dark theme')
+        self.theme_switch.setToolTip(
+            'Dark colours for every tab, the measurement queue, the Measurement setup and the plots. '
+            'It switches now and is saved for the next start; an open Data plotter follows. '
+            'The Device Manager keeps its own dark look, and file dialogs keep the Windows colours.')
+        self.theme_switch.setChecked(theme.mode() == theme.DARK)
+        self.theme_switch.toggled.connect(self.set_dark_theme)
+        self.theme_toolbar.addWidget(self.theme_switch)
+        self.addToolBar(self.theme_toolbar)
+        theme.notifier().changed.connect(self.show_theme)
         setup_hub().edit_requested.connect(self.edit_measurement_setup)
         setup_hub().changed.connect(self.refresh_setup_summary)
         self.refresh_setup_summary()
@@ -204,6 +221,13 @@ class LabMainWindow(QtWidgets.QMainWindow):
         self.levelmeter_worker = LevelmeterWorker(parent=self)
         self.levelmeter_worker.updated.connect(self.on_levelmeter_update)
         self.levelmeter_worker.start(QtCore.QThread.Priority.LowPriority)
+        # The Bronkhorst controller's pressure and valve output, next to it: also read-only, from
+        # the files of a separate recording program (docs/BRONKHORST.md).
+        self.bronkhorst_panel = BronkhorstPanel()
+        self.position_tab.add_panel(self.bronkhorst_panel)
+        self.bronkhorst_worker = BronkhorstWorker(parent=self)
+        self.bronkhorst_worker.updated.connect(self.bronkhorst_panel.show_summary)
+        self.bronkhorst_worker.start(QtCore.QThread.Priority.LowPriority)
         self.simulation_label = QtWidgets.QLabel()
         self.simulation_label.setStyleSheet("color: #7c3aed; font-weight: bold;")
         status_bar.addWidget(self.simulation_label, 1)
@@ -218,6 +242,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
         from gui_safety import install_parameter_wheel_guard
         install_parameter_wheel_guard(self)
         self.setup_measurement_queue()
+        self.setup_gates_panel()
 
     def open_data_plotter(self):
         """Start the separate, read-only Data plotter; allowed at any time, also while measuring.
@@ -300,9 +325,23 @@ class LabMainWindow(QtWidgets.QMainWindow):
         return True
 
     def apply_theme(self):
-        """Premium light theme styling matching Single Spectra applied globally to the main dashboard window, tab bar, and unstyled tabs."""
-        from theme import SCIENTIFIC_THEME_QSS
-        self.setStyleSheet(SCIENTIFIC_THEME_QSS)
+        """The dashboard's stylesheet for every tab, and the plots in the theme in use (theme.py)."""
+        self.setStyleSheet(theme.SCIENTIFIC_THEME_QSS)
+        theme.restyle_plots(self)  # the tabs drew their plots for the light theme
+
+    def set_dark_theme(self, dark):
+        """The Dark theme switch: use the theme now and save it for the next start."""
+        chosen = theme.DARK if dark else theme.LIGHT
+        theme.set_mode(chosen)
+        try:
+            theme.save_mode(chosen)
+        except OSError as exc:
+            self.statusBar().showMessage(f'The theme is used now, but it could not be saved ({exc}); '
+                                         'the next start uses the previous one.', 10000)
+
+    def show_theme(self, mode):
+        with QtCore.QSignalBlocker(self.theme_switch):
+            self.theme_switch.setChecked(mode == theme.DARK)
 
     def show_device_manager(self):
         self.device_manager.show()
@@ -317,7 +356,37 @@ class LabMainWindow(QtWidgets.QMainWindow):
         """Clicking the helium status shows its plot (refused while another tab measures)."""
         self.tab_widget.setCurrentIndex(5)
 
+    def gates_moving(self):
+        """The Gates panel reads, moves or switches outputs now."""
+        panel = getattr(self, "gates_panel", None)
+        return panel is not None and panel.busy()
+
+    def gates_locked(self):
+        """Why the Gates panel may not act now, or ''. Single Spectra may run meanwhile, so that
+        a spectrum can be watched while the gates move."""
+        if self.devices_changing:
+            return "Instruments are being connected."
+        queue = getattr(self, "queue_panel", None)
+        if queue is not None and queue.runner.running():
+            return "The measurement queue is running."
+        for name, title in (("dual_window", "Dual-Gate Sweep"), ("bv_window", "B/V Sweep"),
+                            ("pl_map_window", "Vector Map"), ("scalar_map_window", "Scalar Map"),
+                            ("position_dgs_window", "Position DGS")):
+            window = getattr(self, name, None)
+            workers = [getattr(window, worker, None) for worker in ("sweep_worker", "ramp_worker")]
+            if getattr(window, "is_running", False) or any(worker is not None and worker.isRunning()
+                                                           for worker in workers):
+                return f"{title} is measuring."
+        for window in self.gate_map_tabs.values():
+            if window.busy():
+                return f"{window.TAB_NAME} is measuring or busy."
+        return ""
+
     def measurement_active(self):
+        return self.gates_moving() or self.other_measurement_active()
+
+    def other_measurement_active(self):
+        """Anything but the Gates panel measures, ramps or moves."""
         # A running measurement queue counts between its runs too (docs/MEASUREMENT_QUEUE.md).
         queue = getattr(self, "queue_panel", None)
         if queue is not None and queue.runner.running():
@@ -348,12 +417,14 @@ class LabMainWindow(QtWidgets.QMainWindow):
         return False
 
     def manual_dc_ramp_active(self):
-        return any(getattr(window, 'ramp_worker', None) is not None
-                   and window.ramp_worker.isRunning()
-                   for window in (self.dual_window, self.position_dgs_window))
+        return self.gates_moving() or any(getattr(window, 'ramp_worker', None) is not None
+                                          and window.ramp_worker.isRunning()
+                                          for window in (self.dual_window, self.position_dgs_window))
 
     def spectrum_navigation_allowed(self, index):
-        """A manual DC ramp may continue while the spectrum is viewed."""
+        """The gates may move (Gates panel), or a manual DC ramp continue, while the spectrum is viewed."""
+        if self.gates_moving():
+            return index == 0 and not self.other_measurement_active()
         if index not in (0, 1, 7) or not self.manual_dc_ramp_active():
             return False
         owner_index = 1 if (self.dual_window.ramp_worker is not None
@@ -454,6 +525,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
             worker.start()
         self.single_window.reconnect_status_worker()
         self.single_window.live_poll_proxy = None
+        self.gates_panel.on_devices_changed()
         # Instruments are looked up at use time; refresh labels and the pollers' outputs.
         for window in self.gate_map_tabs.values():
             window.on_devices_changed()
@@ -715,6 +787,13 @@ class LabMainWindow(QtWidgets.QMainWindow):
             event.ignore()
             self.show_device_manager()
             return
+        if self.gates_moving():
+            # The move stops at its next step; a GUI-thread wait here would freeze Stop.
+            self.gates_panel.stop()
+            event.ignore()
+            self.statusBar().showMessage('Stopping the Gates panel before closing…')
+            QtCore.QTimer.singleShot(100, self.close)
+            return
         self.single_window.live_poll_timer.stop()
         manual_workers = [getattr(window, 'ramp_worker', None)
                           for window in (self.dual_window, self.position_dgs_window, self.bv_window,
@@ -731,7 +810,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(100, self.close)
             return
         gate_map_workers = [(window, worker) for window in self.gate_map_tabs.values()
-                            for worker in (window.sweep_worker, window.ramp_worker, window.control_worker)
+                            for worker in (window.sweep_worker, window.control_worker)
                             if worker is not None and worker.isRunning()]
         if gate_map_workers:
             for _window, worker in gate_map_workers:
@@ -748,14 +827,18 @@ class LabMainWindow(QtWidgets.QMainWindow):
             self.queue_panel.abort("The dashboard was closed.")
         # A closed dashboard no longer opens the Measurement setup or shows it.
         for signal, slot in ((setup_hub().edit_requested, self.edit_measurement_setup),
-                             (setup_hub().changed, self.refresh_setup_summary)):
+                             (setup_hub().changed, self.refresh_setup_summary),
+                             (theme.notifier().changed, self.show_theme)):
             try:
                 signal.disconnect(slot)
             except TypeError:
                 pass  # already disconnected
+        self.gates_panel.shutdown()
         self.lockout_timer.stop()
-        self.levelmeter_worker.stop()
-        self.levelmeter_worker.wait(3000)
+        for worker in (self.levelmeter_worker, self.bronkhorst_worker):
+            worker.stop()
+        for worker in (self.levelmeter_worker, self.bronkhorst_worker):
+            worker.wait(3000)
         if hasattr(self.position_tab, "polling_timer"):
             self.position_tab.polling_timer.stop()
         position_worker = self.position_dgs_window.sweep_worker
@@ -871,6 +954,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
             pass
         if self.device_manager is not None:
             self.device_manager.close()
+        theme.forget(self)
         super().closeEvent(event)
 
     def setup_measurement_queue(self):
@@ -916,6 +1000,28 @@ class LabMainWindow(QtWidgets.QMainWindow):
         self.queue_add_button = self.queue_add_buttons[adapter.key]  # the Dual-Gate tab's
         self.queue_panel.update_buttons()
 
+    def setup_gates_panel(self):
+        """The Gates panel (docs/GATES_PANEL.md): a dock right of the tabs, shown from the status bar
+        or the tabs' "Set by hand" buttons."""
+        from measurements.gates_panel import GatesPanel
+        self.gates_panel = GatesPanel(self.station, locked=self.gates_locked)
+        self.gates_dock = QtWidgets.QDockWidget("Gates", self)
+        self.gates_dock.setObjectName("gates_dock")
+        self.gates_dock.setWidget(self.gates_panel)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, self.gates_dock)
+        self.gates_dock.hide()
+        # Lock the other tabs and pause their pollers at once, not at the next check.
+        self.gates_panel.activity_changed.connect(self.check_measurement_status)
+        toggle = self.gates_dock.toggleViewAction()
+        toggle.setToolTip("Show or hide the Gates panel: set any variable or output by hand.")
+        self.gates_button = QtWidgets.QToolButton()
+        self.gates_button.setDefaultAction(toggle)
+        self.statusBar().addPermanentWidget(self.gates_button)
+
+    def show_gates_panel(self):
+        self.gates_dock.show()
+        self.gates_dock.raise_()
+
 
 def _containing_layout(layout, widget):
     if layout is None:
@@ -960,6 +1066,7 @@ def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("G15 QCoDeS Lab Dashboard")
     app.setQuitOnLastWindowClosed(True)
+    theme.set_mode(theme.saved_mode())  # as the Dark theme switch left it
     lock, acquired = acquire_lock(current_dir)
     if not acquired:
         if lock.error() == QtCore.QLockFile.LockError.LockFailedError:
@@ -998,6 +1105,7 @@ def main():
                 QtWidgets.QMessageBox.critical(manager, "Dashboard startup failed", str(exc))
 
         manager = DeviceManagerWindow(station, open_dashboard)
+        theme.keep_fixed(manager)  # already dark (device_manager_theme.py) in both themes
         original_stdout, original_stderr = sys.stdout, sys.stderr
         stdout_stream = GuiLogStream(original_stdout, manager)
         stderr_stream = GuiLogStream(original_stderr, manager)

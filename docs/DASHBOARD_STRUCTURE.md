@@ -7,7 +7,7 @@
 | 2 | B/V Sweep | `B_V_sweep_gui.py` | spectra vs field and gate |
 | 3 | Vector Map | `photoluminescence_map_gui.py` | spectra vs scanner position |
 | 4 | Scalar Map | `scalar_map_gui.py` | power meter vs scanner position |
-| 5 | Dashboard | `position_tab.py` | positioners and magnet; helium-level plot ([LEVELMETER.md](LEVELMETER.md)) |
+| 5 | Dashboard | `position_tab.py` | positioners and magnet; helium-level plot ([LEVELMETER.md](LEVELMETER.md)); pressure controller ([BRONKHORST.md](BRONKHORST.md)) |
 | 6 | Polarization control | `polarization_control_gui.py` | rotators |
 | 7 | Position DGS | `position_dgs_gui.py`, a subclass of tab 1 | a dual-gate sweep at each scanner position |
 | 8 | Capacitance | `capacitance_gui.py`, a gate-map tab | bridge C and D vs gates |
@@ -27,6 +27,44 @@ new tab that drives outputs plans and checks its targets with
 `channel_limits.plan_moves()` when a difference limit couples them, saves
 `measurement_setup.snapshot().file_attributes()` in its files and saves under
 `measurement_data_dir()`. The drivers refuse a step beyond the limits anyway.
+
+## Gates panel
+
+A dock right of the tabs sets any sweep variable or output by hand, and switches the
+Keysight's outputs and source modes ([GATES_PANEL.md](GATES_PANEL.md)). It is the
+only place for this, so the tabs have no manual controls of their own. While it
+works, `measurement_active()` is True and no tab's Begin starts
+(`manual_moves.panel_moving`); while a sweep or the queue runs, it is locked
+(`gates_locked()`). A new tab that drives outputs needs both.
+
+## Light and dark theme (top bar)
+
+The **Dark theme** switch at the right of the top bar, after **Measurement
+setup…** and **Open Data plotter…**, turns the dark theme on or off. Off, the
+default, is the light theme as it always was. The switch acts at once (about a
+second, with a busy cursor) on every tab, the measurement queue, the Measurement
+setup window and the other dialogs, menus and tooltips, and on the plots:
+background, axes and their grid, tick labels, titles and text. Crosshairs and
+data lines keep their colours unless they would be hard to see; black ones turn
+light grey. Red errors, amber warnings, green OK, the purple "simulated" label
+and the amber note box keep their meaning in both themes.
+
+The choice is saved in `gui_preferences.json` next to the code (not in git), so
+the next start uses it; a missing or unreadable file means the light theme. The
+Data plotter starts with the saved choice and follows the switch while it is
+open. The Device Manager keeps its own dark look in both themes, and file
+dialogs keep the Windows colours.
+
+The colours are named once, in `TOKENS` in [`theme.py`](../theme.py), with a light
+and a dark value each. The tabs keep writing their own light colours in their
+stylesheets and pyqtgraph pens. While the dark theme is on, `theme.py` shows each
+one's dark counterpart: the token with that light value, or else the same hue made
+as readable on the dark background as it was on the light one.
+`widget.styleSheet()` and `label.text()` still return what the code set. A tab
+that colours outside stylesheets (a `QPainter`, a table item's colour) passes the
+light colour through `theme.adapt(colour, role)` and repaints on
+`theme.notifier().changed`; plots made after a window is built get the theme with
+`theme.restyle_plots(widget)`.
 
 ## Data plotter (a separate program)
 
@@ -77,7 +115,7 @@ tab joins the queue with an adapter and those hooks.
 
 - **Spectroscopy tabs (0–4, 7).** Each has its own view popup, live poller and
   sweep worker. The copies have diverged (45–70 % similar line by line). Each
-  one carries tab-specific safety behaviour: current compliance, manual ramps,
+  one carries tab-specific safety behaviour: current compliance checks, pausing,
   live alignment and the plotter mode the Data plotter uses. Merging them, or
   Vector Map with Scalar Map (57 % similar), would mean rewriting working,
   safety-tuned code for little gain in use. If they are reworked later, a good

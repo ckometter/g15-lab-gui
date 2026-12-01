@@ -203,9 +203,10 @@ class LevelmeterDashboardTests(unittest.TestCase):
     def test_closing_the_dashboard_stops_the_reader(self):
         worker = self.dashboard.levelmeter_worker
         self.assertTrue(worker.isRunning())
-        self.close_dashboard()
-        self.assertTrue(worker.wait(3000))
-        self.assertFalse(worker.isRunning())
+        ended = []
+        worker.finished.connect(lambda: ended.append(True))
+        self.close_dashboard()  # which also deletes the window and everything in it
+        self.assertEqual(ended, [True])
         self.station = dashboard_checks.Station()
         self.dashboard = dashboard_checks.LabMainWindow(self.station)
 

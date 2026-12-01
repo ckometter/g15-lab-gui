@@ -14,6 +14,13 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
+import theme
+
+
+def _themed(color, role):
+    """A light-theme colour of the dial as shown in the theme in use (theme.adapt)."""
+    return theme.adapt(QtGui.QColor(color), role)
+
 def normalize_angle(angle):
     a = float(angle) % 360.0
     if a > 180.0:
@@ -88,16 +95,16 @@ class PolarizationDial(QtWidgets.QWidget):
         rect = QtCore.QRectF((width - size)/2, (height - size)/2, size, size)
 
         # Draw circle background
-        pen = QtGui.QPen(QtGui.QColor("#cbd5e1"), 2)
+        pen = QtGui.QPen(_themed("#cbd5e1", "line"), 2)
         painter.setPen(pen)
-        painter.setBrush(QtGui.QBrush(QtGui.QColor("#f8fafc")))
+        painter.setBrush(QtGui.QBrush(_themed("#f8fafc", "surface")))
         painter.drawEllipse(rect)
 
         center = rect.center()
         
         # Center marker
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
-        painter.setBrush(QtGui.QBrush(QtGui.QColor("#1e293b")))
+        painter.setBrush(QtGui.QBrush(_themed("#1e293b", "text")))
         painter.drawEllipse(center, 4, 4)
 
         radius = size / 2.0
@@ -112,30 +119,30 @@ class PolarizationDial(QtWidgets.QWidget):
         for angle_deg in range(0, 360, 30):
             p1 = get_point(angle_deg, radius - 8)
             p2 = get_point(angle_deg, radius)
-            painter.setPen(QtGui.QPen(QtGui.QColor("#94a3b8"), 1.5))
+            painter.setPen(QtGui.QPen(_themed("#94a3b8", "line"), 1.5))
             painter.drawLine(p1, p2)
 
             if angle_deg in (0, 90, 180, 270):
-                painter.setPen(QtGui.QPen(QtGui.QColor("#475569")))
+                painter.setPen(QtGui.QPen(_themed("#475569", "text")))
                 label = f"{angle_deg}°"
                 tp = get_point(angle_deg, radius - 20)
                 painter.drawText(int(tp.x() - 15), int(tp.y() - 10), 30, 20, QtCore.Qt.AlignmentFlag.AlignCenter, label)
 
         # Draw configured vertical target line (dashed green)
         v_p = get_point(self.vertical_angle, radius - 10)
-        painter.setPen(QtGui.QPen(QtGui.QColor("#10b981"), 2, QtCore.Qt.PenStyle.DashLine))
+        painter.setPen(QtGui.QPen(_themed("#10b981", "plot_line"), 2, QtCore.Qt.PenStyle.DashLine))
         painter.drawLine(center, v_p)
 
         # Draw configured horizontal target line (dashed red)
         h_p = get_point(self.horizontal_angle, radius - 10)
-        painter.setPen(QtGui.QPen(QtGui.QColor("#ef4444"), 2, QtCore.Qt.PenStyle.DashLine))
+        painter.setPen(QtGui.QPen(_themed("#ef4444", "plot_line"), 2, QtCore.Qt.PenStyle.DashLine))
         painter.drawLine(center, h_p)
 
         # Draw current angle needle (solid indigo)
         curr_p = get_point(self.current_angle, radius - 5)
-        painter.setPen(QtGui.QPen(QtGui.QColor("#6366f1"), 3.5))
+        painter.setPen(QtGui.QPen(_themed("#6366f1", "plot_line"), 3.5))
         painter.drawLine(center, curr_p)
-        painter.setBrush(QtGui.QBrush(QtGui.QColor("#6366f1")))
+        painter.setBrush(QtGui.QBrush(_themed("#6366f1", "plot_line")))
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
         painter.drawEllipse(curr_p, 6, 6)
 

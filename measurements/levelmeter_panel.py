@@ -129,7 +129,7 @@ class LevelmeterPanel(QtWidgets.QGroupBox):
         note.setWordWrap(True)
         note.setStyleSheet("color: #475569; font-size: 11px;")
         layout.addWidget(note)
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(300)  # as the pressure chart next to it (bronkhorst_panel.py)
 
     @staticmethod
     def _plot(title):

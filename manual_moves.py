@@ -46,6 +46,9 @@ def plan(variables, present, requests, allowed=cl.OUTPUTS):
     if stray:
         raise ValueError(f"{', '.join(names)} use{'s' if len(names) == 1 else ''} {sv.output_list(stray)}, "
                          "which is not connected.")
+    unknown = [output for output in volts if output not in present]
+    if unknown:
+        raise ValueError(f"The voltage of {sv.output_list(unknown)} is not known. Read the outputs first.")
     return {output: float(value) for output, value in volts.items()}, held
 
 
@@ -59,7 +62,8 @@ def check(limits, present, targets):
 def writes(limits, present, targets, max_step=GATE_MAX_RAMP_STEP_V):
     """[(output, V), ...]: the ramps from ``present`` to ``targets`` along the straight line, at
     most ``max_step`` volts on any output per step, each step ordered (or split) so that every
-    channel limit holds on the way. Outputs already at their target are left out."""
+    channel limit holds on the way. Outputs already at their target are left out; when only one
+    output moves, it is one ramp (the driver takes the small steps)."""
     order = [output for output in cl.OUTPUTS if output in targets]
     start = {output: float(present[output]) for output in order}
     end = {output: float(targets[output]) for output in order}
@@ -70,13 +74,42 @@ def writes(limits, present, targets, max_step=GATE_MAX_RAMP_STEP_V):
     for point in interpolate_path(start, end, max_step):
         moves.extend(cl.plan_moves(limits, previous, point, fixed=fixed, order=order))
         previous = point
-    return moves
+    return merge_ramps(start, moves)
+
+
+def merge_ramps(start, moves):
+    """The same path with consecutive ramps of one output in one direction joined into one."""
+    position, merged, direction = dict(start), [], 0
+    for output, value in moves:
+        turn = (value > position[output]) - (value < position[output])
+        if merged and merged[-1][0] == output and turn in (0, direction):
+            merged[-1] = (output, value)
+        else:
+            merged.append((output, value))
+            direction = turn
+        position[output] = value
+    return merged
+
+
+def duration(present, targets, rates):
+    """Seconds the ramps take at ``rates`` ({output: V/s}); the outputs move one after another."""
+    return sum(abs(value - present[output]) / rates[output] for output, value in targets.items())
+
+
+PANEL_MOVING = ("The Gates panel is moving the outputs. Wait until it is done, or press Stop in "
+                "the Gates panel.")
+
+
+def panel_moving(window):
+    """True while the dashboard's Gates panel works on the outputs; then no sweep begins."""
+    panel = getattr(getattr(window, "dashboard", None), "gates_panel", None)
+    return panel is not None and panel.busy()
 
 
 def describe(variables, requests, targets, held):
     """'n0 = 2 with p0 held at 0: DAC0 +1.406 V, DAC1 +0.776 V' for the panel's preview."""
-    asked = ", ".join(f"{name} = {float(value):g}" for name, value in requests.items())
-    holding = f" with {', '.join(f'{name} held at {value:.4g}' for name, value in held)}" if held else ""
+    asked = ", ".join(f"{name} = {sv.format_number(value)}" for name, value in requests.items())
+    holding = f" with {', '.join(f'{name} held at {sv.format_number(value)}' for name, value in held)}" if held else ""
     moves = ", ".join(f"{cl.SHORT_NAMES[output]} {value:+.4f} V" for output, value in
                       sorted(targets.items(), key=lambda item: cl.OUTPUTS.index(item[0])))
     return f"{asked}{holding}: {moves}"

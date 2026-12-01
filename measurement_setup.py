@@ -195,13 +195,16 @@ def limits_from_tab_settings(storage):
 
 
 def output_settings_from_tab_settings(storage):
-    """(OutputSettings, notes): the ramp rates and current limits the tabs kept in value_storage
-    until 27 Nov 2026: Dual-Gate's ramp rate of each gate for the output driving it and its current
-    limits of Keysight CH1 and CH2; Capacitance's and Transport's DAC ramp rate for the DAC outputs
-    they wired to an electrode (where Dual-Gate gave none)."""
+    """(OutputSettings, notes): the ramp rates the tabs kept in value_storage until 27 Nov 2026:
+    Dual-Gate's ramp rate of each gate for the output driving it; Capacitance's and Transport's DAC
+    ramp rate for the DAC outputs they wired to an electrode (where Dual-Gate gave none).
+
+    Never a current limit. The tabs stored the Keysight's, but the program never applied a stored
+    one: every start began at the 100 nA gate default. Taking them over on 29 Nov 2026 put Keysight
+    CH2 at 5 mA, 50 000 times that, until the limits were set to 10 nA on 30 Nov."""
     storage = storage if isinstance(storage, dict) else {}
     dual = storage.get("dual_gate") if isinstance(storage.get("dual_gate"), dict) else {}
-    rates, limits, notes = {}, {}, []
+    rates, notes = {}, []
     low, high = RAMP_RATE_RANGE_V_PER_S
     for axis in (1, 2):
         output = dual.get(f"gate_output_{axis}", f"smu:{axis}")
@@ -209,12 +212,6 @@ def output_settings_from_tab_settings(storage):
         if output in cl.OUTPUTS and rate is not None and low <= rate <= high:
             rates[output] = rate
             notes.append(f"{cl.SHORT_NAMES[output]} ramps at {rate:g} V/s (Dual-Gate)")
-        limit = _number(dual.get(f"v{axis}_compliance"))
-        if limit is not None and limit > 0:
-            try:
-                limits[f"smu:{axis}"] = validate_current_compliance(limit)
-            except ValueError:
-                pass
     for tab, title in (("capacitance", "Capacitance"), ("transport", "Transport")):
         settings = storage.get(tab) if isinstance(storage.get(tab), dict) else {}
         wiring = settings.get("wiring") if isinstance(settings.get("wiring"), dict) else {}
@@ -225,7 +222,7 @@ def output_settings_from_tab_settings(storage):
             if isinstance(output, str) and output.startswith("dac:") and output in cl.OUTPUTS and output not in rates:
                 rates[output] = rate
                 notes.append(f"{cl.SHORT_NAMES[output]} ramps at {rate:g} V/s ({title})")
-    return OutputSettings(tuple(rates.items()), tuple(limits.items())), notes
+    return OutputSettings(tuple(rates.items())), notes
 
 
 def _storage(code_dir):
@@ -269,9 +266,10 @@ def load_setup(code_dir=None):
             storage = _storage(code_dir) or {} if storage is None else storage
             outputs, output_notes = output_settings_from_tab_settings(storage)
             setup = replace(setup, outputs=outputs)
-            notes.append("It also holds each output's ramp rate and the Keysight current limits, which "
-                         "Dual-Gate, Capacitance and Transport kept until now"
-                         + (": " + "; ".join(output_notes) if output_notes else "") + ".")
+            notes.append("It also holds each output's ramp rate, which the tabs kept until now"
+                         + (": " + "; ".join(output_notes) if output_notes else "")
+                         + ", and the current limits of Keysight CH1 and CH2, which start at "
+                         f"{GATE_CURRENT_COMPLIANCE_A * 1e9:g} nA.")
         if not notes:
             return setup, ""
         return setup, " ".join(notes) + " Check them before you measure."

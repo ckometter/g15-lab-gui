@@ -18,6 +18,7 @@ import measurement_queue as mq
 from lab_gui import CAPACITANCE_TAB, TRANSPORT_TAB, LabMainWindow
 from limits_helpers import use_setup, wide_limits
 from measurements.position_tab import PositionTab
+from window_helpers import close_window, dispose
 
 
 class QueueTabsTests(unittest.TestCase):
@@ -46,7 +47,8 @@ class QueueTabsTests(unittest.TestCase):
         self.context.enter_context(patch("socket.create_connection",
                                          side_effect=AssertionError("Network access in queue test")))
         self.context.enter_context(patch("Pyro4.Proxy", side_effect=AssertionError("Remote access in simulation test")))
-        self.context.enter_context(patch.dict(os.environ, {"G15_LEVELMETER_DIR": str(self.directory / "levelmeter")}))
+        self.context.enter_context(patch.dict(os.environ, {"G15_LEVELMETER_DIR": str(self.directory / "levelmeter"),
+                                                           "G15_BRONKHORST_DIR": str(self.directory / "bronkhorst")}))
         self.errors = self.context.enter_context(patch.object(QtWidgets.QMessageBox, "critical"))
         self.infos = self.context.enter_context(patch.object(QtWidgets.QMessageBox, "information"))
         self.warnings = self.context.enter_context(patch.object(QtWidgets.QMessageBox, "warning"))
@@ -59,10 +61,10 @@ class QueueTabsTests(unittest.TestCase):
         self.app.processEvents()
 
     def close_dashboard(self):
-        self.dashboard.close()
-        self.app.processEvents()
+        close_window(self.dashboard)
         for component in list(self.station.components.values()):
             component.close()
+        dispose(self.dashboard)
 
     def wait_for(self, predicate, timeout=60):
         deadline = time.monotonic() + timeout

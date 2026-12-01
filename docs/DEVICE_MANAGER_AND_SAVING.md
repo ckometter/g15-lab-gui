@@ -53,9 +53,9 @@ once to restore the shared manager/dashboard workflow.
 
 # Voltage ramps and IV plots
 
-During a manual DC voltage ramp, switch to Single Spectra and back to the
-source panel to observe spectra or stop the ramp. Other sweep panels remain
-locked. The additional 100 V software cap was removed; the Keysight SMU's
+While the [Gates panel](GATES_PANEL.md) moves outputs, switch to Single Spectra
+to observe spectra; its **Stop** stays at hand. Other sweep panels remain
+locked until the move ends. The additional 100 V software cap was removed; the Keysight SMU's
 supported range remains -210 to +210 V. The 100 nA current protection and
 0.05 V maximum ramp increment remain in effect. Scanner limits are separate.
 

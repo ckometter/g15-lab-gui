@@ -20,6 +20,7 @@ import channel_limits as cl
 import measurement_setup as ms
 import sweep_variables as sv
 from limits_helpers import use_setup
+from window_helpers import close_window, dispose
 from measurements.setup_window import hub as setup_hub
 from measurements.position_tab import PositionTab
 from scanner_safety import MAX_RAMP_RATE
@@ -52,7 +53,8 @@ class DashboardWorkflowTests(unittest.TestCase):
         self.context.enter_context(patch("socket.create_connection", side_effect=AssertionError("Network access in dashboard test")))
         self.context.enter_context(patch("Pyro4.Proxy", side_effect=AssertionError("Remote access in simulation test")))
         # The helium panel reads a test folder (missing unless a test fills it), never the real level meter.
-        self.context.enter_context(patch.dict(os.environ, {"G15_LEVELMETER_DIR": str(self.directory / "levelmeter")}))
+        self.context.enter_context(patch.dict(os.environ, {"G15_LEVELMETER_DIR": str(self.directory / "levelmeter"),
+                                                           "G15_BRONKHORST_DIR": str(self.directory / "bronkhorst")}))
         self.errors = self.context.enter_context(patch.object(QtWidgets.QMessageBox, "critical"))
         self.context.enter_context(patch.object(QtWidgets.QMessageBox, "information"))
         self.station = Station()
@@ -61,10 +63,10 @@ class DashboardWorkflowTests(unittest.TestCase):
         self.app.processEvents()
 
     def close_dashboard(self):
-        self.dashboard.close()
-        self.app.processEvents()
+        close_window(self.dashboard)
         for component in list(self.station.components.values()):
             component.close()
+        dispose(self.dashboard)
 
     def wait_for(self, predicate, timeout=5):
         deadline = time.monotonic() + timeout

@@ -42,6 +42,7 @@ from sweep_timing import (MIN_POINTS_TO_STORE, PHASE_FIELDS, STORAGE_KEY, TIMING
                           default_point_overhead, expected_end_text, stored_point_overhead, summary_text,
                           timing_summary)
 import channel_limits as cl
+import manual_moves
 import measurement_setup
 # transform_c_to_v lives with the sweep plan; other modules still import it from here.
 from gate_sweep_plan import plan_sweep, sweep_limits, transform_c_to_v
@@ -1280,6 +1281,7 @@ class MainWindow(QtWidgets.QMainWindow):
             print(f"Startup warning: could not sync SMU states ({e})")
         # A gate on a uVoltDAQ output has no Keysight output, mode or compliance.
         self.apply_gate_output_ui()
+        self.show_manual_controls(not self._embed)
 
         # The axes' matrix and gate outputs, as the Measurement setup defines the axis variables.
         self.apply_axis_variables()
@@ -2959,7 +2961,10 @@ class MainWindow(QtWidgets.QMainWindow):
         ch1_layout.setSpacing(8)
         ch1_layout.addWidget(self.build_gate_output_row(1))
 
-        grid1 = QtWidgets.QGridLayout()
+        # Without a dashboard only: its Gates panel replaces these (show_manual_controls).
+        self.ch1_manual = QtWidgets.QWidget()
+        grid1 = QtWidgets.QGridLayout(self.ch1_manual)
+        grid1.setContentsMargins(0, 0, 0, 0)
         grid1.setSpacing(6)
         
         grid1.addWidget(QtWidgets.QLabel("Output on"), 0, 0)
@@ -3007,7 +3012,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ch1_compliance.editingFinished.connect(lambda: self.on_compliance_changed(1))
         self.ch1_compliance.setSuffix(" A")
         grid1.addWidget(self.ch1_compliance, 4, 1)
-        ch1_layout.addLayout(grid1)
+        ch1_layout.addWidget(self.ch1_manual)
 
         ch1_read_box = QtWidgets.QGroupBox("Last Reading")
         ch1_read_layout = QtWidgets.QVBoxLayout(ch1_read_box)
@@ -3033,6 +3038,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ch1_stop_btn.setEnabled(False)
         self.ch1_stop_btn.clicked.connect(self.on_ch1_stop_clicked)
         btn_row1.addWidget(self.ch1_stop_btn)
+
+        self.ch1_by_hand_btn = QtWidgets.QPushButton("Set by hand…")
+        self.ch1_by_hand_btn.setToolTip("Open the Gates panel: set voltages and variables, and "
+                                         "switch the Keysight's outputs.")
+        self.ch1_by_hand_btn.clicked.connect(self.open_gates_panel)
+        btn_row1.addWidget(self.ch1_by_hand_btn)
         ch1_read_layout.addLayout(btn_row1)
         ch1_layout.addWidget(ch1_read_box)
         col1_layout.addWidget(ch1_box)
@@ -3089,7 +3100,10 @@ class MainWindow(QtWidgets.QMainWindow):
         ch2_layout.setSpacing(8)
         ch2_layout.addWidget(self.build_gate_output_row(2))
 
-        grid2 = QtWidgets.QGridLayout()
+        # Without a dashboard only: its Gates panel replaces these (show_manual_controls).
+        self.ch2_manual = QtWidgets.QWidget()
+        grid2 = QtWidgets.QGridLayout(self.ch2_manual)
+        grid2.setContentsMargins(0, 0, 0, 0)
         grid2.setSpacing(6)
         
         grid2.addWidget(QtWidgets.QLabel("Output on"), 0, 0)
@@ -3137,7 +3151,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ch2_compliance.editingFinished.connect(lambda: self.on_compliance_changed(2))
         self.ch2_compliance.setSuffix(" A")
         grid2.addWidget(self.ch2_compliance, 4, 1)
-        ch2_layout.addLayout(grid2)
+        ch2_layout.addWidget(self.ch2_manual)
 
         ch2_read_box = QtWidgets.QGroupBox("Last Reading")
         ch2_read_layout = QtWidgets.QVBoxLayout(ch2_read_box)
@@ -3163,6 +3177,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ch2_stop_btn.setEnabled(False)
         self.ch2_stop_btn.clicked.connect(self.on_ch2_stop_clicked)
         btn_row2.addWidget(self.ch2_stop_btn)
+
+        self.ch2_by_hand_btn = QtWidgets.QPushButton("Set by hand…")
+        self.ch2_by_hand_btn.setToolTip("Open the Gates panel: set voltages and variables, and "
+                                         "switch the Keysight's outputs.")
+        self.ch2_by_hand_btn.clicked.connect(self.open_gates_panel)
+        btn_row2.addWidget(self.ch2_by_hand_btn)
         ch2_read_layout.addLayout(btn_row2)
         ch2_layout.addWidget(ch2_read_box)
         col2_layout.addWidget(ch2_box)
@@ -3863,10 +3883,56 @@ class MainWindow(QtWidgets.QMainWindow):
     def gate_is_dac(self, axis):
         return is_dac_output(getattr(self, "gate_outputs", DEFAULT_GATE_OUTPUTS)[axis])
 
+    def gate_ramp_rate(self, axis):
+        """The ramp rate of this gate's output: the Measurement setup's, or the field's when this
+        window runs on its own, without a setup."""
+        if measurement_setup.current() is not None:
+            return measurement_setup.ramp_rate(self.gate_outputs[axis])
+        return getattr(self, f"ch{axis}_ramp_rate").value()
+
     def gate_channel(self, axis):
         """The channel driving V{axis}; a DAC output ramps at this gate's ramp rate."""
-        return resolve_gate_channel(self.station, self.gate_outputs[axis], axis,
-                                    getattr(self, f"ch{axis}_ramp_rate").value())
+        return resolve_gate_channel(self.station, self.gate_outputs[axis], axis, self.gate_ramp_rate(axis))
+
+    def show_manual_controls(self, visible):
+        """The channels' own controls. In the dashboard the Gates panel replaces them."""
+        for axis in (1, 2):
+            for name in ("manual", "read_btn", "stop_btn"):
+                getattr(self, f"ch{axis}_{name}").setVisible(visible)
+            getattr(self, f"ch{axis}_by_hand_btn").setVisible(not visible)
+
+    def open_gates_panel(self):
+        dashboard = getattr(self, "dashboard", None)
+        if dashboard is not None:
+            dashboard.show_gates_panel()
+
+    def known_source_modes(self):
+        """(V1's, V2's) source mode as last read or set, without asking the instrument."""
+        modes = []
+        for axis in (1, 2):
+            try:
+                mode = "VOLT" if self.gate_is_dac(axis) else getattr(self.station.smu, f"ch{axis}").source_mode.get_latest()
+            except Exception:
+                mode = None
+            modes.append(mode or "VOLT")
+        return tuple(modes)
+
+    def require_voltage_mode(self):
+        """A sweep needs its Keysight gates in voltage mode, as the instrument reports it now."""
+        was_paused = self.pause_status_polling()
+        try:
+            for axis in (1, 2):
+                if not self.gate_is_dac(axis) and self.gate_channel(axis).source_mode() != "VOLT":
+                    raise ValueError(f"{gate_output_label(self.gate_outputs[axis])} sources a current. Gate sweeps "
+                                     "need voltage mode: set it in the Gates panel.")
+        finally:
+            self.resume_status_polling(was_paused)
+
+    def start_voltages(self):
+        """Where V1 and V2 are now, as last known: where a queued run starts."""
+        known = cl.known_setpoints(tuple(self.gate_outputs.values()))
+        return tuple(float(known.get(self.gate_outputs[axis], getattr(self, f"ch{axis}_setpoint").value()))
+                     for axis in (1, 2))
 
     def build_gate_output_row(self, axis):
         """Output selector for V{axis}: its Keysight channel or a uVoltDAQ DAC output."""
@@ -4726,6 +4792,11 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         # Why this Begin did not start a run, for the measurement queue's record.
         self.begin_blocked_reason = None
+        if manual_moves.panel_moving(self):
+            self.begin_blocked_reason = manual_moves.PANEL_MOVING
+            self.status_lbl.setText(f'Sweep blocked: {manual_moves.PANEL_MOVING}')
+            self.tell_user('warning', 'Gates panel', manual_moves.PANEL_MOVING)
+            return
 
         try:
             # The axes as the Measurement setup defines their variables now: their matrix and
@@ -4738,10 +4809,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.sweep_plan_inputs = self.sweep_plan_params(read_setpoints=True)
             self.sweep_plan = validate_dgs_parameters(self.sweep_plan_inputs)
             measurement_setup.require_confirmed(self.gate_output_keys())
-            if self.ch1_mode.currentText() != 'VOLT' or self.ch2_mode.currentText() != 'VOLT':
-                raise ValueError('Gate sweeps require both DC sources in voltage mode.')
             if any(self.gate_is_dac(axis) for axis in (1, 2)):
                 find_dac(self.station)
+            self.require_voltage_mode()
         except Exception as exc:
             self.begin_blocked_reason = str(exc)
             self.status_lbl.setText(f'Sweep blocked: {exc}')
@@ -4898,7 +4968,7 @@ class MainWindow(QtWidgets.QMainWindow):
             'wl_axis': wavelengths,
             'gate_outputs': dict(self.gate_outputs),
             # Each gate's output ramps at its rate in the Measurement setup.
-            'gate_ramp_rates': {axis: measurement_setup.ramp_rate(self.gate_outputs[axis]) for axis in (1, 2)},
+            'gate_ramp_rates': {axis: self.gate_ramp_rate(axis) for axis in (1, 2)},
             # The same limits and other outputs' voltages the plan was made with.
             'channel_limits': self.sweep_plan_inputs['channel_limits'],
             'fixed_setpoints': self.sweep_plan_inputs['fixed_setpoints'],
@@ -4975,7 +5045,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # one measured in the last sweep, then this sweep's own pace (sweep_timing).
         stored_overhead = stored_point_overhead(storage_path)
         self.sweep_estimate = SweepEstimate(
-            v_points, (prev_v1, prev_v2), (self.ch1_ramp_rate.value(), self.ch2_ramp_rate.value()),
+            v_points, (prev_v1, prev_v2), (self.gate_ramp_rate(1), self.gate_ramp_rate(2)),
             exposure=self.exposure_box.value(), frames=num_spectra, settling=self.settling_box.value(),
             overhead=default_point_overhead(num_spectra) if stored_overhead is None else stored_overhead,
             basis='default' if stored_overhead is None else 'stored')

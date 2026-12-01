@@ -317,7 +317,7 @@ class DualGateQueueAdapter(QueueAdapter):
         w = self.window
         return entry_problems(settings, gate_outputs=w.gate_outputs, limits=measurement_setup.limits(),
                               fixed=cl.known_setpoints(),
-                              source_modes=(w.ch1_mode.currentText(), w.ch2_mode.currentText()),
+                              source_modes=w.known_source_modes(),
                               dac_connected=getattr(w.station, "dac", None) is not None,
                               variables=measurement_setup.variables(),
                               keysight_only=not w.allow_dac_gate_outputs)
@@ -326,7 +326,7 @@ class DualGateQueueAdapter(QueueAdapter):
         return entry_summary(settings)
 
     def start_voltages(self):
-        return (float(self.window.ch1_setpoint.value()), float(self.window.ch2_setpoint.value()))
+        return self.window.start_voltages()
 
     def estimate(self, settings, start, end_ramp=False):
         try:
@@ -334,7 +334,7 @@ class DualGateQueueAdapter(QueueAdapter):
             frames = frames_per_point(root)
             stored = stored_point_overhead(os.path.join(root, "value_storage"))
             overhead = default_point_overhead(frames) if stored is None else stored
-            rates = (float(self.window.ch1_ramp_rate.value()), float(self.window.ch2_ramp_rate.value()))
+            rates = tuple(self.window.gate_ramp_rate(axis) for axis in (1, 2))
             return entry_estimate(settings, start, rates, frames=frames, overhead=overhead, end_ramp=end_ramp,
                                   limits=measurement_setup.limits(), fixed=cl.known_setpoints())
         except Exception:
@@ -441,9 +441,9 @@ class DualGateQueueAdapter(QueueAdapter):
             "gate_limits_V": {str(axis): list(window) for axis, window in w.gate_limits().items()},
             "channel_limits": measurement_setup.limits().to_dict(),
             "sample_name": measurement_setup.sample_name(),
-            "ramp_rates_V_per_s": {"1": w.ch1_ramp_rate.value(), "2": w.ch2_ramp_rate.value()},
+            "ramp_rates_V_per_s": {str(axis): w.gate_ramp_rate(axis) for axis in (1, 2)},
             "current_limits_A": current_limits,
-            "source_modes": {"1": w.ch1_mode.currentText(), "2": w.ch2_mode.currentText()},
+            "source_modes": dict(zip(("1", "2"), w.known_source_modes())),
             "frames_per_point": frames_per_point(self.data_root()),
             "device_modes": measurement_device_modes(w.station),
         }

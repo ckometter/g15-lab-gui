@@ -5,3 +5,6 @@ pip install PyQt6 "pyqtgraph>=0.14,<0.15" Pyro4 h5py "numpy>=1.25,<2" pandas qco
 pip install qcodes qcodes-contrib-drivers PyQt6 "pyqtgraph>=0.14,<0.15" h5py "numpy>=1.25,<2" Pyro4 pyvisa pyvisa-py
 
 pip install thorlabs-elliptec
+
+# Recording the Bronkhorst pressure controller (docs/BRONKHORST.md)
+pip install bronkhorst-propar psutil

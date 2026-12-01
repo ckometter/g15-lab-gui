@@ -29,6 +29,7 @@ if parent_dir not in sys.path:
 
 from station_setup import initialize_station
 import channel_limits as cl
+import manual_moves
 import measurement_setup
 import sweep_variables as sv
 from gate_safety import GateRampCancelled, validate_gate_voltage, validate_gate_targets
@@ -2340,6 +2341,9 @@ class BVSweepWindow(QtWidgets.QMainWindow, QueueRunHooks):
             return
 
         if self.is_running: return
+        if manual_moves.panel_moving(self):
+            self.refuse_begin('Gates panel', manual_moves.PANEL_MOVING)
+            return
 
         # Reject undefined or out-of-range gate paths before contacting devices: the SMU's
         # range and the Measurement setup's channel limits (with the other outputs where they are).

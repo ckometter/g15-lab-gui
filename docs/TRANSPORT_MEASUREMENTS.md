@@ -105,7 +105,8 @@ The other lock-in reads the voltage, so the two can be swapped in the GUI.
 - The input modes are verified before anything moves. A lock-in left on the
   wrong input cannot silently scale R by 10^6.
 - Stop and errors hold the voltages, as in every dashboard tab; the script's
-  `finally` ramped to 0 V even after Ctrl+C. Use **Ramp to 0 V** after a stop.
+  `finally` ramped to 0 V even after Ctrl+C. Use **All to 0 V** in the
+  [Gates panel](GATES_PANEL.md) (**Set by hand…**) after a stop.
 - The settle uses the time constants read at Begin. The simulation has no
   filter, so it waits only the extra settle.
 

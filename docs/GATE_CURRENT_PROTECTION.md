@@ -11,22 +11,32 @@ GATE_MAX_RAMP_STEP_V = 0.05
 DEFAULT_GATE_RAMP_RATE_V_PER_S = 0.1
 ```
 
-The connection default is 100 nA per channel. In Dual Gate Sweep, edit either
-**Current limit** field, then press Enter or leave the edited field. Type the
-value in amperes (`1e-8`, `0.00000001`) or with an SI prefix (`10 nA`, `10n`).
-Text the field cannot read is never applied: Enter keeps the previous limit and
-the status line says so. Like every number field with a unit, the field keeps
-such text as typed rather than dropping characters, which would make `1 nA` read
-as 1 A. The GUI applies the value on a background worker and verifies instrument
-readback. The accepted range is 1 nA through 3 A; the instrument must confirm
-the setting for its operating range. See the [Keysight compliance guide](https://www.keysight.com/us/en/assets/9018-01860/user-manuals/9018-01860.pdf)
+The default is 100 nA per channel. The current limits of Keysight CH1 and CH2 are
+set in the Measurement setup ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md#ramp-rates-and-current-limits)),
+which marks a limit above 100 nA in amber: it protects a gate less, so use it only
+for something that needs the current. A Dual-Gate window running on its own,
+without a setup, keeps its **Current limit** fields. Type `10 nA`, `10n` or `1e-8`
+there; text a field cannot read is never applied, and the field keeps it as typed
+rather than dropping characters, which would make `1 nA` read as 1 A. The accepted
+range is 1 nA through 3 A; the instrument must confirm the setting for its
+operating range. See the [Keysight compliance guide](https://www.keysight.com/us/en/assets/9018-01860/user-manuals/9018-01860.pdf)
 and [B2902B specifications](https://www.keysight.com/zz/en/product/B2902B/precision-smu-2ch-100fa-resolution-210v-3a-dc-10-5a-pulse.html).
 
-Each channel retains its selected, verified limit throughout subsequent ramps,
-output enables and sweeps using that SMU connection, including other tabs.
-A failed update is reported and does not replace the previous runtime target.
-Reconnecting starts again at 100 nA. Saved settings and measurement files record
-the values but never apply them to hardware automatically.
+Each channel sets and verifies its limit before every ramp and output enable, in
+every tab and the Gates panel, also after the Keysight reconnects. The dashboard
+shows the limits in the setup window once each time the program starts, and again
+after the Keysight connects; until they are confirmed, its outputs only move toward
+0 V. A limit the instrument does not confirm stops the operation. The values stored
+in `value_storage` (`dual_gate.v1_compliance`, `v2_compliance`) or in measurement
+files are never applied. Files record the limits (`output_settings_json`; Dual-Gate
+also those it confirmed, `current_compliance_chN_A`).
+
+> **29–30 Nov 2026: CH2 ran at 5 mA.** The first version with limits in the setup
+> took over the stored values of the Dual-Gate tab, which the program had never
+> applied (each start began at 100 nA). The stored 5 mA of CH2 became its limit,
+> from the first start on 29 Nov until the limits were set to 10 nA on 30 Nov,
+> 15:37. Files saved then say `"smu:2": 0.005` in `output_settings_json`. The setup
+> no longer takes over a stored current limit (`tests/test_output_settings.py`).
 
 The voltage range and ramp bounds remain configured in code. Both gate channels use the SMU range of -210 through +210 V **after**
 any coordinate calculation. A complete sweep is checked before motion starts;
@@ -36,14 +46,12 @@ highest voltage of the Measurement setup, for every tab (see
 [Channel limits in gate sweeps](#channel-limits-in-gate-sweeps) and
 [MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md)).
 
-Position DGS compliance fields remain read-only; voltage compliance in current
-source mode is also read-only. Incorrect readbacks remain visible in red; a
-failed query says "Readback unavailable". Source current compliance is verified
-at connection, before gate ramps and before enabling outputs. If the selected
-limit cannot be verified, the operation stops. Display refresh and GUI settings
-reload never set compliance, and saved-data plotting cannot edit it. Compliance
-editing is blocked during acquisition. DGS exports record the per-channel
-current limits confirmed for the measurement.
+Source current compliance is verified at connection, before gate ramps and before
+enabling outputs. If the limit cannot be verified, the operation stops. Display
+refresh, reloading a tab's settings and saved-data plotting never set compliance,
+and the setup cannot change during an acquisition. Voltage compliance in current
+source mode follows the channel limits. DGS exports record the per-channel current
+limits confirmed for the measurement.
 
 What the gate tabs sweep, their coordinates, is defined once for every tab: the
 **sweep variables** of the Measurement setup
@@ -78,7 +86,8 @@ Position DGS hides this option and keeps the gates after every pixel.
 
 Enabling a previously disabled voltage output first ramps the dormant setpoint
 to zero, enables the output, and ramps back to its original requested voltage.
-Manual enable runs in a worker so the GUI can respond. OFF remains immediate.
+The [Gates panel](GATES_PANEL.md) switches outputs in a background thread, so the
+GUI can respond. OFF remains immediate.
 Changing source mode while an output is enabled is blocked. Gate measurements
 require actual voltage-source mode. Manual current-source controls retain a
 100 nA source-current bound and <=210 V voltage compliance, but current mode
@@ -149,7 +158,7 @@ variables use. The tab shows them below the matrix, read-only, with a
   apart from one that skipped points. A point that was not reached is NaN too
   (until 26 Nov 2026 it was 0). `v1_grid` and `v2_grid` keep the voltages every
   grid point would need, the skipped ones included.
-- A manual voltage setpoint beyond the limits is refused, and so is switching
+- A move by hand beyond the limits (Gates panel) is refused, and so is switching
   an output on whose programmed setpoint is beyond them. Ramping toward 0 V,
   including the optional end ramp, stays inside the limits.
 - The limits cannot change during a sweep. Files record the windows of the two
@@ -167,8 +176,8 @@ variables (Measurement setup): the outputs the axis variables use drive the gate
 in Dual Gate, Position DGS, B/V Sweep and both maps, and each channel box's
 **Output** shows which one. Choosing variables never writes to an instrument: wire
 the gate to its output first. Until then Dual Gate had an **Output** selector of
-its own and B/V Sweep, the maps and Position DGS drove only the Keysight. A DAC gate
-ramps at its gate's ramp rate in the Dual Gate tab.
+its own and B/V Sweep, the maps and Position DGS drove only the Keysight. Every
+output ramps at its rate in the Measurement setup.
 
 The uVoltDAQ is a lower-noise voltage source with no current readback, current
 compliance or output switch. For a gate on a DAC output:

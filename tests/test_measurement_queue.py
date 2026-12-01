@@ -27,6 +27,7 @@ from measurements import dgs_queue
 import sweep_variables as sv
 from dgs_gate_outputs import normalize_gate_outputs
 from measurements.position_tab import PositionTab
+from window_helpers import close_window, dispose
 
 KEYSIGHT = {"1": "smu:1", "2": "smu:2"}
 # Every output -1 V to +1 V, as in a new Measurement setup.
@@ -277,7 +278,8 @@ class QueueDashboardTests(unittest.TestCase):
         self.context.enter_context(patch("socket.create_connection",
                                          side_effect=AssertionError("Network access in queue test")))
         self.context.enter_context(patch("Pyro4.Proxy", side_effect=AssertionError("Remote access in simulation test")))
-        self.context.enter_context(patch.dict(os.environ, {"G15_LEVELMETER_DIR": str(self.directory / "levelmeter")}))
+        self.context.enter_context(patch.dict(os.environ, {"G15_LEVELMETER_DIR": str(self.directory / "levelmeter"),
+                                                           "G15_BRONKHORST_DIR": str(self.directory / "bronkhorst")}))
         self.errors = self.context.enter_context(patch.object(QtWidgets.QMessageBox, "critical"))
         self.infos = self.context.enter_context(patch.object(QtWidgets.QMessageBox, "information"))
         self.warnings = self.context.enter_context(patch.object(QtWidgets.QMessageBox, "warning"))
@@ -295,10 +297,10 @@ class QueueDashboardTests(unittest.TestCase):
         if self._closed:
             return
         self._closed = True
-        self.dashboard.close()
-        self.app.processEvents()
+        close_window(self.dashboard)
         for component in list(self.station.components.values()):
             component.close()
+        dispose(self.dashboard)
 
     def wait_for(self, predicate, timeout=20):
         deadline = time.monotonic() + timeout
