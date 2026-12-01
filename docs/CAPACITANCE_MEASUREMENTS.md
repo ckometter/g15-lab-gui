@@ -57,10 +57,11 @@ Physical or Simulation, then **Connect / Retry**). Checks are readback only.
   gate. Unlike the script, the wiring does not change with the measurement
   type. One output cannot drive two electrodes; an electrode wired to no output
   is held externally at **Electrode held externally at**.
-- Keysight outputs must be ON and in voltage mode; enable them in the
-  Dual-Gate tab (that enable ramps safely) and set their ramp rate there.
-  Their verified current compliance applies, and their leakage currents are
-  recorded. DAC outputs use the tab's **DAC ramp rate**.
+- Keysight outputs must be ON and in voltage mode; switch them on in the
+  [Gates panel](GATES_PANEL.md) (that ramps safely). Their verified current
+  compliance applies, and their leakage currents are recorded. Every output
+  ramps at its rate in the Measurement setup (until December 2026 the tab had its
+  own **DAC ramp rate**).
 - The **channel limits** of the Measurement setup ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md))
   are checked for every target of the whole sweep, the balance point and the
   final ramp to 0 V before anything moves: each driven electrode within the
@@ -124,8 +125,9 @@ needs another order to hold in between.
 **Interrupt** pauses at the next safe point; after **Resume** the full settle
 time is repeated. **Stop** ends after the current step, keeps the data, autosaves
 it with `_interrupted` and leaves the electrodes where they are. **Balance now**
-balances at the present voltages without moving; **Ramp to x, y** and
-**Ramp to 0 V** move the electrodes with the same protection.
+balances at the present voltages without moving (**Stop** next to it ends the
+balance). **Set by hand…** opens the [Gates panel](GATES_PANEL.md), which moves the
+electrodes or the variables, or everything to 0 V, with the same protection.
 
 ## Deliberate differences from the script
 

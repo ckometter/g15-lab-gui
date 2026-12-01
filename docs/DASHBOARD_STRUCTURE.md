@@ -28,6 +28,15 @@ new tab that drives outputs plans and checks its targets with
 `measurement_setup.snapshot().file_attributes()` in its files and saves under
 `measurement_data_dir()`. The drivers refuse a step beyond the limits anyway.
 
+## Gates panel
+
+A dock right of the tabs sets any sweep variable or output by hand, and switches the
+Keysight's outputs and source modes ([GATES_PANEL.md](GATES_PANEL.md)). It is the
+only place for this, so the tabs have no manual controls of their own. While it
+works, `measurement_active()` is True and no tab's Begin starts
+(`manual_moves.panel_moving`); while a sweep or the queue runs, it is locked
+(`gates_locked()`). A new tab that drives outputs needs both.
+
 ## Data plotter (a separate program)
 
 Saved files open in the Data plotter, [`data_plotter.py`](../data_plotter.py),
@@ -77,7 +86,7 @@ tab joins the queue with an adapter and those hooks.
 
 - **Spectroscopy tabs (0–4, 7).** Each has its own view popup, live poller and
   sweep worker. The copies have diverged (45–70 % similar line by line). Each
-  one carries tab-specific safety behaviour: current compliance, manual ramps,
+  one carries tab-specific safety behaviour: current compliance checks, pausing,
   live alignment and the plotter mode the Data plotter uses. Merging them, or
   Vector Map with Scalar Map (57 % similar), would mean rewriting working,
   safety-tuned code for little gain in use. If they are reworked later, a good

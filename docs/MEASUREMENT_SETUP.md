@@ -48,6 +48,7 @@ so in amber.
   this computer (`data/YYYY-MM-DD/autosave` in the code folder), so a network drop
   cannot interrupt a run. A folder that does not exist is created on OK.
 - **Channel limits**, below.
+- **Ramp rates and current limits** of the outputs, [below](#ramp-rates-and-current-limits).
 - **Sweep variables**: what every tab sweeps and holds, [below](#sweep-variables).
 
 The setup is saved in `measurement_setup.json` next to the code (ignored by git),
@@ -113,12 +114,27 @@ The Keysight and uVoltDAQ drivers check every voltage step against the limits in
 use (`channel_limits.check_write`). A step must keep every limit; an output that is
 already outside one, after the limits were narrowed, may only move back toward it.
 The check uses the other outputs' last written or read setpoints, so it covers
-difference limits across instruments too. So no tab, manual setpoint, queue entry
+difference limits across instruments too. So no tab, move by hand, queue entry
 or script running in the dashboard can get past the limits. The check is installed
 when the dashboard program starts; without it (tests, scripts that create the
 drivers themselves) only the instrument ranges apply. While a Keysight channel
 sources current, its voltage compliance is lowered so that the output stays within
 its window and its difference limits.
+
+## Ramp rates and current limits
+
+Each output has one ramp rate (0.0001 to 10 V/s, 0.1 V/s by default), used by every
+tab's sweeps, their time estimates and the [Gates panel](GATES_PANEL.md). Keysight
+CH1 and CH2 also have a current limit (1 nA to 3 A, 100 nA by default); the Keysight
+sets and confirms it before every ramp and before switching on
+([GATE_CURRENT_PROTECTION.md](GATE_CURRENT_PROTECTION.md)). A limit above 100 nA is
+shown in amber. The uVoltDAQ has no current limit. Files record the values that
+differ from the defaults in `output_settings_json`.
+
+Until 27 Nov 2026, Dual-Gate kept the ramp rate of each gate, and Capacitance and
+Transport a DAC ramp rate. The first start takes these over (Dual-Gate's first) and
+the note says which. It never takes over a stored current limit: those start at
+100 nA.
 
 ## Sweep variables
 
