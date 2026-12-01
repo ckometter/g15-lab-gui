@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6 import QtWidgets
@@ -15,7 +15,15 @@ import channel_limits as cl
 import measurement_setup as ms
 from device_manager import DeviceManagerWindow
 from limits_helpers import use_setup
+from measurements import Dual_gate_sweep_gui
 from measurements import setup_window as sw
+
+
+def setUpModule():
+    # These tests announce a changed setup. A Dual-Gate window that an earlier test left saves
+    # its settings then: to a temporary folder, not to the code folder's value_storage.
+    folder = unittest.enterModuleContext(tempfile.TemporaryDirectory())
+    unittest.enterModuleContext(patch.object(Dual_gate_sweep_gui, "parent_dir", folder))
 
 
 class SetupWindowTests(unittest.TestCase):

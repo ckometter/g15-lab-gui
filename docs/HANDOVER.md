@@ -41,18 +41,16 @@ document, linked below. Update or delete this page when its points are done.
 4. **A crash of the test suite, not explained for certain.** On 1 Dec 2026 a full run
    crashed (exit code 139) while other test runs shared the PC. The same tests passed
    when run alone. Closed test windows then stayed in memory, up to 25 GB; they are
-   deleted now (`tests/window_helpers.py`), and the next two full runs did not crash.
+   deleted now (`tests/window_helpers.py`), and the next four full runs did not crash.
    The command below records where a crash happens, should one return.
-5. **The tests change `value_storage`** in the folder they run in. The tests with
-   windows redirect it to a temporary folder, yet a full run still writes the real
-   file; the queue tests on their own do not. Find the write and redirect it, too.
 
 ## Tests
 
-They use simulated instruments only. **Never run them in the folder the GUI runs
-from**: a full run changes `value_storage` there, the GUI's saved settings (found on
-1 Dec 2026). Use a separate checkout, with nothing heavy running next to it. In Git
-Bash (about 12 minutes; 551 tests passed on 1 Dec 2026):
+They use simulated instruments only. **Do not run them in the folder the GUI runs
+from**, but in a separate checkout, with nothing heavy running next to it. Until
+1 Dec 2026, a full run wrote the GUI's saved settings (`value_storage`) in the folder
+it ran in. The three writes found are redirected now, but a new test could write there
+again. In Git Bash (about 12 minutes; 552 tests passed on 1 Dec 2026):
 
 ```bash
 git worktree add --detach ../g15-tests main   # once; later: git -C ../g15-tests checkout --detach main
