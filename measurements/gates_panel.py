@@ -291,7 +291,7 @@ class KeysightRow(QtWidgets.QWidget):
             self.measured.setStyleSheet(f"color: {ERROR_COLOR};")
             return
         self.measured.setStyleSheet("")
-        self.measured.setText(f"{reading['measured_v']:+.4f} V, {reading['measured_i'] * 1e9:.4g} nA"
+        self.measured.setText(f"{volts_now(reading['measured_v'])}, {reading['measured_i'] * 1e9:.4g} nA"
                               if "measured_v" in reading else "")
 
 

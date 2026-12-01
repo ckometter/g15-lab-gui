@@ -277,7 +277,8 @@ class QueueDashboardTests(unittest.TestCase):
         self.context.enter_context(patch("socket.create_connection",
                                          side_effect=AssertionError("Network access in queue test")))
         self.context.enter_context(patch("Pyro4.Proxy", side_effect=AssertionError("Remote access in simulation test")))
-        self.context.enter_context(patch.dict(os.environ, {"G15_LEVELMETER_DIR": str(self.directory / "levelmeter")}))
+        self.context.enter_context(patch.dict(os.environ, {"G15_LEVELMETER_DIR": str(self.directory / "levelmeter"),
+                                                           "G15_BRONKHORST_DIR": str(self.directory / "bronkhorst")}))
         self.errors = self.context.enter_context(patch.object(QtWidgets.QMessageBox, "critical"))
         self.infos = self.context.enter_context(patch.object(QtWidgets.QMessageBox, "information"))
         self.warnings = self.context.enter_context(patch.object(QtWidgets.QMessageBox, "warning"))

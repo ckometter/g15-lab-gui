@@ -303,7 +303,8 @@ class DashboardThemeTests(unittest.TestCase):
         self.context.enter_context(patch.object(PositionTab, "save_storage"))
         for target in ("pyvisa.ResourceManager", "socket.create_connection", "Pyro4.Proxy"):
             self.context.enter_context(patch(target, side_effect=AssertionError("Device access in a theme test")))
-        self.context.enter_context(patch.dict(os.environ, {"G15_LEVELMETER_DIR": str(self.directory / "levelmeter")}))
+        self.context.enter_context(patch.dict(os.environ, {"G15_LEVELMETER_DIR": str(self.directory / "levelmeter"),
+                                                           "G15_BRONKHORST_DIR": str(self.directory / "bronkhorst")}))
         self.context.enter_context(patch.object(QtWidgets.QMessageBox, "critical"))
         self.context.enter_context(patch.object(QtWidgets.QMessageBox, "information"))
         self.context.enter_context(patch.object(ms, "CODE_DIR", self.directory))

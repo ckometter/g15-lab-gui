@@ -25,6 +25,7 @@ from measurements.position_dgs_gui import PositionDGSWindow
 from measurements.capacitance_gui import CapacitanceWindow
 from measurements.transport_gui import TransportWindow
 from measurements.levelmeter_panel import LevelmeterPanel, LevelmeterStatusLabel, LevelmeterWorker
+from measurements.bronkhorst_panel import BronkhorstPanel, BronkhorstWorker
 initialize_station = station_setup.initialize_station
 
 # Tab indices are positional; new tabs are appended so earlier indices are unchanged.
@@ -220,6 +221,13 @@ class LabMainWindow(QtWidgets.QMainWindow):
         self.levelmeter_worker = LevelmeterWorker(parent=self)
         self.levelmeter_worker.updated.connect(self.on_levelmeter_update)
         self.levelmeter_worker.start(QtCore.QThread.Priority.LowPriority)
+        # The Bronkhorst controller's pressure and valve output, next to it: also read-only, from
+        # the files of a separate recording program (docs/BRONKHORST.md).
+        self.bronkhorst_panel = BronkhorstPanel()
+        self.position_tab.add_panel(self.bronkhorst_panel)
+        self.bronkhorst_worker = BronkhorstWorker(parent=self)
+        self.bronkhorst_worker.updated.connect(self.bronkhorst_panel.show_summary)
+        self.bronkhorst_worker.start(QtCore.QThread.Priority.LowPriority)
         self.simulation_label = QtWidgets.QLabel()
         self.simulation_label.setStyleSheet("color: #7c3aed; font-weight: bold;")
         status_bar.addWidget(self.simulation_label, 1)
@@ -827,8 +835,10 @@ class LabMainWindow(QtWidgets.QMainWindow):
                 pass  # already disconnected
         self.gates_panel.shutdown()
         self.lockout_timer.stop()
-        self.levelmeter_worker.stop()
-        self.levelmeter_worker.wait(3000)
+        for worker in (self.levelmeter_worker, self.bronkhorst_worker):
+            worker.stop()
+        for worker in (self.levelmeter_worker, self.bronkhorst_worker):
+            worker.wait(3000)
         if hasattr(self.position_tab, "polling_timer"):
             self.position_tab.polling_timer.stop()
         position_worker = self.position_dgs_window.sweep_worker
