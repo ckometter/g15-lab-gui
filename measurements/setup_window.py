@@ -14,6 +14,7 @@ from PyQt6 import QtCore, QtWidgets
 import channel_limits as cl
 import measurement_setup as ms
 import sweep_variables as sv
+from gate_safety import GATE_CURRENT_COMPLIANCE_A
 from measurement_data_paths import is_network_path
 from theme import SCIENTIFIC_THEME_QSS
 
@@ -161,8 +162,9 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
                 current.setSuffix(" nA")
                 current.setKeyboardTracking(False)
                 current.setValue(setup.outputs.current_limit(output) * 1e9)
-                current.setToolTip(f"The current compliance of {cl.OUTPUT_NAMES[output]} (1 nA to 3 A). The "
-                                   "Keysight sets and confirms it before every ramp and output change.")
+                current.valueChanged.connect(lambda value, box=current, name=cl.OUTPUT_NAMES[output]:
+                                             self.show_current_limit(box, name))
+                self.show_current_limit(current, cl.OUTPUT_NAMES[output])
                 self.current_boxes[output] = current
             else:
                 current = QtWidgets.QLabel("—")
@@ -348,6 +350,17 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
         if not Path(folder).is_absolute():
             raise ValueError("The data folder must be a full path, for example D:\\data\\G15.")
         return folder
+
+    @staticmethod
+    def show_current_limit(box, name):
+        """A current limit above the gate default stands out: it protects a gate less."""
+        default = GATE_CURRENT_COMPLIANCE_A * 1e9
+        above = box.value() > default * (1 + 1e-9)
+        box.setStyleSheet("color: #b45309; font-weight: bold;" if above else "")
+        box.setToolTip((f"Above the {default:g} nA default for a gate: {name} may then pass more current. "
+                        "Use it only if it drives something that needs it. " if above else "")
+                       + f"The current compliance of {name} (1 nA to 3 A). The Keysight sets and confirms it "
+                         "before every ramp and output change.")
 
     def build_setup(self):
         """The MeasurementSetup in the fields; raises ValueError naming what is wrong."""
