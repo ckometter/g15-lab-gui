@@ -20,10 +20,9 @@ import time
 import pyvisa
 from qcodes.instrument import Instrument, InstrumentChannel, VisaInstrument
 
-from gate_safety import (DEFAULT_GATE_RAMP_RATE_V_PER_S, GATE_MAX_RAMP_STEP_V,
+import channel_limits
+from gate_safety import (DAC_RANGE_V, DEFAULT_GATE_RAMP_RATE_V_PER_S, GATE_MAX_RAMP_STEP_V,
                          GateRampCancelled, validate_positive_ramp_value)
-
-DAC_RANGE_V = 10.0
 READBACK_TOLERANCE_V = 1e-3
 # The reply to INITIALIZE is not documented: wait this long for one line, then go on without.
 INITIALIZE_REPLY_TIMEOUT_MS = 1500
@@ -49,6 +48,9 @@ class UVoltDacChannel(InstrumentChannel):
                            get_cmd=lambda: self._ramp_rate, set_cmd=self._set_ramp_rate)
         self.add_parameter("ramp_step", label=f"DAC {channel} ramp step", unit="V",
                            get_cmd=lambda: self._ramp_step, set_cmd=self._set_ramp_step)
+        # This output in the channel limits of the Measurement setup (channel_limits.py).
+        self.output_key = f"dac:{channel}"
+        channel_limits.register_output(self.output_key, self, lambda dac: dac._get_voltage())
 
     def _set_ramp_rate(self, value):
         self._ramp_rate = validate_positive_ramp_value(value, "DAC ramp rate")
@@ -63,13 +65,17 @@ class UVoltDacChannel(InstrumentChannel):
         return float(self.root_instrument.ask(f"GET_DAC,{self.channel}"))
 
     def _write_step(self, value):
+        """Every voltage write passes here, so every one is checked against the channel limits."""
         value = validate_dac_voltage(value, self.channel)
+        channel_limits.check_write(self.output_key, value)
         if self.root_instrument.simulated:
             self._sim_voltage = value
+            channel_limits.note_setpoint(self.output_key, value)
             return
         response = self.root_instrument.ask(f"SET,{self.channel},{value:.9e}")
         if "ERR" in str(response).upper():
             raise RuntimeError(f"DAC {self.channel} rejected SET {value:g} V: {response!r}")
+        channel_limits.note_setpoint(self.output_key, value)
 
     def _wait(self, seconds, keep_running):
         end = time.monotonic() + seconds
@@ -93,6 +99,9 @@ class UVoltDacChannel(InstrumentChannel):
                 start = float(self._get_voltage())
                 if not math.isfinite(start):
                     raise RuntimeError(f"DAC {self.channel}: non-finite setpoint readback; ramp blocked.")
+                # The channel limits refuse the target before the first step, too.
+                channel_limits.note_setpoint(self.output_key, start)
+                channel_limits.check_write(self.output_key, target, present=start)
                 count = math.ceil(abs(target - start) / step - 1e-12)
                 previous = start
                 for index in range(1, count + 1):
@@ -164,13 +173,28 @@ class QPGuVoltDAQ(VisaInstrument):
 
     def setpoints(self):
         """{output: setpoint in V} for all four outputs, as the DAC reports them."""
-        return {channel: float(self.dac(channel).voltage()) for channel in range(4)}
+        values = {channel: float(self.dac(channel).voltage()) for channel in range(4)}
+        for channel, value in values.items():
+            channel_limits.note_setpoint(f"dac:{channel}", value)
+        return values
 
     @staticmethod
     def zero_ramp_seconds(setpoints):
         """How long ramp_outputs_to_zero() takes from these setpoints, apart from the DAC's replies."""
         largest = max((abs(value) for value in setpoints.values() if abs(value) > READBACK_TOLERANCE_V), default=0.0)
         return largest / INITIALIZE_RAMP_RATE_V_PER_S
+
+    @staticmethod
+    def _zero_ramp_order(state, targets):
+        """The order of one step's writes: each SET moves one output, so with a difference limit
+        between two moving outputs the order decides whether it holds in between."""
+        guard = channel_limits.guard()
+        if guard is not None:
+            order = channel_limits.order_writes(guard.limits, state, targets,
+                                                fixed=channel_limits.known_setpoints())
+            if order is not None:
+                return order + [key for key in targets if key not in order]
+        return list(targets)
 
     def _wait_until(self, deadline, channels):
         while True:
@@ -204,15 +228,19 @@ class QPGuVoltDAQ(VisaInstrument):
                 channel.ramping = True
             try:
                 began = time.monotonic()
+                state = {f"dac:{channel}": value for channel, value in moving.items()}
                 for index in range(1, steps + 1):
                     if not self.simulated:
                         self._wait_until(began + index * step_seconds, channels)
                     elif any(channel.ramp_stop_requested for channel in channels):
                         raise GateRampCancelled("uVoltDAQ: the ramp to 0 V stopped at its last setpoint.")
-                    for channel, value in moving.items():
-                        target = 0.0 if index == steps else value * (1 - index / steps)
-                        self.dac(channel)._write_step(target)
-                        self.dac(channel).voltage.cache.set(target)
+                    targets = {f"dac:{channel}": 0.0 if index == steps else value * (1 - index / steps)
+                               for channel, value in moving.items()}
+                    for key in self._zero_ramp_order(state, targets):
+                        channel = int(key.partition(":")[2])
+                        self.dac(channel)._write_step(targets[key])
+                        self.dac(channel).voltage.cache.set(targets[key])
+                    state = targets
                     if callback is not None:
                         callback(index, steps)
                 for channel in moving:
@@ -237,6 +265,7 @@ class QPGuVoltDAQ(VisaInstrument):
             for channel in range(4):
                 self.dac(channel)._sim_voltage = 0.0
                 self.dac(channel).voltage.cache.set(0.0)
+                channel_limits.note_setpoint(f"dac:{channel}", 0.0)
             return ""
         with self._lock:
             if any(self.dac(channel).ramping for channel in range(4)):

@@ -28,8 +28,9 @@ The loop order is **Y line → X pixel → full standalone DGS**: hold one gate
 fixed while sweeping the other, repeat for every value of the held gate, and
 only then move to the next X pixel. The sweep-mode selector and serpentine
 checkbox affect the gates within that pixel; they do not change the scanner
-raster. Scanner X/Y voltages are separate from the Keysight gate voltages and
-never enter the gate transformation. At the next pixel, the same complete gate
+raster. Scanner X/Y voltages are separate from the gate voltages and never enter
+the gate transformation. The gates are the outputs the axis variables use, Keysight
+or uVoltDAQ, as in Dual-Gate (until 27 Nov 2026 the Keysight only). At the next pixel, the same complete gate
 sequence starts again. The status shows the acquiring scanner pixel and gate
 point count, while the selected-pixel label identifies the DGS being displayed.
 An unexpectedly incomplete DGS stops the scan before another scanner move.
@@ -71,7 +72,8 @@ including while paused. The device manager remains available for its safe checks
 ## Files and filenames
 
 Each PSDGS streams to one recovery HDF5 file in the measurement's dated
-`data/YYYY-MM-DD/autosave` folder. **Save Dataset** copies the *entire position
+`YYYY-MM-DD/autosave` folder of the Measurement setup's data folder (`data/` in the
+code folder by default; on a network drive the recovery file stays local). **Save Dataset** copies the *entire position
 scan*, including incomplete positions, to the chosen filename. It does not save
 just the displayed pixel. Data is written one spectrum at a time; the full
 position cube is not held in memory.
@@ -104,12 +106,13 @@ the complete suggested filename. Ordinary DGS recovery filenames are unchanged.
 | `spectra` | `[y, x, gate2, gate1, energy]`, sum/average of raw acquisitions |
 | `raw_intensities` | `[y, x, gate2, gate1, acquisition, energy]` |
 | `measured_mask` | `[y, x, gate2, gate1]`; true only after a point was saved |
+| `in_limits_mask` | `[gate2, gate1]`; true for the gate points within the channel limits. The others are skipped at every position and stay NaN (see [GATE_CURRENT_PROTECTION.md](GATE_CURRENT_PROTECTION.md#channel-limits-in-gate-sweeps)) |
 | `current_ch1`, `current_ch2`, `measured_volt_ch1`, `measured_volt_ch2`, `measured_b` | `[y, x, gate2, gate1]` |
 | `x_voltages`, `y_voltages` | Requested scanner coordinates in volts |
 | `position_readback_V` | `[y, x, axis]`; X/Y offsets read before each DGS |
 | `c1_coords`, `c2_coords`, `v1_grid`, `v2_grid` | Virtual gates and corresponding physical gate voltages |
 | `energy_axis`, `wavelength_axis` | Matching calibrated pixel coordinates, sorted by increasing energy |
-| `position_complete` | `[y, x]`; every gate point acquired at that position |
+| `position_complete` | `[y, x]`; every gate point within the limits acquired at that position |
 | `position_signal` | `[y, x]`; mean integrated raw signal across measured gates |
 
 Datasets have labelled HDF5 dimensions and units. Unmeasured floating-point

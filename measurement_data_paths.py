@@ -1,7 +1,45 @@
-"""Shared locations for measurement files saved by the lab GUI."""
+"""Shared locations for measurement files saved by the lab GUI.
 
+Every tab saves under one data folder, chosen in the Measurement setup (measurement_setup.py);
+until one is set (tests, scripts) it is the ``data`` folder inside the code folder, as before
+26 Nov 2026. Each run goes into a dated folder below it, its recovery files into ``autosave``
+there. When the data folder is on a network drive, the recovery files stay on the local disk
+(the code folder's ``data``), so that a network drop cannot interrupt a run.
+"""
+
+import os
 from datetime import datetime
 from pathlib import Path
+
+_data_folder = None
+
+
+def set_data_folder(folder):
+    """Where every tab's files go from now on; None or '' for the code folder's data folder."""
+    global _data_folder
+    _data_folder = str(folder) if folder else None
+
+
+def data_folder(project_dir):
+    """The folder the dated measurement folders go in."""
+    return Path(_data_folder) if _data_folder else Path(project_dir) / "data"
+
+
+def is_network_path(path):
+    """True for a UNC path (\\\\server\\share) or a mapped network drive (Windows)."""
+    text = str(path)
+    if text.startswith(("\\\\", "//")):
+        return True
+    if os.name != "nt":
+        return False
+    drive = os.path.splitdrive(os.path.abspath(text))[0]
+    if not drive:
+        return False
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 4  # DRIVE_REMOTE
+    except Exception:
+        return False
 
 
 def measurement_device_modes(station):
@@ -21,11 +59,14 @@ def measurement_data_dir(project_dir, started_at=None, *, autosave=False):
     """Return the dated directory for a run, creating it when first saved.
 
     The date stays tied to the measurement start even if the save happens
-    after midnight. A cooldown directory can later be inserted above it.
+    after midnight. It lies in the Measurement setup's data folder (see above).
     """
     if started_at is None:
         started_at = new_measurement_start()
-    directory = Path(project_dir) / "data" / started_at.date().isoformat()
+    root = data_folder(project_dir)
+    if autosave and is_network_path(root):
+        root = Path(project_dir) / "data"
+    directory = root / started_at.date().isoformat()
     if autosave:
         directory /= "autosave"
     directory.mkdir(parents=True, exist_ok=True)

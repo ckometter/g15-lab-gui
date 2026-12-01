@@ -1,4 +1,8 @@
-"""Verify the B/V control equation, persistence, and simulated acquisition."""
+"""Sweep variables in the B/V and Dual-Gate tabs: the gate path, persistence and a simulated run.
+
+Until 27 Nov 2026 B/V swept "Control = a*CH1 + b*CH2" with the perpendicular combination at 0,
+and Dual-Gate had a matrix of its own. Both now take their variables from the Measurement setup.
+"""
 import json
 import unittest
 from unittest.mock import Mock, patch
@@ -7,199 +11,224 @@ import h5py
 import numpy as np
 from PyQt6 import QtWidgets
 
+import sweep_variables as sv
 import test_dashboard_workflow as dashboard_checks
-from measurements.B_V_sweep_gui import control_to_gate_voltages
+from limits_helpers import N0, P0, use_setup
+from measurements.B_V_sweep_gui import control_outputs, control_to_gate_voltages
+from measurements.setup_window import hub as setup_hub
+
+VARIABLES = sv.Variables([N0, P0])
 
 
-class ControlEquationTests(unittest.TestCase):
-    def test_gate_targets_satisfy_the_control_equation(self):
-        control = np.array([-.2, 0, .3])
-        for a, b in ((1, 0), (0, 1), (.5, .5), (.5, -.5), (2, -3)):
-            with self.subTest(a=a, b=b):
-                ch1, ch2 = control_to_gate_voltages(control, a, b)
-                np.testing.assert_allclose(a * ch1 + b * ch2, control)
-                np.testing.assert_allclose(-b * ch1 + a * ch2, 0, atol=1e-15)
-        ch1, ch2 = control_to_gate_voltages(.2, .5, .5)
-        self.assertAlmostEqual(ch1, .2)
-        self.assertAlmostEqual(ch2, .2)
+class GatePathTests(unittest.TestCase):
+    def test_the_swept_variable_moves_and_the_held_one_stays(self):
+        n0 = np.array([-5.0, -4.0, -3.0])
+        ch1, ch2 = control_to_gate_voltages(n0, VARIABLES, "n0", [("p0", 0.3)])
+        volts = {"smu:1": ch1, "smu:2": ch2}
+        np.testing.assert_allclose(N0.value(volts), n0)
+        np.testing.assert_allclose(P0.value(volts), 0.3)
+        # An output as the swept variable: the other channel held, or left where it is.
+        ch1, ch2 = control_to_gate_voltages(n0 / 10, VARIABLES, "CH1", [("CH2", 0.1)])
+        np.testing.assert_allclose(ch1, n0 / 10)
+        np.testing.assert_allclose(ch2, 0.1)
+        ch1, ch2 = control_to_gate_voltages(n0 / 10, VARIABLES, "CH1", present={"smu:2": -0.2})
+        np.testing.assert_allclose(ch2, -0.2)
 
-    def test_undefined_and_nonfinite_controls_are_rejected(self):
-        for control, a, b in ((1, 0, 0), (1, np.nan, 1), (1, 1, np.inf),
-                              (np.inf, 1, 0), ([0, np.nan], 1, 1)):
-            with self.subTest(control=control, a=a, b=b):
-                with self.assertRaises(ValueError):
-                    control_to_gate_voltages(control, a, b)
+    def test_paths_the_variables_do_not_fix_are_refused(self):
+        dac = sv.Variables([N0, sv.Variable.define("nd", {"dac:0": 1, "dac:1": 1})])
+        cases = [(VARIABLES, "n0", [], "n0 uses CH1 and CH2, so one more variable over them must be held"),
+                 (VARIABLES, "CH1", [], "CH2 stays where it is, but its voltage is not known"),
+                 (dac, "nd", [("DAC1", 0.0), ("CH1", 0.0)], "drives at most two outputs, but these variables use "
+                                                             "CH1, DAC0, DAC1"),
+                 (VARIABLES, "x", [], "x is not a sweep variable"),
+                 (VARIABLES, "n0", [("p0", float("nan"))], "must be finite")]
+        for variables, name, held, text in cases:
+            with self.subTest(name=name, held=held):
+                with self.assertRaisesRegex(ValueError, text):
+                    control_to_gate_voltages([0.0, 0.1], variables, name, held)
+        with self.assertRaisesRegex(ValueError, "must be finite"):
+            control_to_gate_voltages([0, np.inf], VARIABLES, "CH1", [("CH2", 0)])
+        # Variables on the uVoltDAQ drive the DACs as the gates V1 and V2.
+        self.assertEqual(control_outputs(dac, "nd", [("DAC1", 0.05)]), ({1: "dac:0", 2: "dac:1"}, ("dac:0", "dac:1")))
+        v1, v2 = control_to_gate_voltages([0.2], dac, "nd", [("DAC1", 0.05)])
+        np.testing.assert_allclose((v1, v2), ([0.15], [0.05]))
+        # A preview shows NaN for a channel whose voltage is not known.
+        _ch1, ch2 = control_to_gate_voltages([0.1], VARIABLES, "CH1", unknown=np.nan)
+        self.assertTrue(np.isnan(ch2).all())
 
 
-class BVControlWorkflowTests(unittest.TestCase):
+class SweepVariableTabTests(unittest.TestCase):
     setUpClass = classmethod(dashboard_checks.DashboardWorkflowTests.setUpClass.__func__)
     setUp = dashboard_checks.DashboardWorkflowTests.setUp
     close_dashboard = dashboard_checks.DashboardWorkflowTests.close_dashboard
     wait_for = dashboard_checks.DashboardWorkflowTests.wait_for
 
-    def rebuild_dashboard(self, storage):
+    def rebuild_dashboard(self, storage, variables=()):
         self.close_dashboard()
+        use_setup(self, variables=variables)
         (self.directory / 'value_storage').write_text(json.dumps(storage))
         self.station = dashboard_checks.Station()
         self.dashboard = dashboard_checks.LabMainWindow(self.station)
         self.app.processEvents()
 
-    def test_saved_singular_dgs_matrix_opens_without_errors_and_blocks_only_dgs(self):
-        singular = dict(coeff_a=0, coeff_b=0, coeff_c=1, coeff_d=0)
-        self.rebuild_dashboard({
-            'shared': dict(singular, c1_name='field', c2_name='doping'),
-            'bv_sweep': dict(control_coeff_ch1=.5, control_coeff_ch2=.5),
-        })
+    @staticmethod
+    def choose(combo, name):
+        combo.setCurrentIndex(combo.findText(name))
+
+    def test_axes_the_setup_does_not_define_block_only_their_sweeps(self):
+        self.rebuild_dashboard({'shared': {'c1_name': 'field', 'c2_name': 'doping'}})
         self.errors.assert_not_called()
         for window in (self.dashboard.dual_window, self.dashboard.position_dgs_window):
-            self.assertEqual([getattr(window, key).value() for key in singular], [0, 0, 1, 0])
             self.assertFalse(window.begin_btn.isEnabled())
-            self.assertIn('singular', window.det_label.text())
-            self.assertTrue(np.isnan(window.v1_grid).all())
-            self.assertTrue(np.isnan(window.v2_grid).all())
+            self.assertIn('field is not a sweep variable of the Measurement setup', window.det_label.text())
         self.assertTrue(self.dashboard.bv_window.btn_begin.isEnabled())
-
         window = self.dashboard.dual_window
-        was_paused = getattr(self.station, 'live_status_paused', False)
-        fail = Mock(side_effect=AssertionError('Invalid DGS must not acquire or ramp'))
+        fail = Mock(side_effect=AssertionError('An unusable sweep must not acquire or ramp'))
         with patch.object(self.station.smu.ch1.set_r, 'volt', fail), \
              patch.object(self.station.smu.ch2.set_r, 'volt', fail), \
              patch.object(self.station.camera.remote_lf, 'get_spectrum', fail):
-            window.begin_sweep()  # Also protect direct calls to the controller.
+            window.begin_sweep()  # also a direct call
             self.assertFalse(window.is_running)
             self.assertIsNone(window.sweep_worker)
-            self.assertEqual(getattr(self.station, 'live_status_paused', False), was_paused)
             fail.assert_not_called()
         self.errors.assert_called_once()
+        self.assertIn('field is not a sweep variable', self.errors.call_args.args[2])
 
-    def test_editing_singular_dgs_coefficients_is_recoverable_without_hardware_writes(self):
+    def test_the_matrix_is_the_setups_and_follows_its_changes(self):
+        self.rebuild_dashboard({'dual_gate': {'c1_name': 'n0', 'c2_name': 'p0'}}, variables=(N0, P0))
         window = self.dashboard.dual_window
-        fail = Mock(side_effect=AssertionError('Editing a matrix must not move hardware'))
-        with patch.object(self.station.smu.ch1.set_r, 'volt', fail), \
-             patch.object(self.station.smu.ch2.set_r, 'volt', fail), \
-             patch.object(self.station.camera.remote_lf, 'get_spectrum', fail):
-            window.coeff_a.setValue(0)
-            window.coeff_a.editingFinished.emit()
-            self.assertFalse(window.begin_btn.isEnabled())
-            self.assertTrue(np.isnan(window.v1_grid).all())
-            # A manual ramp completion or reset must not enable an invalid scan.
-            window.on_ramp_finished()
-            self.assertFalse(window.begin_btn.isEnabled())
-            window.reset_sweep()
-            self.assertFalse(window.begin_btn.isEnabled())
-            window.coeff_a.setValue(.5)
-            window.coeff_a.editingFinished.emit()
-            self.assertTrue(window.begin_btn.isEnabled())
-            np.testing.assert_allclose(window.v1_grid, 2 * np.broadcast_to(window.c1_coords, window.v1_grid.shape))
-            window.reload_gui_from_storage()
-            self.assertEqual(window.coeff_a.value(), .5)
-            self.assertTrue(window.begin_btn.isEnabled())
-            fail.assert_not_called()
+        self.assertEqual(window.axis_names(), ('n0', 'p0'))
+        self.assertEqual([getattr(window, f'coeff_{key}').value() for key in 'abcd'], [0.7111, 1.2889, 0.7111, -1.2889])
+        self.assertTrue(window.coeff_a.isReadOnly())
+        self.assertEqual(window.v1_c1_label.text().strip(), '× CH1  +')
+        self.assertTrue(window.begin_btn.isEnabled())
+        # The setup defines n0 anew: the tab shows the new matrix at once.
+        use_setup(self, variables=(sv.Variable.define('n0', {'smu:1': 1, 'smu:2': 1}), P0))
+        setup_hub().changed.emit()
+        self.assertEqual([window.coeff_a.value(), window.coeff_b.value()], [1.0, 1.0])
+        # Variables on the uVoltDAQ: V1 and V2 are driven by the outputs they use. No voltage changes.
+        use_setup(self, variables=(sv.Variable.define('n0', {'dac:0': 1, 'dac:3': 1}),
+                                   sv.Variable.define('p0', {'dac:0': 1, 'dac:3': -1})))
+        setup_hub().changed.emit()
+        self.assertEqual(window.gate_outputs, {1: 'dac:0', 2: 'dac:3'})
+        self.assertIn('V1 is driven by uVoltDAQ DAC0; V2 is driven by uVoltDAQ DAC3. No voltage was changed.',
+                      window.status_lbl.text())
+        self.assertEqual(window.v1_c2_label.text().strip(), '× DAC3')
+        self.assertEqual(self.dashboard.position_dgs_window.gate_outputs, {1: 'dac:0', 2: 'dac:3'})
+        # Two variables that depend on each other cannot be the axes.
+        use_setup(self, variables=(N0, sv.Variable.define('p0', {'smu:1': 1.4222, 'smu:2': 2.5778})))
+        setup_hub().changed.emit()
+        self.assertIn('n0 and p0 depend on each other', window.det_label.text())
+        self.assertFalse(window.begin_btn.isEnabled())
         self.errors.assert_not_called()
 
-    def test_dgs_and_bv_coefficients_survive_edits_tab_changes_and_restart_independently(self):
+    def test_the_axes_and_holds_survive_tab_changes_and_a_restart(self):
+        self.rebuild_dashboard({}, variables=(N0, P0))
         dual, bv = self.dashboard.dual_window, self.dashboard.bv_window
-        matrix = dict(coeff_a=.6, coeff_b=.2, coeff_c=-.4, coeff_d=.8)
-        for key, value in matrix.items():
-            getattr(dual, key).setValue(value)
-        dual.on_sweep_range_changed()
-        dual.c1_name_edit.setText('CH1')
-        dual.c2_name_edit.setText('CH2')
-        # Coordinate labels must not reset user-chosen matrix coefficients.
-        self.assertEqual({key: getattr(dual, key).value() for key in matrix}, matrix)
-        dual.save_storage()
-        bv.control_coeff_ch1.setValue(.5)
-        bv.control_coeff_ch2.setValue(-.5)
-        bv.on_sweep_range_changed()
+        self.choose(dual.c1_axis_combo, 'p0')
+        self.choose(dual.c2_axis_combo, 'CH1')
+        self.assertEqual([getattr(dual, f'coeff_{key}').value() for key in 'abcd'], [0.7111, -1.2889, 1, 0])
+        self.choose(bv.sweep_variable_combo, 'n0')
+        self.assertEqual(bv.hold_panel.holds(), [('p0', 0.0)])  # what n0 needs, added at once
+        bv.hold_panel.rows[0].spin.setValue(0.3)
         path = self.directory / 'value_storage'
         saved = json.loads(path.read_text())
-        self.assertEqual({key: saved['dual_gate'][key] for key in matrix}, matrix)
-        self.assertEqual(saved['bv_sweep']['control_coeff_ch1'], .5)
-        self.assertEqual(saved['bv_sweep']['control_coeff_ch2'], -.5)
-        # Legacy shared values must not override the DGS-owned matrix.
-        saved['shared'].update(dict(coeff_a=0, coeff_b=0, coeff_c=1, coeff_d=0))
-        path.write_text(json.dumps(saved))
+        self.assertEqual((saved['dual_gate']['c1_name'], saved['dual_gate']['c2_name']), ('p0', 'CH1'))
+        self.assertEqual((saved['bv_sweep']['sweep_variable'], saved['bv_sweep']['held']), ('n0', [['p0', 0.3]]))
+        self.assertNotIn('control_coeff_ch1', saved['bv_sweep'])
         for index in (1, 2, 1, 2):
             self.dashboard.tab_widget.setCurrentIndex(index)
             self.app.processEvents()
-        self.assertEqual({key: getattr(dual, key).value() for key in matrix}, matrix)
-        self.assertEqual(bv.control_coeff_ch1.value(), .5)
-        self.assertEqual(bv.control_coeff_ch2.value(), -.5)
-        self.rebuild_dashboard(json.loads(path.read_text()))
-        self.assertEqual({key: getattr(self.dashboard.dual_window, key).value() for key in matrix}, matrix)
-        self.assertEqual(self.dashboard.bv_window.control_coeff_ch1.value(), .5)
-        self.assertEqual(self.dashboard.bv_window.control_coeff_ch2.value(), -.5)
+        self.assertEqual(dual.axis_names(), ('p0', 'CH1'))
+        self.assertEqual(bv.hold_panel.holds(), [('p0', 0.3)])
+        self.rebuild_dashboard(json.loads(path.read_text()), variables=(N0, P0))
+        self.assertEqual(self.dashboard.dual_window.axis_names(), ('p0', 'CH1'))
+        self.assertEqual(self.dashboard.bv_window.sweep_variable_combo.name(), 'n0')
+        self.assertEqual(self.dashboard.bv_window.hold_panel.holds(), [('p0', 0.3)])
         self.errors.assert_not_called()
 
-    def test_simplified_controls_persist_separately_from_dgs_and_ignore_legacy_mapping(self):
-        window = self.dashboard.bv_window
-        for name in ('v_fixed', 'coeff_a', 'coeff_b', 'coeff_c', 'coeff_d',
-                     'btn_ch1_only', 'btn_ch2_only'):
-            self.assertFalse(hasattr(window, name), name)
-        body = self.dashboard.tab_widget.widget(2)
-        button_labels = {button.text().lower() for button in body.findChildren(QtWidgets.QPushButton)}
-        self.assertNotIn('channel 1 only', button_labels)
-        self.assertNotIn('channel 2 only', button_labels)
-        self.assertEqual(window.gatemap_win.getAxis('bottom').labelText, 'Control variable')
+    def test_the_old_control_variable_becomes_a_swept_output_or_variable(self):
+        # Control = 1*CH1 + 0*CH2 held CH2 at 0 V: now CH1 swept, CH2 held at 0 V.
+        self.rebuild_dashboard({'bv_sweep': {'control_coeff_ch1': 1.0, 'control_coeff_ch2': 0.0}})
+        bv = self.dashboard.bv_window
+        self.assertEqual((bv.sweep_variable_combo.name(), bv.hold_panel.holds()), ('CH1', [('CH2', 0.0)]))
+        # Any other control: the setup's first variable over CH1 and CH2, with what it needs held.
+        self.rebuild_dashboard({'bv_sweep': {'control_coeff_ch1': 1.2889, 'control_coeff_ch2': 0.7771,
+                                             'v_start': -0.5, 'v_end': -0.3}}, variables=(N0, P0))
+        bv = self.dashboard.bv_window
+        self.assertEqual((bv.sweep_variable_combo.name(), bv.hold_panel.holds()), ('n0', [('p0', 0.0)]))
+        self.assertEqual(bv.gatemap_win.getAxis('bottom').labelText, 'n0')
+        np.testing.assert_allclose(P0.value({'smu:1': bv.v1_grid, 'smu:2': bv.v2_grid}), 0.0, atol=1e-12)
+        np.testing.assert_allclose(N0.value({'smu:1': bv.v1_grid[0], 'smu:2': bv.v2_grid[0]}), bv.v_coords)
 
-        path = self.directory / 'value_storage'
-        storage = json.loads(path.read_text())
-        shared_mapping = dict(coeff_a=.2, coeff_b=.8, coeff_c=-.7, coeff_d=.3,
-                              c1_name='field', c2_name='doping')
-        storage['shared'].update(shared_mapping)
-        storage['bv_sweep'] = {'v_fixed': 17, 'bv_coeff_a': 4, 'bv_coeff_b': 3,
-                               'bv_coeff_c': 2, 'bv_coeff_d': 1,
-                               'variable_order': 'Hold V, scan B'}
-        path.write_text(json.dumps(storage))
-        window.reload_gui_from_storage()
-        self.assertEqual(window.control_coeff_ch1.value(), 1)
-        self.assertEqual(window.control_coeff_ch2.value(), 0)
-        self.assertEqual(window.variable_order.currentText(), 'Hold Control, scan B')
-        window.control_coeff_ch1.setValue(.5)
-        window.control_coeff_ch2.setValue(-.5)
-        window.on_sweep_range_changed()
-        saved = json.loads(path.read_text())
-        self.assertEqual({key: saved['shared'][key] for key in shared_mapping}, shared_mapping)
-        self.assertEqual(saved['bv_sweep']['control_coeff_ch1'], .5)
-        self.assertEqual(saved['bv_sweep']['control_coeff_ch2'], -.5)
-        self.assertNotIn('v_fixed', saved['bv_sweep'])
-        window.control_coeff_ch1.setValue(1)
-        window.reload_gui_from_storage()
-        self.assertEqual(window.control_coeff_ch1.value(), .5)
-        np.testing.assert_allclose(.5 * window.v1_grid - .5 * window.v2_grid,
-                                   np.broadcast_to(window.v_coords, window.v1_grid.shape))
-
-    def test_invalid_control_path_cannot_start_or_contact_acquisition_devices(self):
+    def test_a_sweep_its_variables_do_not_fix_cannot_start_or_contact_devices(self):
+        self.rebuild_dashboard({}, variables=(N0, P0))
         window = self.dashboard.bv_window
+        self.choose(window.sweep_variable_combo, 'n0')
+        window.hold_panel.remove_row(window.hold_panel.rows[0])  # p0 no longer held
+        self.assertIn('n0 uses CH1 and CH2, so one more variable over them must be held',
+                      window.hold_panel.status_label.text())
         was_paused = getattr(self.station, 'live_status_paused', False)
-        fail = Mock(side_effect=AssertionError('Invalid control must not contact devices'))
+        fail = Mock(side_effect=AssertionError('An unusable sweep must not contact devices'))
         with patch.object(QtWidgets.QMessageBox, 'warning') as warning, \
              patch.object(self.station.monochromator, 'wavelength', fail), \
              patch.object(self.station.camera.remote_lf, 'get_wavelengths_cache', fail), \
              patch.object(self.station.camera, 'exposure_time', fail), \
              patch.object(self.station.smu.ch1.set_r, 'volt', fail), \
              patch.object(self.station.smu.ch2.set_r, 'volt', fail):
-            for a, b in ((0, 0), (.0001, 0)):
-                window.control_coeff_ch1.setValue(a)
-                window.control_coeff_ch2.setValue(b)
-                window.v_start.setValue(0)
-                window.v_end.setValue(.1)
-                window.v_pts.setValue(2)
-                window.update_coordinates_from_ui()
-                self.assertTrue(window.control_mapping_status.text())
-                window.begin_sweep()
-                self.assertFalse(window.is_running)
-                self.assertIsNone(window.sweep_worker)
-                self.assertEqual(getattr(self.station, 'live_status_paused', False), was_paused)
-            self.assertEqual(warning.call_count, 2)
+            window.v_start.setValue(0)
+            window.v_end.setValue(.1)
+            window.v_pts.setValue(2)
+            window.update_coordinates_from_ui()
+            self.assertIn('must be held', window.control_mapping_status.text())
+            window.begin_sweep()
+            self.assertFalse(window.is_running)
+            self.assertIsNone(window.sweep_worker)
+            self.assertEqual(getattr(self.station, 'live_status_paused', False), was_paused)
+            self.assertEqual(warning.call_count, 1)
+            self.assertIn('must be held', warning.call_args.args[2])
             fail.assert_not_called()
 
-    def test_simulated_sweep_saves_spectra_and_the_actual_control_mapping(self):
+    def test_n0_on_the_uvoltdaq_drives_the_dacs_and_leaves_the_keysight_alone(self):
+        dac_n0 = sv.Variable.define('n0', {'dac:0': 0.7111, 'dac:1': 1.2889})
+        dac_p0 = sv.Variable.define('p0', {'dac:0': 0.7111, 'dac:1': -1.2889})
+        self.rebuild_dashboard({}, variables=(dac_n0, dac_p0))
+        window = self.dashboard.bv_window
+        self.choose(window.sweep_variable_combo, 'n0')
+        self.assertEqual(window.hold_panel.holds(), [('p0', 0.0)])
+        self.assertEqual(window.driven_outputs(), ('dac:0', 'dac:1'))
+        self.assertIn('DAC0', window.limits_line.label.text())
+        window.hold_panel.rows[0].spin.setValue(0.002)
+        for name, value in (('v_start', -.005), ('v_end', .005), ('v_pts', 2), ('b_start', 0), ('b_end', 0),
+                            ('b_pts', 1), ('settling_box', 0), ('exposure_box', .01)):
+            getattr(window, name).setValue(value)
+        window.end_ramp_ground.setChecked(False)
+        window.end_ramp_zero.setChecked(False)
+        window.begin_sweep()
+        self.wait_for(lambda: not window.is_running)
+        self.assertTrue(window.data_measured_mask.all())
+        # The last point, n0 = 0.005 with p0 = 0.002, on the DACs; the Keysight did not move.
+        dacs = {'dac:0': self.station.dac.dac0.voltage(), 'dac:1': self.station.dac.dac1.voltage()}
+        self.assertAlmostEqual(float(dac_n0.value(dacs)), 0.005, places=6)
+        self.assertAlmostEqual(float(dac_p0.value(dacs)), 0.002, places=6)
+        self.assertEqual((self.station.smu.ch1.volt(), self.station.smu.ch2.volt()), (0.0, 0.0))
+        self.assertTrue(np.isnan(window.data_current_ch1).all())  # a DAC has no current readback
+        saved_path = self.directory / 'dac-sweep.h5'
+        window.save_sweep_data(file_path=str(saved_path))
+        with h5py.File(saved_path) as data:
+            self.assertEqual((data.attrs['gate_output_ch1'], data.attrs['gate_output_ch2']), ('dac:0', 'dac:1'))
+            self.assertIn('no current readback', data.attrs['current_ch1_note'])
+            np.testing.assert_allclose(dac_n0.value({'dac:0': data['v1_grid'][:], 'dac:1': data['v2_grid'][:]}),
+                                       data['v_coords'][:][None, :], atol=1e-12)
+        self.errors.assert_not_called()
+
+    def test_a_simulated_sweep_of_n0_at_a_held_p0_records_what_it_swept(self):
+        self.rebuild_dashboard({}, variables=(N0, P0))
         window = self.dashboard.bv_window
         self.dashboard.single_window.num_spectra_box.setValue(2)
         self.dashboard.single_window.save_value_storage()
-        window.control_coeff_ch1.setValue(.5)
-        window.control_coeff_ch2.setValue(.5)
+        self.choose(window.sweep_variable_combo, 'n0')
+        window.hold_panel.rows[0].spin.setValue(0.002)
         window.v_start.setValue(-.005)
         window.v_end.setValue(.005)
         window.v_pts.setValue(2)
@@ -209,36 +238,33 @@ class BVControlWorkflowTests(unittest.TestCase):
         window.end_ramp_ground.setChecked(False)
         window.end_ramp_zero.setChecked(False)
         window.begin_sweep()
-        self.assertFalse(window.control_coeff_ch1.isEnabled())
+        self.assertFalse(window.sweep_variable_combo.isEnabled())
         self.wait_for(lambda: not window.is_running)
         self.assertTrue(window.data_measured_mask.all())
         self.assertEqual(window.data_spectra.shape[:2], (1, 2))
         self.assertEqual(window.data_raw_spectra.shape[:3], (1, 2, 2))
+        volts = {'smu:1': window.v1_grid, 'smu:2': window.v2_grid}
+        np.testing.assert_allclose(N0.value(volts), [[-.005, .005]], atol=1e-12)
+        np.testing.assert_allclose(P0.value(volts), .002, atol=1e-12)
         # Simulated voltage measurements include instrument noise.
-        np.testing.assert_allclose(window.data_measured_v1, [[-.005, .005]], atol=.001)
-        np.testing.assert_allclose(window.data_measured_v2, [[-.005, .005]], atol=.001)
-        np.testing.assert_allclose(window.v1_grid, [[-.005, .005]])
-        np.testing.assert_allclose(window.v2_grid, [[-.005, .005]])
+        np.testing.assert_allclose(window.data_measured_v1, window.v1_grid, atol=.001)
         self.errors.assert_not_called()
 
-        # Later edits must not rewrite the mapping of an already acquired run.
-        window.control_coeff_ch1.setValue(1)
-        window.control_coeff_ch2.setValue(0)
-        window.update_coordinates_from_ui()
+        # Later edits do not change what an acquired run swept.
+        self.choose(window.sweep_variable_combo, 'CH1')
         saved_path = self.directory / 'control-sweep.h5'
         window.save_sweep_data(file_path=str(saved_path))
         with h5py.File(saved_path) as data:
-            self.assertEqual(data.attrs['control_variable_definition'], 'Control = a*CH1 + b*CH2')
-            self.assertEqual(data.attrs['control_coeff_ch1'], .5)
-            self.assertEqual(data.attrs['control_coeff_ch2'], .5)
-            self.assertIn('control_gate_mapping', data.attrs)
-            np.testing.assert_allclose(data['v1_grid'], [[-.005, .005]])
-            np.testing.assert_allclose(data['v2_grid'], [[-.005, .005]])
-            np.testing.assert_allclose(.5 * data['v1_grid'][:] + .5 * data['v2_grid'][:],
-                                       data['v_coords'][:][None, :])
+            self.assertEqual(data.attrs['control_variable'], 'n0')
+            self.assertEqual(data.attrs['control_variable_definition'], 'n0 = 0.7111*CH1 + 1.2889*CH2')
+            self.assertEqual(json.loads(data.attrs['held_variables_json']), [['p0', 0.002]])
+            self.assertEqual(data.attrs['held_variables_definition'], 'p0 = 0.7111*CH1 - 1.2889*CH2 held at 0.002')
+            self.assertEqual([item['name'] for item in json.loads(data.attrs['sweep_variables_json'])], ['n0', 'p0'])
+            np.testing.assert_allclose(N0.value({'smu:1': data['v1_grid'][:], 'smu:2': data['v2_grid'][:]}),
+                                       data['v_coords'][:][None, :], atol=1e-12)
             self.assertTrue(data['measured_mask'][:].all())
             self.assertEqual(data['raw_intensities'].shape[:3], (1, 2, 2))
-            self.assertNotIn('v_fixed', data.attrs)
+            self.assertNotIn('control_coeff_ch1', data.attrs)
 
 
 if __name__ == '__main__':

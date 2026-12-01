@@ -101,7 +101,8 @@ def make_bv_file(path):
         f['background/wavelength'] = [1000, 1100, 1300]
         f['background/intensity'] = [2, 2, 2]
         f.attrs['device_modes'] = json.dumps({'magnet': 'simulated'})
-        f.attrs['control_coeff_ch1'], f.attrs['control_coeff_ch2'] = 1.0, 0.5
+        f.attrs['control_variable'] = 'n0'  # a sweep variable of the Measurement setup (27 Nov 2026)
+        f.attrs['control_variable_definition'] = 'n0 = 0.7111*CH1 + 1.2889*CH2'
     return path
 
 
@@ -498,7 +499,9 @@ class DataPlotterWindowTests(unittest.TestCase):
         np.testing.assert_array_equal(window.v_coords, [0, 0.5, 1])
         np.testing.assert_array_equal(window.b_coords, [0, 1])
         self.assertEqual((window.v_pts.value(), window.b_pts.value()), (3, 2))
-        self.assertEqual(window.control_coeff_ch2.value(), 0.5)
+        # The file's swept variable names the axis, though this viewer's setup has no n0.
+        self.assertEqual(window.sweep_variable_combo.name(), 'n0')
+        self.assertEqual(window.gatemap_win.getAxis('bottom').labelText, 'n0')
         self.assertEqual(window.gatemap_img.image.shape, (2, 3))
         self.assertGreater(window.gatemap_img.image[0, 0], 0)
         # The file's own background, not whatever the Spectrum tab shows.
@@ -637,6 +640,42 @@ class DataPlotterWindowTests(unittest.TestCase):
             self.wait_for(lambda: self.viewer.model is None)
         self.assertIsNone(getattr(self.viewer.dual_window, 'plotter_file', None))
         self.assertIsNone(getattr(self.viewer.single_window, 'plotter_file', None))
+
+
+class SkippedGatePointTests(unittest.TestCase):
+    """Since 26 Nov 2026 gate sweeps skip points beyond a channel limit: NaN, not measured."""
+
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_a_complete_sweep_with_skipped_points_does_not_read_as_interrupted(self):
+        path = make_dgs_file(self.directory / 'skipped.h5')
+        with h5py.File(path, 'r+') as f:
+            f['in_limits_mask'] = [[True, True], [True, False]]  # the fourth point is beyond a limit
+            spectra = f['spectra'][()].astype(float)  # saved sweeps hold floats: NaN where not measured
+            spectra[1, 1] = np.nan
+            del f['spectra']
+            f['spectra'] = spectra
+        dataset = read_dataset(path)
+        np.testing.assert_array_equal(dataset['in_limits'], [[True, True], [True, False]])
+        self.assertEqual(describe(dataset), 'Dual-Gate Sweep: 2 x 2 gates, 3 spectral samples; '
+                                            '3 / 3 gate points within the channel limits measured, '
+                                            '1 beyond them skipped')
+        # A file without the mask (before 26 Nov 2026) reads as before.
+        legacy = make_dgs_file(self.directory / 'legacy.h5')
+        self.assertIsNone(read_dataset(legacy)['in_limits'])
+        self.assertTrue(describe(read_dataset(legacy)).endswith('3 / 4 gate points measured'))
+
+    def test_position_scans_name_the_skipped_gate_points(self):
+        path = self.directory / 'position.h5'
+        store = PositionScanStore(path)
+        store.create(x=[9, 9.1], y=[32], c1=[0, 1], c2=[0], wavelengths=[800, 810, 820], frames=1,
+                     v1=np.array([[0, 1]]), v2=np.array([[0, 0]]), in_limits=[[True, False]],
+                     metadata={'gate_coefficients': [1, 0, 0, 1], 'c1_name': 'Top', 'c2_name': 'Bottom'})
+        with h5py.File(path, 'r+') as f:
+            f['measured_mask'][0, :, 0, 0] = True
+        self.assertIn('2 x 1 gates, 3 spectral samples (1 beyond the channel limits skipped); '
+                      '2 / 2 positions with data', describe(read_dataset(path)))
 
 
 class FileSafetyTests(unittest.TestCase):

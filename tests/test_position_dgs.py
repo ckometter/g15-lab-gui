@@ -1,17 +1,45 @@
 """Safety and filename checks, without physical device access."""
+from pathlib import Path
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+import h5py
 import numpy as np
 from PyQt6 import QtCore
 
 from measurement_filenames import dgs_filename
 from measurements.Dual_gate_sweep_gui import SweepWorker
-from position_dgs import (PositionSweepWorker, scan_axis, ramp_scanner,
+from position_dgs import (PositionScanStore, PositionSweepWorker, scan_axis, ramp_scanner,
                           scanner_state, read_scanner_offsets)
 
 
 class PositionDGSTests(unittest.TestCase):
+    def test_a_position_is_complete_when_every_gate_point_within_the_limits_is_measured(self):
+        # Gate points beyond a channel limit are skipped (since 26 Nov 2026) and stay NaN.
+        in_limits = np.array([[True, True], [True, False]])  # [c2 index, c1 index]
+        def point(i, j):  # (i, j, c1, c2, v1, v2, spectrum, cur1, cur2, mv1, mv2, field, raw)
+            return (i, j, 0., 0., 0., 0., np.ones(2), 0., 0., 0., 0., 0., np.ones((1, 2)))
+        with tempfile.TemporaryDirectory() as directory:
+            store = PositionScanStore(Path(directory) / 'scan.h5')
+            store.create(x=np.array([0.]), y=np.array([0.]), c1=np.array([0., 1.]), c2=np.array([0., 1.]),
+                         wavelengths=np.array([500., 600.]), frames=1, v1=np.zeros((2, 2)),
+                         v2=np.zeros((2, 2)), metadata={}, in_limits=in_limits)
+            for i, j in ((0, 0), (1, 0)):
+                store.write_point(0, 0, point(i, j))
+            self.assertFalse(store.position_finished(0, 0))  # i = 0, j = 1 is within the limits
+            store.write_point(0, 0, point(0, 1))
+            self.assertTrue(store.position_finished(0, 0))  # i = 1, j = 1 is skipped
+            with h5py.File(store.path, 'r') as f:
+                np.testing.assert_array_equal(f['in_limits_mask'][()], in_limits)
+                self.assertTrue(np.isnan(f['spectra'][0, 0, 1, 1]).all())
+                self.assertTrue(f['position_complete'][0, 0])
+            with self.assertRaisesRegex(ValueError, 'does not match the gate grid'):
+                PositionScanStore(Path(directory) / 'other.h5').create(
+                    x=np.array([0.]), y=np.array([0.]), c1=np.array([0., 1.]), c2=np.array([0.]),
+                    wavelengths=np.array([500., 600.]), frames=1, v1=np.zeros((1, 2)),
+                    v2=np.zeros((1, 2)), metadata={}, in_limits=in_limits)
+
     def test_requested_filename_and_fixed_gate_omission(self):
         self.assertEqual(dgs_filename(exposure=.2, acquisitions=1,
                          axes=[('Vg', np.linspace(-10, 10, 101)), ('VE', [3])]),

@@ -26,8 +26,8 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 class PositionDGSWindow(MainWindow):
     editable_current_compliance = False
-    # Position scans drive both gates with the Keysight; no uVoltDAQ selection here.
-    allow_dac_gate_outputs = False
+    # The gates are the outputs the axis variables use, Keysight or uVoltDAQ, as in Dual-Gate
+    # (until 27 Nov 2026 Position DGS drove both gates with the Keysight only).
     # Expected End shows the gate point count across all positions instead (on_progress_updated).
     estimate_sweep_time = False
 
@@ -195,8 +195,11 @@ class PositionDGSWindow(MainWindow):
             if self.is_paused: self.pause_sweep()
             return
         dashboard = getattr(self, 'dashboard', None)
-        if (self.ramp_worker and self.ramp_worker.isRunning()) or (dashboard and dashboard.measurement_active()):
-            QtWidgets.QMessageBox.warning(self, 'Device busy', 'Finish the active measurement or movement before starting a position scan.')
+        # A queued scan: the running queue counts as a measurement, so it is not asked about.
+        others = dashboard is not None and self.queued_run is None and dashboard.measurement_active()
+        if (self.ramp_worker and self.ramp_worker.isRunning()) or others:
+            self.begin_blocked_reason = 'Finish the active measurement or movement before starting a position scan.'
+            self.tell_user('warning', 'Device busy', self.begin_blocked_reason)
             return
         try:
             if not self._scan_origin_loaded:
@@ -213,7 +216,7 @@ class PositionDGSWindow(MainWindow):
             scanner_state(self.station.piezo300)
             transform_c_to_v(0, 0, self.coeff_a.value(), self.coeff_b.value(), self.coeff_c.value(), self.coeff_d.value())
             if self.ch1_mode.currentText() != 'VOLT' or self.ch2_mode.currentText() != 'VOLT':
-                raise ValueError('Dual-gate position scans require both Keysight source modes to be VOLT.')
+                raise ValueError('Dual-gate position scans require their Keysight gates in voltage mode (VOLT).')
             self._pending_scan = scan
             super().begin_sweep()
         except Exception as exc:
@@ -223,7 +226,8 @@ class PositionDGSWindow(MainWindow):
             self.begin_btn.setEnabled(True)
             self.pause_btn.setEnabled(False)
             self.status_lbl.setText(f'Scan blocked: {exc}')
-            QtWidgets.QMessageBox.critical(self, 'Position scan blocked', str(exc))
+            self.begin_blocked_reason = str(exc)
+            self.tell_user('critical', 'Position scan blocked', str(exc))
 
     def create_sweep_worker(self, params):
         scan = self._pending_scan
@@ -246,6 +250,10 @@ class PositionDGSWindow(MainWindow):
             'gate_settling_s': params['settling_time'],
             'scanner_move_rate_V_s': scan['move_rate'], 'scanner_return_rate_V_s': scan['return_rate'],
             'position_settling_s': scan['settle'],
+            # The sample name and every channel limit of this run (Measurement setup).
+            **self.measurement_setup_snapshot.file_attributes(),
+            # A queued scan: its record, entry number and note (docs/MEASUREMENT_QUEUE.md).
+            **{f"queue_{key}": value for key, value in (self.queued_run or {}).items()},
         }
         storage = Path(parent_dir) / 'value_storage'
         if storage.exists(): metadata['value_storage'] = storage.read_text(encoding='utf-8')
@@ -258,7 +266,8 @@ class PositionDGSWindow(MainWindow):
         store.create(x=self.scan_x, y=self.scan_y, c1=self.c1_coords, c2=self.c2_coords,
                      wavelengths=params['wl_axis'], frames=params['num_spectra'],
                      v1=self.v1_grid, v2=self.v2_grid, metadata=metadata,
-                     background=calibration('bg'), reference=calibration('ref'))
+                     background=calibration('bg'), reference=calibration('ref'),
+                     in_limits=self.sweep_plan.in_limits)
         self.store = store
         self.load_recorded_calibration()
         worker = PositionSweepWorker(self.station, params, scan, store)
@@ -390,7 +399,11 @@ class PositionDGSWindow(MainWindow):
         self.status_lbl.setToolTip(self.store.path)
         if worker.failure:
             self.status_lbl.setText(f'Position scan error: {worker.failure}. Partial data retained.')
-            QtWidgets.QMessageBox.critical(self, 'Position scan error', worker.failure)
+            self.tell_user('critical', 'Position scan error', worker.failure)
+            self.run_ended.emit('error', worker.failure)
+        else:
+            self.run_ended.emit('finished' if worker.completed else 'stopped',
+                                '' if worker.completed else 'Stopped with Stop scan.')
 
     def trigger_autosave(self, was_interrupted=False):
         if getattr(self, "plotter_mode", False):

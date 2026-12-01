@@ -17,6 +17,8 @@ if parent_dir not in sys.path:
 from measurements.utils import configure_plot_axes
 from drivers.lightfield_qcodes import lf_signal_bridge
 from station_setup import initialize_station, simulated_devices
+import measurement_setup
+from measurements.queue_hooks import QueueRunHooks
 from measurement_data_paths import dated_measurement_filename, dated_measurement_path
 from measurement_data_paths import measurement_data_dir, measurement_start_text, new_measurement_start, measurement_device_modes
 
@@ -457,10 +459,14 @@ class ViewControlPopup(QtWidgets.QFrame):
             return "None"
 
 
-class SingleSpectraWindow(QtWidgets.QMainWindow):
+class SingleSpectraWindow(QtWidgets.QMainWindow, QueueRunHooks):
     """
     Main Window for the "Single Spectra" GUI.
     """
+    # After an Acquire (not Live): "finished", "error" or "stopped", and a message (queue_hooks.py).
+    run_ended = QtCore.pyqtSignal(str, str)
+    queue_title = "Single Spectra"
+
     def __init__(self, station, embed=False):
         super().__init__()
         self.station = station
@@ -1474,9 +1480,12 @@ class SingleSpectraWindow(QtWidgets.QMainWindow):
         if self.plotter_mode or self.is_running:
             return
         if getattr(self, "grating_setting", False):
+            self.begin_blocked_reason = "The grating or the centre wavelength is being set."
             return
         self.measurement_device_modes = measurement_device_modes(self.station)
         self.measurement_started_at = new_measurement_start()
+        # The sample and the limits this spectrum is taken with, for every format it is saved in.
+        self.measurement_setup_snapshot = measurement_setup.snapshot()
         self._interrupt_requested = False
         self._autosaved_this_run = False
         self.status_bar_update("Acquiring...")
@@ -1485,6 +1494,8 @@ class SingleSpectraWindow(QtWidgets.QMainWindow):
         self.progress_bar.setValue(0)
         self.reset_btn.setEnabled(True)
         self.is_running = True
+        if mode != "continuous":
+            self.open_queue_run()
         self.station.live_status_paused = True
         self.is_paused = False
         self.active_acquisition_mode = mode
@@ -1682,12 +1693,19 @@ class SingleSpectraWindow(QtWidgets.QMainWindow):
             self.status_bar_update("Acquisition failed: " + getattr(self, "_acquisition_error", "Unknown error"))
         else:
             self.status_bar_update("Live stopped; last spectrum retained. No spectra saved by the dashboard." if continuous else "Acquisition finished.")
+        if not continuous:
+            if getattr(self, "_acquisition_failed", False):
+                self.report_run_end("error", getattr(self, "_acquisition_error", ""))
+            elif getattr(self, "_interrupt_requested", False):
+                self.report_run_end("stopped", "Stopped with Reset.")
+            else:
+                self.report_run_end("finished")
 
     def on_acquisition_error(self, err_msg):
         self._acquisition_failed = True
         self._acquisition_error = str(err_msg)
         self.status_bar_update(f"Acquisition failed: {err_msg}")
-        QtWidgets.QMessageBox.critical(self, "Acquisition Error", f"An error occurred during acquisition:\n{err_msg}")
+        self.tell_user("critical", "Acquisition Error", f"An error occurred during acquisition:\n{err_msg}")
 
     def trigger_autosave(self, was_interrupted=False):
         if getattr(self, "active_acquisition_mode", None) == "continuous":
@@ -1708,6 +1726,7 @@ class SingleSpectraWindow(QtWidgets.QMainWindow):
         try:
             self.save_data_to_file(file_path)
             self._autosaved_this_run = True
+            self.last_autosave_path = file_path
             print(f"Auto-saved data to {file_path}")
         except Exception as e:
             print(f"Auto-save failed: {e}")
@@ -1778,6 +1797,9 @@ class SingleSpectraWindow(QtWidgets.QMainWindow):
                     break
         if x_grid is None:
             raise ValueError("No data available to save.")
+        # The Measurement setup the spectrum was taken with (the one in use, for a spectrum
+        # from before the setup was applied).
+        setup = getattr(self, "measurement_setup_snapshot", None) or measurement_setup.snapshot()
 
         # JSON formatting option
         if file_path.endswith('.json'):
@@ -1819,6 +1841,10 @@ class SingleSpectraWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
             metadata["device_modes"] = getattr(self, "measurement_device_modes", {})
+            metadata["sample_name"] = setup.sample_name
+            metadata["channel_limits"] = setup.limits.to_dict()
+            if self.queued_run is not None:  # its record, entry number and note (docs/MEASUREMENT_QUEUE.md)
+                metadata["queue"] = dict(self.queued_run)
             data["metadata"] = metadata
             
             with open(file_path, 'w') as f:
@@ -1829,6 +1855,9 @@ class SingleSpectraWindow(QtWidgets.QMainWindow):
         if file_path.endswith('.h5'):
             with h5py.File(file_path, 'w') as h5f:
                 h5f.attrs["device_modes"] = json.dumps(getattr(self, "measurement_device_modes", {}))
+                # The sample name and the channel limits of the Measurement setup.
+                for key, value in {**setup.file_attributes(), **self.queue_attributes()}.items():
+                    h5f.attrs[key] = value
                 # Query current B field
                 meas_b = 0.0
                 magnet = getattr(self.station, 'magnet', None)
@@ -1932,6 +1961,10 @@ class SingleSpectraWindow(QtWidgets.QMainWindow):
         # Text/CSV column-based formatting option
         metadata_lines = []
         metadata_lines.append("# --- Spectroscopy Data Save ---")
+        metadata_lines.append(f"# Sample: {setup.sample_name}")
+        metadata_lines.append("# Channel limits: " + json.dumps(setup.limits.to_dict(), sort_keys=True))
+        if self.queued_run is not None:
+            metadata_lines.append("# Queue: " + json.dumps(self.queued_run, sort_keys=True))
         metadata_lines.append("# Device modes: " + json.dumps(getattr(self, "measurement_device_modes", {})))
         metadata_lines.append(f"# Date/Time: {time.strftime('%Y-%m-%d %H:%M:%S')}")
         metadata_lines.append(
@@ -1977,7 +2010,9 @@ class SingleSpectraWindow(QtWidgets.QMainWindow):
         metadata_lines.append("# Columns: " + ", ".join(header_cols))
         
         delimiter = "," if file_path.endswith('.csv') else "\t"
-        with open(file_path, 'w') as f:
+        # Windows' default encoding as before; a character it lacks (a sample name like WSe₂)
+        # is written as ₂ rather than failing the save.
+        with open(file_path, 'w', errors='backslashreplace') as f:
             for line in metadata_lines:
                 f.write(line + "\n")
                 

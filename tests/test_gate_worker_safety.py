@@ -7,6 +7,15 @@ import unittest
 from unittest.mock import Mock, patch
 import numpy as np
 
+import channel_limits as cl
+import sweep_variables as sv
+
+# s = CH1 + CH2 and d = CH1 - CH2; c = (CH1 - CH2) / 2 and q = (CH1 + CH2) / 2; h = CH1 / 2.
+SUM_DIFF = sv.Variables([sv.Variable.define("s", {"smu:1": 1, "smu:2": 1}),
+                         sv.Variable.define("d", {"smu:1": 1, "smu:2": -1})])
+HALVES = sv.Variables([sv.Variable.define("c", {"smu:1": .5, "smu:2": -.5}),
+                       sv.Variable.define("q", {"smu:1": .5, "smu:2": .5}),
+                       sv.Variable.define("h", {"smu:1": .5})])
 from gate_safety import GateRampCancelled, GATE_MAX_ABS_VOLTAGE_V
 from measurements import B_V_sweep_gui as bv_module
 from measurements import photoluminescence_map_gui as pl_module
@@ -34,6 +43,9 @@ class FakeChannel:
         if args:
             self.events.append(('output', self.channel_num, args[0]))
         return True
+
+    def enforce_current_compliance(self):
+        self.events.append(('compliance', self.channel_num))
 
 
 class GateWorkerSafetyTests(unittest.TestCase):
@@ -91,7 +103,9 @@ class GateWorkerSafetyTests(unittest.TestCase):
         return worker
 
     def bv_worker(self, **overrides):
-        params = dict(control_coeff_ch1=1, control_coeff_ch2=0, v_start=0, v_end=.1, v_pts=2,
+        # CH1 swept, CH2 held at 0 V (what "Control = 1*CH1 + 0*CH2" did before 27 Nov 2026).
+        params = dict(variables=sv.Variables(), sweep_variable='CH1', held=[('CH2', 0.0)], present={},
+                      v_start=0, v_end=.1, v_pts=2,
                       b_start=0, b_end=0, b_pts=1,
                       variable_order='Hold B, scan Control', serpentine=False,
                       settling_time=0, exposure_time=.01, num_pixels=4,
@@ -102,12 +116,64 @@ class GateWorkerSafetyTests(unittest.TestCase):
         worker.error_occurred.connect(self.errors.append)
         return worker
 
+    def assert_difference_kept(self, limit):
+        """Replay every ramp: |CH1 - CH2| never went beyond the limit in between."""
+        state = {1: 0.0, 2: 0.0}
+        for event in self.events:
+            if event[0] == 'ramp':
+                state[event[1]] = event[2]
+                self.assertLessEqual(abs(state[1] - state[2]), limit + 1e-9, self.events)
+
+    def test_maps_and_bv_refuse_targets_beyond_the_channel_limits_before_any_device_changes(self):
+        # The Measurement setup's limits since 26 Nov 2026; before, only the SMU's +/-210 V.
+        limits = cl.ChannelLimits({'smu:1': (-0.05, 0.05), 'smu:2': (-1, 1)})
+        for module in (pl_module, scalar_module):
+            with self.subTest(module=module.__name__):
+                self.events.clear()
+                self.errors.clear()
+                self.map_worker(module, channel_limits=limits).run()
+                self.assertIn('Map blocked: Keysight CH1 would reach +0.1 V, above its highest allowed +0.05 V',
+                              ' '.join(self.errors))
+                self.assertEqual([event for event in self.events if event[0] in ('ramp', 'acquire')], [])
+        self.events.clear()
+        self.errors.clear()
+        self.bv_worker(channel_limits=limits).run()
+        self.assertIn('B/V sweep blocked: Keysight CH1 would reach +0.1 V', ' '.join(self.errors))
+        self.assertEqual([event for event in self.events if event[0] in ('ramp', 'magnet_rate', 'camera_exposure')], [])
+
+    def test_maps_and_bv_keep_a_difference_limit_on_every_ramp(self):
+        # Both channels move together (CH1 = CH2), 0.1 V per point: whole ramps one after the
+        # other would put them 0.1 V apart, beyond 0.06 V, so the moves come in smaller steps.
+        limits = cl.ChannelLimits({'smu:1': (-1, 1), 'smu:2': (-1, 1)}, differences=[('smu:1', 'smu:2', 0.06)])
+        for module in (pl_module, scalar_module):
+            with self.subTest(module=module.__name__):
+                self.events.clear()
+                self.errors.clear()
+                self.station.smu.ch1.value = self.station.smu.ch2.value = 0.0
+                # s = CH1 + CH2 from 0 to 0.2 V with d = CH1 - CH2 held at 0: CH1 = CH2 = s / 2.
+                self.map_worker(module, x_param='s', y_param='B', x_end=.2, variables=SUM_DIFF, held=[('d', 0.0)],
+                                channel_limits=limits).run()
+                self.assertEqual(self.errors, [])
+                self.assertEqual((self.station.smu.ch1.value, self.station.smu.ch2.value), (0.1, 0.1))
+                self.assert_difference_kept(0.06)
+        self.events.clear()
+        self.station.smu.ch1.value = self.station.smu.ch2.value = 0.0
+        # s = CH1 + CH2 from 0 to 0.2 V with d = CH1 - CH2 held at 0: CH1 = CH2 = s / 2.
+        self.bv_worker(variables=SUM_DIFF, sweep_variable='s', held=[('d', 0.0)], v_end=.2, v_pts=3,
+                       end_ramp_ground=True, channel_limits=limits).run()
+        self.assertEqual(self.errors, [])
+        self.assertEqual((self.station.smu.ch1.value, self.station.smu.ch2.value), (0.0, 0.0))
+        self.assert_difference_kept(0.06)
+        self.assertEqual(len([event for event in self.events if event[0] == 'acquire']), 3)
+
     def test_later_invalid_map_target_blocks_all_movement_and_camera_configuration(self):
         for module in (pl_module, scalar_module):
             for params in (dict(x_end=GATE_MAX_ABS_VOLTAGE_V + 1, y_param='position Y'),
-                           dict(x_param='Vc1', y_param='Vc2', x_end=GATE_MAX_ABS_VOLTAGE_V, y_end=GATE_MAX_ABS_VOLTAGE_V,
-                                y_pts=2, coeff_a=1, coeff_b=1),
-                           dict(x_param='Vc1', x_end=1, coeff_c=GATE_MAX_ABS_VOLTAGE_V + 1)):
+                           # CH1 = q + c reaches 420 V at the last corner.
+                           dict(x_param='q', y_param='c', x_end=GATE_MAX_ABS_VOLTAGE_V, y_end=GATE_MAX_ABS_VOLTAGE_V,
+                                y_pts=2, variables=HALVES),
+                           # CH1 = 2 h reaches 212 V.
+                           dict(x_param='h', x_end=106, variables=HALVES)):
                 with self.subTest(module=module.__name__, params=params):
                     self.events.clear()
                     self.errors.clear()
@@ -118,9 +184,10 @@ class GateWorkerSafetyTests(unittest.TestCase):
 
     def test_invalid_bv_grid_blocks_every_device_even_with_cleanup_options(self):
         for params in (dict(v_end=GATE_MAX_ABS_VOLTAGE_V + 1),
-                       dict(control_coeff_ch1=0, control_coeff_ch2=0),
-                       dict(v_end=GATE_MAX_ABS_VOLTAGE_V, control_coeff_ch1=.5),
-                       dict(control_coeff_ch2=float('nan'))):
+                       dict(sweep_variable='n0'),  # not a variable of the setup
+                       dict(variables=SUM_DIFF, sweep_variable='s', held=[]),  # CH1 and CH2 not fixed
+                       dict(variables=HALVES, sweep_variable='h', v_end=GATE_MAX_ABS_VOLTAGE_V),  # CH1 = 420 V
+                       dict(held=[('CH2', float('nan'))])):
             with self.subTest(params=params):
                 self.events.clear()
                 self.errors.clear()
@@ -128,17 +195,26 @@ class GateWorkerSafetyTests(unittest.TestCase):
                 self.assertEqual(self.events, [])
                 self.assertEqual(len(self.errors), 1)
 
-    def test_forward_coordinate_mapping_is_preserved_in_map_workers(self):
-        for make in (
-            lambda: self.map_worker(pl_module, coeff_a=.5, x_param='Vc1', x_start=20, x_end=20, x_pts=1),
-            lambda: self.map_worker(scalar_module, coeff_a=.5, x_param='Vc1', x_start=20, x_end=20, x_pts=1),
-        ):
-            self.events.clear()
-            self.errors.clear()
-            make().run()
-            self.assertFalse(self.errors)
-            self.assertIn(('ramp', 1, 10), self.events)
-            self.assertIn(('acquire',), self.events)
+    def test_map_axes_are_the_setups_variables_solved_for_the_channels(self):
+        # Until 27 Nov 2026 the maps took CH1 = a * Vc1 (the Dual-Gate matrix the wrong way round).
+        # Now h = CH1 / 2 at 20 puts CH1 at 40 V, and n0 = 1 with p0 held at 0 puts the gates
+        # where the Dual-Gate sweep puts them.
+        n0_p0 = sv.Variables([sv.Variable.define("n0", {"smu:1": 0.7111, "smu:2": 1.2889}),
+                              sv.Variable.define("p0", {"smu:1": 0.7111, "smu:2": -1.2889})])
+        for module in (pl_module, scalar_module):
+            with self.subTest(module=module.__name__):
+                self.events.clear()
+                self.errors.clear()
+                self.map_worker(module, x_param='h', variables=HALVES, x_start=20, x_end=20, x_pts=1).run()
+                self.assertFalse(self.errors)
+                self.assertIn(('ramp', 1, 40), self.events)
+                self.assertIn(('acquire',), self.events)
+                self.map_worker(module, x_param='n0', y_param='B', variables=n0_p0, held=[('p0', 0.0)],
+                                x_start=1, x_end=1, x_pts=1).run()
+                self.assertFalse(self.errors)
+                self.assertAlmostEqual(self.station.smu.ch1.value, 0.703136, places=6)
+                self.assertAlmostEqual(self.station.smu.ch2.value, 0.387928, places=6)
+                self.station.smu.ch1.value = self.station.smu.ch2.value = 0.0
 
     def test_bv_sweeps_the_defined_control_and_acquires_every_field_control_pair(self):
         for order in ('Hold B, scan Control', 'Hold Control, scan B'):
@@ -146,7 +222,8 @@ class GateWorkerSafetyTests(unittest.TestCase):
                 with self.subTest(order=order, serpentine=serpentine):
                     self.events.clear()
                     self.errors.clear()
-                    worker = self.bv_worker(control_coeff_ch1=.5, control_coeff_ch2=-.5,
+                    # c = (CH1 - CH2) / 2 swept, q = (CH1 + CH2) / 2 held at 0: CH1 = c, CH2 = -c.
+                    worker = self.bv_worker(variables=HALVES, sweep_variable='c', held=[('q', 0.0)],
                                             v_start=-.1, v_end=.1, v_pts=3,
                                             b_start=-.1, b_end=.1, b_pts=2,
                                             variable_order=order, serpentine=serpentine)

@@ -2,8 +2,9 @@
 
 The **Capacitance** tab (index 8) ports the qcodes-qpg
 `capacitance_measurement.py` workflow into the dashboard: balance an AC
-capacitance bridge once, then sweep the normalized density `n0` and field `p0`
-(or two electrode voltages directly) and convert the off-balance lock-in signal
+capacitance bridge once, then sweep two sweep variables of the Measurement setup,
+such as a density `n0` and field `p0`, or two electrode voltages, and convert the
+off-balance lock-in signal
 into capacitance and dissipation at every point. The balancing algorithm is
 the original `CapacitanceBridgeSR830Lockin`, ported without Qt to
 [`capacitance_bridge.py`](../capacitance_bridge.py), where it can be reused by
@@ -16,7 +17,7 @@ outputs and coordinated moves in [`electrode_outputs.py`](../electrode_outputs.p
 and the common window in [`measurements/gate_map_gui.py`](../measurements/gate_map_gui.py).
 `capacitance_bridge.py` still re-exports the coordinate functions for scripts.
 
-| Type | AC excitation | Bridge (measurement) node | Default DC-fixed electrode |
+| Type | AC excitation | Bridge (measurement) node | Usually held at its DC voltage |
 |---|---|---|---|
 | Penetration field capacitance C_P | Top gate | Bottom gate | Bottom gate (`vb`, as in the script's `Cpen`) |
 | Top-gate capacitance C_T | Top gate | Sample | Sample (`vs`) |
@@ -24,8 +25,9 @@ and the common window in [`measurements/gate_map_gui.py`](../measurements/gate_m
 | Symmetric capacitance C_S | Both gates | Sample | Sample (`vs`, as in `Csym`) |
 | Custom | recorded in the comment | recorded in the comment | your choice |
 
-The AC excitation and measurement node are wiring facts: the type records them
-in the file and selects the usual fixed electrode, which you can override.
+The AC excitation and measurement node are wiring facts: the type records them in
+the file. Until 27 Nov 2026 the type also chose the DC-fixed electrode; now hold the
+measurement electrode's output at its voltage with **Hold … at …**.
 
 ## Instruments
 
@@ -53,30 +55,43 @@ Physical or Simulation, then **Connect / Retry**). Checks are readback only.
   Keysight channel, a DAC channel, or *Not driven (held externally)*. The
   default is the script's C_P wiring: DAC0 top gate, DAC1 sample, DAC3 bottom
   gate. Unlike the script, the wiring does not change with the measurement
-  type; the type only chooses which voltage is held fixed. A swept electrode
-  must be driven, and one output cannot drive two electrodes.
+  type. One output cannot drive two electrodes; an electrode wired to no output
+  is held externally at **Electrode held externally at**.
 - Keysight outputs must be ON and in voltage mode; enable them in the
   Dual-Gate tab (that enable ramps safely) and set their ramp rate there.
   Their verified current compliance applies, and their leakage currents are
   recorded. DAC outputs use the tab's **DAC ramp rate**.
-- **Max |V| electrode**, **Max |Vt − Vs|** and **Max |Vb − Vs|** are checked
-  for every target of the whole sweep, the balance point and the final
-  ramp to 0 V before anything moves. Nothing is clipped; a violation blocks
-  the run and the preview shows why. Defaults are 10 V each.
+- The **channel limits** of the Measurement setup ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md))
+  are checked for every target of the whole sweep, the balance point and the
+  final ramp to 0 V before anything moves: each driven electrode within the
+  window of its output, and every difference limit between two outputs, for
+  example |DAC0 − DAC1| for the top-gate dielectric with the sample on DAC1.
+  The tab shows them, read-only, under the wiring. Nothing is clipped; a
+  violation blocks the run and the preview shows why. Until 26 Nov 2026 the
+  tab had its own **Max |V| electrode**, **Max |Vt − Vs|** and **Max |Vb − Vs|**.
+  An electrode held externally has no output and so no limit here.
 
 ## Coordinates
+
+The **X axis** and **Y axis** are sweep variables of the Measurement setup over the
+outputs wired to the electrodes, or those outputs themselves
+([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md#sweep-variables)). Together with the
+variables held at a value (**Hold … at …**) they must fix every wired output: with
+three wired electrodes and n0, p0 over all three, one more is held, for example
+the bottom gate's output at 0 V, as the script's fixed `vb`. The script's
+coordinates are such variables:
 
 ```
 n0 = (1 + delta)(Vt - Vs) + (1 - delta)(Vb - Vs)      delta = (Ct - Cb)/(Ct + Cb)
 p0 = (1 + delta)(Vt - Vs) - (1 - delta)(Vb - Vs)
 ```
 
-The fixed electrode sits at `V_fixed`; the other two follow (`vb_fixed`,
-`vt_fixed`, `vs_fixed` in the script). In **Electrode voltages (direct)**
-mode, x and y are the voltages of the two non-fixed electrodes, in the
-script's order (fixed bottom: top, sample; fixed top: bottom, sample; fixed
-sample: top, bottom). The **Electrode targets** plot tab and the preview show
-the complete physical trajectory and the run-time estimate before Start.
+For delta = 0 and the default wiring that is n0 = DAC0 + DAC3 − 2·DAC1 and
+p0 = DAC0 − DAC3. Until 27 Nov 2026 the tab had these built in (an
+**Asymmetry delta**, a **DC-fixed electrode** at **V_fixed** and a **direct** mode);
+its saved settings become axes and held outputs, and its n0/p0 must be added to
+the setup. The **Electrode targets** plot tab and the preview show the complete
+physical trajectory and the run-time estimate before Start.
 
 ## What Begin does
 
@@ -102,7 +117,9 @@ the complete physical trajectory and the run-time estimate before Start.
 
 All electrodes move together along a straight line in voltage space in steps
 of at most 0.05 V. Sequential ramps can transiently put a large voltage across
-one dielectric; for example (-5, -5) V to (+5, +5) V passes (+5, -5) V.
+one dielectric; for example (-5, -5) V to (+5, +5) V passes (+5, -5) V. Within
+each step the electrodes ramp top, bottom, sample, unless a difference limit
+needs another order to hold in between.
 
 **Interrupt** pauses at the next safe point; after **Resume** the full settle
 time is repeated. **Stop** ends after the current step, keeps the data, autosaves
@@ -135,9 +152,9 @@ without sending anything to the instruments.
 
 | Dataset | Shape / meaning |
 |---|---|
-| `x_coords`, `y_coords` | sweep coordinates (V); `name` attribute is `n0`/`p0` or the electrode |
+| `x_coords`, `y_coords` | sweep coordinates (V); `name` attribute is the axis' sweep variable or output |
 | `target_v_top`, `target_v_bottom`, `target_v_sample` | `[y, x]` requested voltages |
-| `n0`, `p0` | `[y, x]` normalized density and field of every target |
+| `x_values`, `y_values` | `[y, x]` the axes' values at every target (until 27 Nov 2026 `n0`, `p0`) |
 | `lockin_x`, `lockin_y` | `[y, x]` off-balance lock-in signal (V) |
 | `capacitance_ratio`, `dissipation_ratio` | `[y, x]` C/C_ref and D/C_ref; `capacitance_F`, `dissipation_F` when C_ref is set |
 | `v_top`, `v_bottom`, `v_sample` | readbacks (Keysight measured voltage, DAC setpoint; NaN if not driven) |
@@ -148,7 +165,9 @@ without sending anything to the instruments.
 | `/balance/*` | `matrix`, `offset`, `balance_vector`, `capacitance_ratio`, `c_coefficient`, `d_coefficient`, `converged`, … per balance |
 | `/metadata/settings`, `/metadata/value_storage` | JSON |
 
-File attributes record the type, fixed electrode, `V_fixed`, `delta`, wiring,
+File attributes record the type, the axes (`x_name`, `y_name`), the held variables
+(`held_variables`), the sweep variables' definitions (`sweep_variables_json`), the
+voltage of an electrode held externally (`v_fixed_V`), wiring,
 electrode and device simulation modes, AWG readback, lock-in configuration,
 channel mapping, `ac_scale`, start/finish time and the completion status.
 
@@ -183,9 +202,10 @@ The tests use simulated instruments and fake I/O only:
 
 ## Potentially dangerous
 
-- The voltage limits are code/GUI bounds, not a guarantee for a particular
-  sample. Set **Max |V|** and the dielectric limits for your device before
-  measuring; the defaults (10 V) are not sample-specific.
+- The channel limits are only as good as what is entered in the Measurement
+  setup. Set each output's window and the difference limits for your device
+  before measuring; a new setup starts at -1 V to +1 V, which is not
+  sample-specific either.
 - Stop and errors leave the electrodes at their present voltages; nothing is
   grounded automatically.
 - With **Configure AWG at start** checked, Begin and Balance now enable both

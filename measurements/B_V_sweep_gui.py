@@ -28,7 +28,14 @@ if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
 from station_setup import initialize_station
+import channel_limits as cl
+import measurement_setup
+import sweep_variables as sv
 from gate_safety import GateRampCancelled, validate_gate_voltage, validate_gate_targets
+from dgs_gate_outputs import (find_dac, gate_output_label, gate_slots, is_dac_output, require_driven_gates_ready,
+                              slot_channels, validate_gate_output_targets)
+from measurements.queue_hooks import QueueRunHooks
+from measurements.variable_widgets import HoldPanel, VariableCombo
 from measurement_acquisition import acquire_sweep_spectrum
 from measurement_data_paths import dated_measurement_filename, dated_measurement_path
 from measurement_data_paths import measurement_data_dir, measurement_start_text, new_measurement_start, measurement_device_modes
@@ -118,20 +125,49 @@ class CollapsibleSection(QtWidgets.QWidget):
             self.header.setText(f"▶ {title_text}")
 
 
-def control_to_gate_voltages(control, ch1_coefficient, ch2_coefficient):
-    """Solve control = a*CH1 + b*CH2 with -b*CH1 + a*CH2 = 0.
+def control_outputs(variables, name, held=()):
+    """(slots, driven): the gates V1 and V2 of a B/V sweep ({1: output, 2: output}, gate_slots)
+    and the outputs its swept and held variables use, which it drives: Keysight channels or
+    uVoltDAQ DACs, at most two."""
+    rows = [variables.require(variable) for variable in [name] + [held_name for held_name, _value in held]]
+    driven = sv.used_outputs(rows)
+    return gate_slots(driven), driven
 
-    This fixes one reproducible gate path without a second user control.
-    Shared DGS coefficients and former fixed-coordinate values do not apply.
+
+def control_to_gate_voltages(values, variables, name, held=(), present=None, unknown=None):
+    """(V1, V2) at these values of the swept variable ``name``, with the ``held`` (name, value)
+    pairs: the Measurement setup's sweep variables, solved for the outputs they use
+    (sweep_variables.solve), which drive the gates V1 and V2 (control_outputs). They need not be
+    orthogonal; "n0 with p0 held at 0.3" moves both gates so that p0 stays 0.3. A gate whose
+    output no set variable uses stays at its ``present`` voltage ({output: V}); when that is not
+    known, ``unknown`` (None: refuse). Raises ValueError when the variables do not fix their
+    outputs, or use more than two.
     """
-    a, b = float(ch1_coefficient), float(ch2_coefficient)
-    norm_squared = a * a + b * b
-    if not math.isfinite(norm_squared) or norm_squared <= 0:
-        raise ValueError('Control variable coefficients must be finite and at least one must be nonzero.')
-    control = np.asarray(control, dtype=float)
-    if not np.isfinite(control).all():
-        raise ValueError('Control variable values must be finite.')
-    return control * (a / norm_squared), control * (b / norm_squared)
+    values = np.asarray(values, dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError('The swept variable\'s values must be finite.')
+    settings = [(name, values)] + [(held_name, float(value)) for held_name, value in held]
+    volts = sv.solve(variables, settings)
+    slots = gate_slots(volts)
+    present = present or {}
+    result = []
+    for axis in (1, 2):
+        output = slots[axis]
+        if output in volts:
+            result.append(np.broadcast_to(volts[output], values.shape).astype(float))
+            continue
+        value = present.get(output, unknown)
+        if value is None:
+            raise ValueError(f"{cl.SHORT_NAMES[output]} stays where it is, but its voltage is not known. "
+                             f"Read it, or hold {cl.SHORT_NAMES[output]} at a value.")
+        result.append(np.full(values.shape, float(value)))
+    return tuple(result)
+
+
+def gate_definition(variables, name):
+    """'n0 = 0.7111*CH1 + 1.2889*CH2', or 'CH1' for an output."""
+    variable = variables.get(name)
+    return variable.text(ascii=True) if variable is not None and not variable.is_output else str(name)
 
 
 class BVSweepWorker(QtCore.QThread):
@@ -170,14 +206,15 @@ class BVSweepWorker(QtCore.QThread):
         self.mutex.lock()
         self._is_running = False
         self._is_paused = False
-        try:
-            self.station.smu.ch1.ramp_stop_requested = True
-        except Exception:
-            pass
-        try:
-            self.station.smu.ch2.ramp_stop_requested = True
-        except Exception:
-            pass
+        channels = [channel for channel in (getattr(self, 'gate_channels', None) or {}).values() if channel is not None]
+        if not channels:
+            smu = getattr(self.station, 'smu', None)
+            channels = [getattr(smu, 'ch1', None), getattr(smu, 'ch2', None)]
+        for channel in channels:
+            try:
+                channel.ramp_stop_requested = True
+            except Exception:
+                pass
         self.pause_cond.wakeAll()
         self.mutex.unlock()
 
@@ -205,6 +242,33 @@ class BVSweepWorker(QtCore.QThread):
         if channel.ramp_stop_requested or not self.check_pause_and_stop():
             raise GateRampCancelled('B/V gate ramp cancelled.')
 
+    def channel_limits(self):
+        """The Measurement setup's limits this run started with (only the instrument ranges
+        without a setup)."""
+        limits = self.params.get('channel_limits')
+        return limits if limits is not None else measurement_setup.limits()
+
+    def fixed_setpoints(self):
+        """The voltages of the outputs this sweep does not drive (for difference limits)."""
+        driven = getattr(self, 'driven', ('smu:1', 'smu:2'))
+        return {output: value for output, value in (self.params.get('fixed_setpoints') or {}).items()
+                if output not in driven}
+
+    def ramp_gates(self, v1, v2):
+        """The driven gates to v1 and v2: V1 first, as always, unless a difference limit with them
+        needs another order or small steps to hold on the way. A gate that drives nothing stays."""
+        targets = {self.slots[axis]: value for axis, value in ((1, v1), (2, v2)) if self.slots[axis] in self.driven}
+        channel_of = {self.slots[axis]: self.gate_channels[axis] for axis in (1, 2)}
+        order = [output for output in (self.slots[1], self.slots[2]) if output in targets]
+        limits = self.channel_limits()
+        if not any(set(limit.outputs) & set(targets) for limit in limits.differences):
+            for output in order:
+                self.ramp_gate(channel_of[output], targets[output])
+            return
+        start = {output: float(channel_of[output].volt()) for output in order}
+        for output, value in cl.plan_moves(limits, start, targets, fixed=self.fixed_setpoints(), order=order):
+            self.ramp_gate(channel_of[output], value)
+
     def run(self):
         smu = getattr(self.station, "smu", None)
         try:
@@ -226,16 +290,13 @@ class BVSweepWorker(QtCore.QThread):
 
     def _do_run(self):
         try:
-            smu = self.station.smu
+            smu = getattr(self.station, 'smu', None)
             camera = self.station.camera
             magnet = self.station.magnet
             
             # Rotators for Faraday compensation
             rotator1 = getattr(self.station, "rotator1", None)
             rotator2 = getattr(self.station, "rotator2", None)
-
-            ch1_coefficient = self.params['control_coeff_ch1']
-            ch2_coefficient = self.params['control_coeff_ch2']
 
             # Voltage sweep parameters
             v_start = self.params['v_start']
@@ -245,11 +306,20 @@ class BVSweepWorker(QtCore.QThread):
             # Preflight the COMPLETE control-variable path before changing
             # gates, magnet, rotators or camera, including later sweep points.
             v_arr = np.linspace(v_start, v_end, v_pts) if v_pts > 1 else np.array([v_start])
-            validate_gate_targets(*control_to_gate_voltages(v_arr, ch1_coefficient, ch2_coefficient))
-            for channel in (smu.ch1, smu.ch2):
-                if channel.source_mode() != 'VOLT':
-                    raise RuntimeError('Both SMU channels must be in voltage-source mode for a gate scan.')
-                validate_gate_voltage(channel.volt(), channel.channel_num)
+            # The swept variable and the held ones, as the Measurement setup defined them at Begin,
+            # drive the outputs they use (Keysight channels or uVoltDAQ DACs) as the gates V1 and
+            # V2; a gate they do not use stays at its voltage then.
+            variables, name, held = self.params['variables'], self.params['sweep_variable'], self.params['held']
+            self.slots, self.driven = control_outputs(variables, name, held)
+            v1_targets, v2_targets = control_to_gate_voltages(v_arr, variables, name, held,
+                                                              present=self.params.get('present'))
+            validate_gate_targets(v1_targets, v2_targets)
+            validate_gate_output_targets(v1_targets, v2_targets, self.slots)  # a DAC's +/-10 V
+            # The Measurement setup's channel limits for every point (and 0 V for the end ramp).
+            self.channel_limits().check({self.slots[axis]: values for axis, values in ((1, v1_targets), (2, v2_targets))
+                                         if self.slots[axis] in self.driven},
+                                        fixed=self.fixed_setpoints(), context='B/V sweep blocked')
+            self.gate_channels = slot_channels(self.station, self.slots, self.driven, self.params.get('ramp_rates'))
             if not self.check_pause_and_stop():
                 return
 
@@ -295,15 +365,17 @@ class BVSweepWorker(QtCore.QThread):
             # Use the same frame count as the preallocated data array.
             num_spectra = int(self.params.get("num_spectra", num_spectra))
 
-            # Confirm fixed gate protection before changing any measurement device.
-            smu.enforce_current_compliance()
+            # The driven gates: voltage mode and a valid setpoint (a DAC: within its range), then
+            # the Keysight's current compliance, before changing any measurement device.
+            require_driven_gates_ready(self.gate_channels, self.slots, self.driven)
 
             self.mutex.lock()
             try:
                 if not self._is_running:
                     return
-                smu.ch1.ramp_stop_requested = False
-                smu.ch2.ramp_stop_requested = False
+                for axis in (1, 2):
+                    if self.slots[axis] in self.driven:
+                        self.gate_channels[axis].ramp_stop_requested = False
             finally:
                 self.mutex.unlock()
 
@@ -314,11 +386,12 @@ class BVSweepWorker(QtCore.QThread):
                 except Exception as e:
                     print(f"BVSweepWorker: Error setting magnet sweep rate: {e}")
 
-            # Mode was checked before other device changes; enabling is ramped.
-            smu.ch1.output(True)
-            if not self.check_pause_and_stop():
-                return
-            smu.ch2.output(True)
+            # Mode was checked before other device changes; enabling is ramped. A DAC has no switch.
+            keysight_gates = [axis for axis in (1, 2) if self.slots[axis] in self.driven and not is_dac_output(self.slots[axis])]
+            for index, axis in enumerate(keysight_gates):
+                if index and not self.check_pause_and_stop():
+                    return
+                self.gate_channels[axis].output(True)
 
             camera.exposure_time(exposure_time)
             try:
@@ -415,17 +488,14 @@ class BVSweepWorker(QtCore.QThread):
                     self.field_updated.emit(magnet.output_field())
                 return True
 
-            def _ramp_smu(chan, target):
-                """Ramp SMU channel using driver's software ramp."""
-                self.ramp_gate(chan, target)
-
             def _cleanup_on_abort():
                 """Hold gate setpoints on Stop; keep existing magnet cleanup."""
                 magnet.hold()
                 # end_ramp_ground applies only to successful completion. Stop
                 # must neither restart a ramp nor disconnect gates suddenly.
                 try:
-                    smu.return_to_local()
+                    if smu is not None:
+                        smu.return_to_local()
                 except Exception:
                     pass
                 if end_ramp_zero:
@@ -511,13 +581,12 @@ class BVSweepWorker(QtCore.QThread):
                         if rotator2:
                             rotator2.angle(base_rot2 + offset)
 
-                    # 2. Solve the recorded control equation for both channels.
-                    v1, v2 = control_to_gate_voltages(voltage, ch1_coefficient, ch2_coefficient)
+                    # 2. Both channels at this value of the swept variable (preflighted above).
+                    v1, v2 = float(v1_targets[idx_v]), float(v2_targets[idx_v])
 
-                    # Ramp physical voltages
+                    # Ramp physical voltages (CH1, then CH2, unless a difference limit needs otherwise)
                     self.voltage_updated.emit(v1, v2)
-                    self.ramp_gate(smu.ch1, v1)
-                    self.ramp_gate(smu.ch2, v2)
+                    self.ramp_gates(v1, v2)
 
                     # 3. Wait settling time
                     if settling_time > 0:
@@ -552,20 +621,17 @@ class BVSweepWorker(QtCore.QThread):
                             return
                         raise
 
-                    # Read currents
-                    try:
-                        ch1_on = bool(smu.ch1.output())
-                        curr_ch1 = smu.ch1.measure_curr() if ch1_on else 0.0
-                        meas_v1 = smu.ch1.measure_volt() if ch1_on else 0.0
-                    except Exception:
-                        curr_ch1, meas_v1 = 0.0, 0.0
-
-                    try:
-                        ch2_on = bool(smu.ch2.output())
-                        curr_ch2 = smu.ch2.measure_curr() if ch2_on else 0.0
-                        meas_v2 = smu.ch2.measure_volt() if ch2_on else 0.0
-                    except Exception:
-                        curr_ch2, meas_v2 = 0.0, 0.0
+                    # Read the gates: a Keysight channel's current and voltage while it is on, a
+                    # DAC's setpoint (it has no current readback: NaN).
+                    readings = []
+                    for axis in (1, 2):
+                        channel = self.gate_channels.get(axis)
+                        try:
+                            on = channel is not None and bool(channel.output())
+                            readings.append((channel.measure_curr() if on else 0.0, channel.measure_volt() if on else 0.0))
+                        except Exception:
+                            readings.append((0.0, 0.0))
+                    (curr_ch1, meas_v1), (curr_ch2, meas_v2) = readings
 
                     # Read actual measured B field
                     try:
@@ -603,12 +669,13 @@ class BVSweepWorker(QtCore.QThread):
 
             # Ramp back to zero or ground if configured at normal completion
             if end_ramp_ground:
-                _ramp_smu(smu.ch1, 0.0)
-                _ramp_smu(smu.ch2, 0.0)
-                smu.ch1.output(False)
-                smu.ch2.output(False)
+                self.ramp_gates(0.0, 0.0)
+                for axis in (1, 2):
+                    if self.slots[axis] in self.driven and not is_dac_output(self.slots[axis]):
+                        self.gate_channels[axis].output(False)
             try:
-                smu.return_to_local()
+                if smu is not None:
+                    smu.return_to_local()
             except Exception:
                 pass
 
@@ -878,7 +945,11 @@ class ViewControlPopup(QtWidgets.QFrame):
             self.grid_layout.addWidget(self.btn_grid_B, 0, 1)
             self.grid_layout.addWidget(self.btn_grid_D, 1, 1)
 
-class BVSweepWindow(QtWidgets.QMainWindow):
+class BVSweepWindow(QtWidgets.QMainWindow, QueueRunHooks):
+    # After a run that Begin started: "finished", "error" or "stopped", and a message (queue_hooks.py).
+    run_ended = QtCore.pyqtSignal(str, str)
+    queue_title = "B/V Sweep"
+
     def __init__(self, station, embed=False):
         super().__init__()
         self.station = station
@@ -949,8 +1020,10 @@ class BVSweepWindow(QtWidgets.QMainWindow):
             "faraday_rot": 0.0,
             "end_ramp_zero": True,
             "end_ramp_ground": True,
-            "control_coeff_ch1": 1.0,
-            "control_coeff_ch2": 0.0,
+            # What it sweeps: a sweep variable of the Measurement setup or an output, and what it
+            # holds: [[name, value], ...] (until 27 Nov 2026 "Control = a*CH1 + b*CH2" instead).
+            "sweep_variable": "CH1",
+            "held": [],
         }
         self.stored_settings = defaults.copy()
         if os.path.exists(storage_path):
@@ -964,8 +1037,18 @@ class BVSweepWindow(QtWidgets.QMainWindow):
                 for key in defaults:
                     if key not in ("settling_time", "exposure_time"):
                         self.stored_settings[key] = bv_data.get(key, raw_data.get(key, defaults[key]))
+                if "sweep_variable" not in bv_data and "control_coeff_ch1" in bv_data:
+                    # The old control variable: CH1 itself when it was 1*CH1 + 0*CH2 (CH2 held at 0),
+                    # otherwise the setup's first variable over CH1 and CH2, which the tab then shows.
+                    if (bv_data.get("control_coeff_ch1"), bv_data.get("control_coeff_ch2")) == (1.0, 0.0):
+                        self.stored_settings["held"] = [["CH2", 0.0]]
+                    else:
+                        choices = measurement_setup.variables().choices(("smu:1", "smu:2"))
+                        self.stored_settings["sweep_variable"] = choices[0] if choices else "CH1"
             except Exception as e:
                 print(f"Error loading value_storage: {e}")
+        if not isinstance(self.stored_settings.get("held"), list):
+            self.stored_settings["held"] = []
         self.stored_settings['variable_order'] = {
             'Hold B, scan V': 'Hold B, scan Control',
             'Hold V, scan B': 'Hold Control, scan B',
@@ -974,9 +1057,9 @@ class BVSweepWindow(QtWidgets.QMainWindow):
 
     def save_storage(self, *args):
         storage_path = os.path.join(parent_dir, "value_storage")
-        if hasattr(self, "control_coeff_ch1"):
-            self.stored_settings["control_coeff_ch1"] = self.control_coeff_ch1.value()
-            self.stored_settings["control_coeff_ch2"] = self.control_coeff_ch2.value()
+        if hasattr(self, "hold_panel"):
+            self.stored_settings["sweep_variable"] = self.sweep_variable_combo.name()
+            self.stored_settings["held"] = self.hold_panel.queue_value()
         try:
             current_data = {}
             if os.path.exists(storage_path):
@@ -1000,8 +1083,10 @@ class BVSweepWindow(QtWidgets.QMainWindow):
             current_data["bv_sweep"]["v_start"] = self.v_start.value()
             current_data["bv_sweep"]["v_end"] = self.v_end.value()
             current_data["bv_sweep"]["v_pts"] = self.v_pts.value()
-            current_data["bv_sweep"]["control_coeff_ch1"] = self.control_coeff_ch1.value()
-            current_data["bv_sweep"]["control_coeff_ch2"] = self.control_coeff_ch2.value()
+            current_data["bv_sweep"]["sweep_variable"] = self.sweep_variable_combo.name()
+            current_data["bv_sweep"]["held"] = self.hold_panel.queue_value()
+            current_data["bv_sweep"].pop("control_coeff_ch1", None)
+            current_data["bv_sweep"].pop("control_coeff_ch2", None)
             current_data["bv_sweep"]["variable_order"] = self.variable_order.currentText()
             current_data["bv_sweep"]["serpentine"] = self.serpentine.isChecked()
             current_data["bv_sweep"]["faraday_comp"] = self.faraday_comp.isChecked()
@@ -1102,10 +1187,10 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         self.end_ramp_ground.setChecked(self.stored_settings.get("end_ramp_ground", True))
         self.end_ramp_ground.blockSignals(False)
 
-        for key in ('control_coeff_ch1', 'control_coeff_ch2'):
-            widget = getattr(self, key)
-            with QtCore.QSignalBlocker(widget):
-                widget.setValue(self.stored_settings[key])
+        with QtCore.QSignalBlocker(self.sweep_variable_combo):
+            self.sweep_variable_combo.set_name(self.stored_settings["sweep_variable"])
+        with QtCore.QSignalBlocker(self.hold_panel):
+            self.hold_panel.set_holds(self.stored_settings["held"])
 
         self.update_step_calculations()
         self.update_variable_names()
@@ -1233,59 +1318,87 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         layout.addWidget(sec)
 
     def setup_voltage_sweep_menu(self, layout):
-        sec = CollapsibleSection("2. Control variable sweep")
+        sec = CollapsibleSection("2. Gate sweep")
         grid = QtWidgets.QGridLayout(sec.content)
         grid.setSpacing(6)
 
-        grid.addWidget(QtWidgets.QLabel("Start (V):"), 0, 0)
+        # A sweep variable of the Measurement setup (or CH1, CH2), and the variables held while it
+        # is swept: the setup alone defines them (sweep_variables.py).
+        grid.addWidget(QtWidgets.QLabel("Sweep:"), 0, 0)
+        self.sweep_variable_combo = VariableCombo(lambda: cl.OUTPUTS)
+        self.sweep_variable_combo.set_name(self.stored_settings["sweep_variable"])
+        self.sweep_variable_combo.setToolTip("A sweep variable of the Measurement setup, or an output. The "
+                                             "variables held below stay at their values; the outputs they "
+                                             "use, Keysight or uVoltDAQ, at most two, drive the gates.")
+        self.sweep_variable_combo.currentTextChanged.connect(self.on_sweep_variable_changed)
+        grid.addWidget(self.sweep_variable_combo, 0, 1)
+
+        grid.addWidget(QtWidgets.QLabel("Start (V):"), 1, 0)
         self.v_start = QtWidgets.QDoubleSpinBox()
         self.v_start.setRange(-210.0, 210.0)
         self.v_start.setDecimals(4)
         self.v_start.setValue(self.stored_settings.get("v_start", -0.05))
         self.v_start.editingFinished.connect(self.on_sweep_range_changed)
-        grid.addWidget(self.v_start, 0, 1)
+        grid.addWidget(self.v_start, 1, 1)
 
-        grid.addWidget(QtWidgets.QLabel("End (V):"), 1, 0)
+        grid.addWidget(QtWidgets.QLabel("End (V):"), 2, 0)
         self.v_end = QtWidgets.QDoubleSpinBox()
         self.v_end.setRange(-210.0, 210.0)
         self.v_end.setDecimals(4)
         self.v_end.setValue(self.stored_settings.get("v_end", 0.05))
         self.v_end.editingFinished.connect(self.on_sweep_range_changed)
-        grid.addWidget(self.v_end, 1, 1)
+        grid.addWidget(self.v_end, 2, 1)
 
-        grid.addWidget(QtWidgets.QLabel("N Steps:"), 2, 0)
+        grid.addWidget(QtWidgets.QLabel("N Steps:"), 3, 0)
         self.v_pts = ScientificPointSpinBox()
         self.v_pts.setRange(1, 1000)
         self.v_pts.setValue(self.stored_settings.get("v_pts", 21))
         self.v_pts.editingFinished.connect(self.on_sweep_range_changed)
-        grid.addWidget(self.v_pts, 2, 1)
+        grid.addWidget(self.v_pts, 3, 1)
 
-        grid.addWidget(QtWidgets.QLabel("Stepsize (V):"), 3, 0)
+        grid.addWidget(QtWidgets.QLabel("Stepsize (V):"), 4, 0)
         self.v_step_lbl = QtWidgets.QLabel("0.0")
         self.v_step_lbl.setStyleSheet("font-weight: bold; color: #475569;")
-        grid.addWidget(self.v_step_lbl, 3, 1)
+        grid.addWidget(self.v_step_lbl, 4, 1)
 
-        formula = QtWidgets.QHBoxLayout()
-        formula.addWidget(QtWidgets.QLabel("Control variable ="))
-        for key, suffix in (('control_coeff_ch1', '× CH1 +'), ('control_coeff_ch2', '× CH2')):
-            coefficient = QtWidgets.QDoubleSpinBox()
-            coefficient.setRange(-100.0, 100.0)
-            coefficient.setDecimals(4)
-            coefficient.setValue(self.stored_settings[key])
-            coefficient.setAccessibleName('Control variable ' + suffix.split()[1] + ' coefficient')
-            coefficient.setToolTip('CH1 = a × Control / (a² + b²); CH2 = b × Control / (a² + b²). '
-                                   'The other independent combination stays at zero. '
-                                   'For a = b = 0.5, both channel voltages equal Control.')
-            coefficient.editingFinished.connect(self.on_sweep_range_changed)
-            setattr(self, key, coefficient)
-            formula.addWidget(coefficient)
-            formula.addWidget(QtWidgets.QLabel(suffix))
-        grid.addLayout(formula, 4, 0, 1, 2)
+        self.hold_panel = HoldPanel(lambda: [self.sweep_variable_combo.name()], lambda: cl.OUTPUTS)
+        self.hold_panel.set_holds(self.stored_settings["held"])
+        self.hold_panel.refresh()  # adds what the swept variable needs, e.g. p0 for n0
+        self.hold_panel.changed.connect(self.on_sweep_range_changed)
+        grid.addWidget(self.hold_panel, 5, 0, 1, 2)
         self.control_mapping_status = QtWidgets.QLabel()
         self.control_mapping_status.setWordWrap(True)
-        grid.addWidget(self.control_mapping_status, 5, 0, 1, 2)
+        grid.addWidget(self.control_mapping_status, 6, 0, 1, 2)
+        # The outputs the variables drive stay within the Measurement setup's limits (set only there).
+        from measurements.setup_window import LimitsLine
+        self.limits_line = LimitsLine(self.driven_outputs)
+        grid.addWidget(self.limits_line, 7, 0, 1, 2)
 
         layout.addWidget(sec)
+
+    def on_sweep_variable_changed(self, *args):
+        self.hold_panel.refresh()  # drops a hold of the swept variable, adds what it needs
+        self.limits_line.refresh()
+        self.update_variable_names()
+        self.on_sweep_range_changed()
+
+    def driven_outputs(self):
+        """The outputs the swept and held variables use now."""
+        variables = measurement_setup.variables()
+        names = [self.sweep_variable_combo.name()] + [name for name, _value in self.hold_panel.holds()] \
+            if hasattr(self, "hold_panel") else []
+        rows = [variables.get(name) for name in names]
+        return sv.used_outputs([row for row in rows if row is not None])
+
+    def sweep_name(self):
+        return self.sweep_variable_combo.name() if hasattr(self, "sweep_variable_combo") else "Control variable"
+
+    def gate_voltages(self, values, present=None, unknown=None):
+        """(CH1, CH2) for these values of the swept variable with the held ones, as the Measurement
+        setup defines them; present: the channels' voltages, for a channel neither uses."""
+        present = cl.known_setpoints() if present is None else present
+        return control_to_gate_voltages(values, measurement_setup.variables(), self.sweep_variable_combo.name(),
+                                        self.hold_panel.holds(), present=present, unknown=unknown)
 
     def setup_miscellaneous_menu(self, layout):
         sec = CollapsibleSection("3. Miscellaneous")
@@ -1423,27 +1536,28 @@ class BVSweepWindow(QtWidgets.QMainWindow):
 
     def update_variable_names(self):
         b_name = self.b_coord_name.text().strip() or "B"
+        gate = self.sweep_name()
 
         # Update axes in plots
         if hasattr(self, 'gatemap_win'):
             self.gatemap_win.setLabel('left', f"Magnetic Field ({b_name})", units='T')
-            self.gatemap_win.setLabel('bottom', 'Control variable', units='V')
+            self.gatemap_win.setLabel('bottom', gate, units='V')
         if hasattr(self, 'vslice_win'):
             self.vslice_win.setLabel('left', f"Magnetic Field ({b_name})", units='T')
         if hasattr(self, 'hslice_win'):
-            self.hslice_win.setLabel('left', 'Control variable', units='V')
+            self.hslice_win.setLabel('left', gate, units='V')
         if hasattr(self, 't2_heatmap_win'):
             self.t2_heatmap_win.setLabel('left', f"Magnetic Field ({b_name})", units='T')
-            self.t2_heatmap_win.setLabel('bottom', 'Control variable', units='V')
+            self.t2_heatmap_win.setLabel('bottom', gate, units='V')
         if hasattr(self, 't2_hslice_win'):
-            self.t2_hslice_win.setLabel('bottom', 'Control variable', units='V')
+            self.t2_hslice_win.setLabel('bottom', gate, units='V')
         if hasattr(self, 't2_vslice_win'):
             self.t2_vslice_win.setLabel('bottom', f"Magnetic Field ({b_name})", units='T')
         if hasattr(self, 't3_heatmap_win'):
             self.t3_heatmap_win.setLabel('left', f"Magnetic Field ({b_name})", units='T')
-            self.t3_heatmap_win.setLabel('bottom', 'Control variable', units='V')
+            self.t3_heatmap_win.setLabel('bottom', gate, units='V')
         if hasattr(self, 't3_hslice_win'):
-            self.t3_hslice_win.setLabel('bottom', 'Control variable', units='V')
+            self.t3_hslice_win.setLabel('bottom', gate, units='V')
         if hasattr(self, 't3_vslice_win'):
             self.t3_vslice_win.setLabel('bottom', f"Magnetic Field ({b_name})", units='T')
 
@@ -1460,8 +1574,11 @@ class BVSweepWindow(QtWidgets.QMainWindow):
 
         shape = (b_n, v_n)
         try:
-            v1, v2 = control_to_gate_voltages(
-                self.v_coords, self.control_coeff_ch1.value(), self.control_coeff_ch2.value())
+            # A channel neither variable uses shows its last known voltage (NaN when none is known).
+            v1, v2 = self.gate_voltages(self.v_coords, unknown=np.nan)
+            problem = self.hold_panel.problem()
+            if problem:
+                raise ValueError(problem)
             self.v1_grid = np.broadcast_to(v1, shape).copy()
             self.v2_grid = np.broadcast_to(v2, shape).copy()
             validate_gate_targets(self.v1_grid, self.v2_grid)
@@ -2200,8 +2317,8 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         self.v_start.setEnabled(enabled)
         self.v_end.setEnabled(enabled)
         self.v_pts.setEnabled(enabled)
-        self.control_coeff_ch1.setEnabled(enabled)
-        self.control_coeff_ch2.setEnabled(enabled)
+        self.sweep_variable_combo.setEnabled(enabled)
+        self.hold_panel.set_editable(enabled)
         self.variable_order.setEnabled(enabled)
         self.serpentine.setEnabled(enabled)
         self.settling_box.setEnabled(enabled)
@@ -2224,18 +2341,38 @@ class BVSweepWindow(QtWidgets.QMainWindow):
 
         if self.is_running: return
 
-        # Reject undefined or out-of-range gate paths before contacting devices.
+        # Reject undefined or out-of-range gate paths before contacting devices: the SMU's
+        # range and the Measurement setup's channel limits (with the other outputs where they are).
         try:
             values = np.linspace(self.v_start.value(), self.v_end.value(), self.v_pts.value())
-            validate_gate_targets(*control_to_gate_voltages(
-                values, self.control_coeff_ch1.value(), self.control_coeff_ch2.value()))
+            problem = self.hold_panel.problem()
+            if problem:
+                raise ValueError(problem)
+            # The outputs the variables drive are the gates V1 and V2; a gate they do not use stays
+            # where it is now.
+            slots, driven = control_outputs(measurement_setup.variables(), self.sweep_variable_combo.name(),
+                                            self.hold_panel.holds())
+            present = cl.known_setpoints(tuple(slots.values()), read=True)
+            v1_targets, v2_targets = self.gate_voltages(values, present=present)
+            validate_gate_targets(v1_targets, v2_targets)
+            validate_gate_output_targets(v1_targets, v2_targets, slots)
+            self.run_channel_limits = measurement_setup.limits()
+            self.run_fixed_setpoints = cl.known_setpoints(read=True)
+            self.run_channel_limits.check({slots[axis]: targets for axis, targets in ((1, v1_targets), (2, v2_targets))
+                                           if slots[axis] in driven}, fixed=self.run_fixed_setpoints)
+            measurement_setup.require_confirmed(driven)
+            if any(is_dac_output(output) for output in driven):
+                find_dac(self.station)
             self.update_coordinates_from_ui()
-        except ValueError as error:
-            QtWidgets.QMessageBox.warning(self, 'Invalid control variable sweep', str(error))
+        except (ValueError, RuntimeError) as error:
+            self.refuse_begin('Invalid gate sweep', str(error))
             return
+        self.measurement_setup_snapshot = measurement_setup.snapshot()
+        self.measurement_present = present
+        self.measurement_slots = dict(slots)
         self.measurement_control = {
-            'control_coeff_ch1': self.control_coeff_ch1.value(),
-            'control_coeff_ch2': self.control_coeff_ch2.value(),
+            'sweep_variable': self.sweep_variable_combo.name(),
+            'held': self.hold_panel.queue_value(),
             'v_coords': self.v_coords.copy(), 'b_coords': self.b_coords.copy(),
             'v1_grid': self.v1_grid.copy(), 'v2_grid': self.v2_grid.copy(),
         }
@@ -2325,6 +2462,7 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         self.reset_plot_scaling(reset_spectrum=True)
         self.set_inputs_enabled(False)
         self.is_running = True
+        self.open_queue_run()
         self.is_paused = False
 
         self.btn_begin.setEnabled(False)
@@ -2355,43 +2493,10 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         except Exception:
             curr_b = self.b_start.value()
 
-        # 2. SMU initial voltages
-        try:
-            smu = getattr(self.station, "smu", None)
-            prev_v1 = 0.0
-            prev_v2 = 0.0
-            if smu is not None and not smu.simulated:
-                max_retries = 3
-                for attempt in range(1, max_retries + 1):
-                    try:
-                        prev_v1 = smu.ch1.volt()
-                        break
-                    except Exception as ex:
-                        if attempt == max_retries:
-                            raise ex
-                        try:
-                            smu.visa_handle.clear()
-                        except Exception:
-                            pass
-                        time.sleep(0.1)
-                for attempt in range(1, max_retries + 1):
-                    try:
-                        prev_v2 = smu.ch2.volt()
-                        break
-                    except Exception as ex:
-                        if attempt == max_retries:
-                            raise ex
-                        try:
-                            smu.visa_handle.clear()
-                        except Exception:
-                            pass
-                        time.sleep(0.1)
-        except Exception:
-            prev_v1 = 0.0
-            prev_v2 = 0.0
+        # 2. The gates' voltages now, as Begin read them (Keysight channels or DAC outputs).
+        prev_v1, prev_v2 = (float(self.measurement_present.get(self.measurement_slots[axis], 0.0)) for axis in (1, 2))
 
-        ch1_coefficient = self.control_coeff_ch1.value()
-        ch2_coefficient = self.control_coeff_ch2.value()
+        v1_targets, v2_targets = self.gate_voltages(v_arr, present=self.measurement_present)
 
         # Generate sequence of points
         v_points = []
@@ -2416,8 +2521,8 @@ class BVSweepWindow(QtWidgets.QMainWindow):
                 voltage = val_inner if is_b_outer else val_outer
                 b_val = val_outer if is_b_outer else val_inner
                 
-                v1_target, v2_target = control_to_gate_voltages(voltage, ch1_coefficient, ch2_coefficient)
-                v_points.append((v1_target, v2_target))
+                index = idx_inner if is_b_outer else idx_outer
+                v_points.append((float(v1_targets[index]), float(v2_targets[index])))
                 b_points.append(b_val)
 
         if self.end_ramp_zero.isChecked():
@@ -2463,8 +2568,13 @@ class BVSweepWindow(QtWidgets.QMainWindow):
 
         # Construct params dictionary
         params = {
-            'control_coeff_ch1': ch1_coefficient,
-            'control_coeff_ch2': ch2_coefficient,
+            # The setup's variables at Begin, what is swept and held, and where CH1 and CH2 are.
+            'variables': measurement_setup.variables(),
+            'sweep_variable': self.sweep_variable_combo.name(),
+            'held': self.hold_panel.holds(),
+            'present': dict(self.measurement_present),
+            # Each output's ramp rate, from the Measurement setup.
+            'ramp_rates': measurement_setup.ramp_rates(),
             'v_start': self.v_start.value(),
             'v_end': self.v_end.value(),
             'v_pts': self.v_pts.value(),
@@ -2481,6 +2591,8 @@ class BVSweepWindow(QtWidgets.QMainWindow):
             'end_ramp_ground': self.end_ramp_ground.isChecked(),
             'num_pixels': num_pixels,
             'wl_axis': wavelengths,
+            'channel_limits': self.run_channel_limits,
+            'fixed_setpoints': self.run_fixed_setpoints,
         }
 
         params["num_spectra"] = self.data_raw_spectra.shape[2]
@@ -2666,6 +2778,7 @@ class BVSweepWindow(QtWidgets.QMainWindow):
             self.progress_bar.setValue(0)
             self.lbl_expected_end.setText("Expected End: --:--:--")
             self.was_aborted = False
+            self.report_run_end("stopped", "Stopped with Reset.")
             return
 
         if getattr(self, "had_error", False):
@@ -2682,7 +2795,8 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         self.set_inputs_enabled(True)
         self.lbl_status.setText("Status: Sweep Finished (Ready to Save)")
         self.station.live_status_paused = False
-        QtWidgets.QMessageBox.information(self, "Sweep Complete", "Magnetic Field vs Voltage sweep finished successfully!")
+        self.tell_user("information", "Sweep Complete", "Magnetic Field vs Voltage sweep finished successfully!")
+        self.report_run_end("finished")
 
     def on_sweep_error(self, err):
         if getattr(self, "was_aborted", False):
@@ -2703,7 +2817,8 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         self.set_inputs_enabled(True)
         self.lbl_status.setText("Status: Error occurred")
         self.station.live_status_paused = False
-        QtWidgets.QMessageBox.critical(self, "Sweep Error", f"Measurement aborted due to error:\n{err}")
+        self.tell_user("critical", "Sweep Error", f"Measurement aborted due to error:\n{err}")
+        self.report_run_end("error", str(err))
 
     def prompt_save_on_interrupt(self):
         if not np.any(self.data_measured_mask):
@@ -2786,10 +2901,24 @@ class BVSweepWindow(QtWidgets.QMainWindow):
                         ref_grp.create_dataset("raw_intensities", data=ref_raw)
 
                 # Metadata
-                f.attrs['control_variable_definition'] = 'Control = a*CH1 + b*CH2'
-                f.attrs['control_coeff_ch1'] = control.get('control_coeff_ch1', self.control_coeff_ch1.value())
-                f.attrs['control_coeff_ch2'] = control.get('control_coeff_ch2', self.control_coeff_ch2.value())
-                f.attrs['control_gate_mapping'] = 'CH1=a*Control/(a*a+b*b); CH2=b*Control/(a*a+b*b)'
+                # What v_coords is: a sweep variable of the Measurement setup (or CH1, CH2), with the
+                # variables held at their values. Until 27 Nov 2026: Control = a*CH1 + b*CH2.
+                variables = (getattr(self, 'measurement_setup_snapshot', None) or measurement_setup.snapshot()).variables
+                name = control.get('sweep_variable', self.sweep_variable_combo.name())
+                held = control.get('held', self.hold_panel.queue_value())
+                f.attrs['control_variable'] = name
+                # The outputs that drove the gates V1 and V2 (v1_grid, measured_v1, current_ch1 ...).
+                slots = getattr(self, 'measurement_slots', None) or {1: 'smu:1', 2: 'smu:2'}
+                for axis in (1, 2):
+                    f.attrs[f'gate_output_ch{axis}'] = slots[axis]
+                    f.attrs[f'gate_output_ch{axis}_label'] = gate_output_label(slots[axis])
+                    if is_dac_output(slots[axis]):
+                        f.attrs[f'current_ch{axis}_note'] = 'Not measured: the uVoltDAQ has no current readback (NaN).'
+                        f.attrs[f'measured_volt_ch{axis}_note'] = 'uVoltDAQ DAC setpoint readback, not a measured voltage.'
+                f.attrs['control_variable_definition'] = gate_definition(variables, name)
+                f.attrs['held_variables_json'] = json.dumps(held)
+                f.attrs['held_variables_definition'] = '; '.join(
+                    f"{gate_definition(variables, held_name)} held at {value:g}" for held_name, value in held)
                 # Store full value_storage JSON as a dataset for full state recovery
                 try:
                     storage_path = os.path.join(parent_dir, "value_storage")
@@ -2819,6 +2948,11 @@ class BVSweepWindow(QtWidgets.QMainWindow):
                 f.attrs["measurement_started_at"] = measurement_start_text(
                     getattr(self, "measurement_started_at", None)
                 )
+                # The sample name and every channel limit of the run (Measurement setup), and
+                # for a queued run its record, entry number and note (docs/MEASUREMENT_QUEUE.md).
+                setup = getattr(self, "measurement_setup_snapshot", None) or measurement_setup.snapshot()
+                for key, value in {**setup.file_attributes(), **self.queue_attributes()}.items():
+                    f.attrs[key] = value
 
                 # Duplicate value_storage handling removed; full value_storage already stored as attribute above.
                 self.lbl_status.setText(f"Status: Saved {os.path.basename(filename)}")
@@ -2849,6 +2983,7 @@ class BVSweepWindow(QtWidgets.QMainWindow):
         try:
             self.save_sweep_data(file_path=file_path)
             self._autosaved_this_run = True
+            self.last_autosave_path = file_path
         except Exception as e:
             print(f"Auto-save trigger failed: {e}")
 

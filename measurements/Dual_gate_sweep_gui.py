@@ -30,8 +30,8 @@ from station_setup import initialize_station, simulated_devices
 from gate_safety import (DEFAULT_GATE_RAMP_RATE_V_PER_S, GATE_CURRENT_COMPLIANCE_A, GATE_MAX_ABS_VOLTAGE_V,
                          GATE_MAX_RAMP_STEP_V, GateRampCancelled, validate_gate_targets,
                          validate_gate_voltage, validate_current_compliance)
-from dgs_gate_outputs import (DEFAULT_GATE_OUTPUTS, find_dac, gate_output_label, gate_output_options,
-                              is_dac_output, normalize_gate_outputs, require_gate_outputs_ready,
+from dgs_gate_outputs import (DEFAULT_GATE_OUTPUTS, find_dac, gate_axes_matrix, gate_output_label,
+                              gate_output_options, is_dac_output, normalize_gate_outputs, require_gate_outputs_ready,
                               resolve_gate_channel, uses_keysight, validate_gate_output_targets)
 from drivers.qpg_uvoltdaq import DAC_RANGE_V
 from gui_safety import install_parameter_wheel_guard
@@ -41,7 +41,12 @@ from measurement_acquisition import acquire_sweep_spectrum
 from sweep_timing import (MIN_POINTS_TO_STORE, PHASE_FIELDS, STORAGE_KEY, TIMING_FIELDS, SweepEstimate,
                           default_point_overhead, expected_end_text, stored_point_overhead, summary_text,
                           timing_summary)
-from gate_safety import DEFAULT_GATE_LIMITS_V, check_gate_limits, validate_gate_limits
+import channel_limits as cl
+import measurement_setup
+# transform_c_to_v lives with the sweep plan; other modules still import it from here.
+from gate_sweep_plan import plan_sweep, sweep_limits, transform_c_to_v
+from measurements.setup_window import LimitsLine
+from measurements.variable_widgets import VariableCombo
 
 # Setup pyqtgraph themes (Light Theme)
 pg.setConfigOption('background', '#ffffff')
@@ -186,34 +191,6 @@ class ScientificDoubleSpinBox(_OriginalQDoubleSpinBox):
 QtWidgets.QDoubleSpinBox = ScientificDoubleSpinBox
 
 
-def transform_c_to_v(vg1, vg2, a, b, c, d):
-    """
-    Convert virtual gate coordinates (vg1, vg2) to physical channel voltages (ch1, ch2).
-
-    The matrix M is defined by the user as:
-      VG1 = a * ch1 + b * ch2
-      VG2 = c * ch1 + d * ch2
-
-    To sweep at a given (vg1, vg2) we need the inverse:
-      ch1 = ( d * vg1 - b * vg2) / det
-      ch2 = (-c * vg1 + a * vg2) / det
-    where det = a*d - b*c.
-
-    Raises ValueError if the matrix is singular (det ≈ 0).
-    """
-    if not np.isfinite([a, b, c, d]).all():
-        raise ValueError('Gate transformation coefficients must be finite.')
-    det = a * d - b * c
-    if abs(det) < 1e-9:
-        raise ValueError(
-            f"Gate transformation matrix is singular (det={det:.2e}). "
-            "Adjust coefficients so that a·d − b·c ≠ 0."
-        )
-    ch1 = ( d * vg1 - b * vg2) / det
-    ch2 = (-c * vg1 + a * vg2) / det
-    return ch1, ch2
-
-
 def finite_plot_levels(values):
     """Missing saved-data pixels must not produce NaN axes or colour limits."""
     array = np.asarray(values)
@@ -234,18 +211,14 @@ def format_gate_current(curr):
 
 
 def validate_dgs_parameters(params):
-    """Linear transform extrema occur at corners; preflight before any motion.
+    """The sweep's plan: which grid points it measures and in what order (gate_sweep_plan).
 
-    Gates driven by a uVoltDAQ output must also stay within the DAC range, and
-    every gate within its user window (params['gate_limits'], {1: (lowest, highest), 2: ...}).
+    Runs before any motion. Points where a channel would leave its limits (the Measurement
+    setup's channel limits in params['channel_limits'] for the outputs driving the gates,
+    within the instruments' ranges) are skipped, and only a sweep with no point within the
+    limits is refused. Until 26 Nov 2026 any such point refused the whole sweep.
     """
-    x = [params['c1_start'], params['c1_end'] if params['c1_pts'] > 1 else params['c1_start']]
-    y = [params['c2_start'], params['c2_end'] if params['c2_pts'] > 1 else params['c2_start']]
-    xx, yy = np.meshgrid(x, y)
-    v1, v2 = transform_c_to_v(xx, yy, *(params[k] for k in ('a', 'b', 'c', 'd')))
-    validate_gate_targets(v1, v2)
-    validate_gate_output_targets(v1, v2, normalize_gate_outputs(params.get('gate_outputs')))
-    check_gate_limits(v1, v2, params.get('gate_limits'))
+    return plan_sweep(params)
 
 
 def require_voltage_source_modes(smu):
@@ -515,7 +488,7 @@ class SweepWorker(QtCore.QThread):
 
     def _do_run(self):
         try:
-            validate_dgs_parameters(self.params)
+            plan = validate_dgs_parameters(self.params)
             outputs = normalize_gate_outputs(self.params.get('gate_outputs'))
             if outputs == DEFAULT_GATE_OUTPUTS:
                 smu = self.station.smu
@@ -576,11 +549,10 @@ class SweepWorker(QtCore.QThread):
             except Exception as e:
                 print(f"SweepWorker: Error setting remote num_frames: {e}")
 
-            # Generate sweep coordinate arrays (always full 2D grid)
-            c1_arr = np.linspace(c1_start, c1_end, c1_pts) if c1_pts > 1 else np.array([c1_start])
-            c2_arr = np.linspace(c2_start, c2_end, c2_pts) if c2_pts > 1 else np.array([c2_start])
+            # The full grid; only the plan's points (within the channel limits) are measured.
+            c1_arr, c2_arr = plan.c1, plan.c2
 
-            total_points = len(c1_arr) * len(c2_arr)
+            total_points = plan.points
             point_count = 0
             # A point's time runs from the end of the previous point (the first: from here).
             point_started, paused_before = perf_counter(), self.paused_total()
@@ -594,13 +566,14 @@ class SweepWorker(QtCore.QThread):
                 outer_arr = c1_arr
                 inner_arr = c2_arr
                 is_c2_outer = False
+            # Each row of the plan with its inner indices, in sweep order (serpentine included).
+            rows = {}
+            for i, j in plan.order:
+                outer, inner = (j, i) if is_c2_outer else (i, j)
+                rows.setdefault(outer, []).append(inner)
 
-            for idx_outer, val_outer in enumerate(outer_arr):
-                # Handle serpentine sweeping direction
-                if serpentine and (idx_outer % 2 == 1):
-                    inner_indices = list(range(len(inner_arr) - 1, -1, -1))
-                else:
-                    inner_indices = list(range(len(inner_arr)))
+            for idx_outer, inner_indices in rows.items():
+                val_outer = outer_arr[idx_outer]
 
                 for idx_inner in inner_indices:
                     # Thread pause / stop safety check
@@ -622,27 +595,27 @@ class SweepWorker(QtCore.QThread):
                         i = idx_outer
                         j = idx_inner
 
-                    # 1. Transform to physical voltages; each must be within its gate limit
-                    #    (all corners were checked before the first write; this is a second check).
+                    # 1. Transform to physical voltages; each must be within the channel limits
+                    #    (the plan holds only such points; this is a second check).
                     v1, v2 = transform_c_to_v(c1, c2, a, b, c, d)
-                    check_gate_limits(v1, v2, self.params.get('gate_limits'))
+                    sweep_limits(self.params).check(self.gate_targets(v1, v2), fixed=self.fixed_setpoints())
 
-                    # 2. Ramp physical voltages (blocking hardware set call, with interrupt retry loop)
+                    # 2. Ramp physical voltages (blocking hardware set call, with interrupt retry loop):
+                    #    V1, then V2, unless a difference limit between them needs another order.
                     self.voltage_updated.emit(c1, c2, v1, v2)
                     while True:
                         if not self.check_pause_and_stop():
                             return
-                        
+
                         generation = self.prepare_gate_ramp()
                         if generation is None:
                             return
                         try:
-                            with self.timed(timing, 'ramp_v1_s'):
-                                self.gate(1).set_r.volt(v1)
-                            if not self.check_pause_and_stop():
-                                return
-                            with self.timed(timing, 'ramp_v2_s'):
-                                self.gate(2).set_r.volt(v2)
+                            for index, (axis, value) in enumerate(self.gate_moves(v1, v2)):
+                                if index and not self.check_pause_and_stop():
+                                    return
+                                with self.timed(timing, f'ramp_v{axis}_s'):
+                                    self.gate(axis).set_r.volt(value)
                         except GateRampCancelled:
                             # Resume retries this entire point, with a fresh ramp
                             # readback, before starting its full settling delay.
@@ -735,22 +708,58 @@ class SweepWorker(QtCore.QThread):
         except Exception as e:
             self.error_occurred.emit(str(e))
 
+    def gate_targets(self, v1, v2):
+        """{output: V} for gate voltages V1 and V2 (the outputs driving the gates)."""
+        outputs = normalize_gate_outputs(self.gate_outputs)
+        return {outputs[1]: v1, outputs[2]: v2}
+
+    def fixed_setpoints(self):
+        """The voltages of the other outputs, which this sweep leaves where they are."""
+        outputs = set(normalize_gate_outputs(self.gate_outputs).values())
+        return {output: value for output, value in (self.params.get('fixed_setpoints') or {}).items()
+                if output not in outputs}
+
+    def gate_moves(self, v1, v2):
+        """[(axis, V), ...] from where the gates are to (V1, V2): V1 and then V2, as always, unless
+        a difference limit between the two gates' outputs needs another order or small steps
+        to hold on the way (channel_limits.plan_moves)."""
+        limits = sweep_limits(self.params)
+        targets = self.gate_targets(v1, v2)
+        if not any(set(limit.outputs) <= set(targets) for limit in limits.differences):
+            return [(1, v1), (2, v2)]
+        outputs = normalize_gate_outputs(self.gate_outputs)
+        start = {outputs[axis]: float(self.gate(axis).volt()) for axis in (1, 2)}
+        axis_of = {outputs[1]: 1, outputs[2]: 2}
+        moves = cl.plan_moves(limits, start, targets, fixed=self.fixed_setpoints(),
+                              order=[outputs[1], outputs[2]])
+        return [(axis_of[output], value) for output, value in moves]
+
     def ramp_gates_to_zero(self):
         """Ramp both gates to 0 V together after a complete sweep.
 
         The channels advance in alternating steps of at most GATE_MAX_RAMP_STEP_V
         along a straight line to 0 V, at their configured ramp rates. Ramping one
         channel after the other could transiently raise the gate-to-gate voltage,
-        e.g. (5 V, 5 V) -> (0 V, 5 V). Stop holds the voltages reached; a pause
-        repeats the interrupted step after Resume. Returns False when stopped.
-        Works for Keysight and uVoltDAQ gates alike.
+        e.g. (5 V, 5 V) -> (0 V, 5 V). Within each step V1 moves first, unless a
+        difference limit between the gates needs V2 first. Stop holds the voltages
+        reached; a pause repeats the interrupted step after Resume. Returns False
+        when stopped. Works for Keysight and uVoltDAQ gates alike.
         """
         start = [validate_gate_voltage(float(self.gate(axis).volt()), axis) for axis in (1, 2)]
         steps = math.ceil(max(abs(value) for value in start) / GATE_MAX_RAMP_STEP_V - 1e-12)
         a, b, c, d = (self.params[key] for key in ('a', 'b', 'c', 'd'))
+        limits, outputs = sweep_limits(self.params), normalize_gate_outputs(self.gate_outputs)
+        previous = list(start)
         for index in range(1, steps + 1):
             targets = [0.0 if index == steps else value * (1 - index / steps) for value in start]
-            for axis, target in zip((1, 2), targets):
+            order = cl.order_writes(limits, dict(zip((outputs[1], outputs[2]), previous)),
+                                    dict(zip((outputs[1], outputs[2]), targets)), fixed=self.fixed_setpoints(),
+                                    order=[outputs[1], outputs[2]]) or []
+            axes = [1 if output == outputs[1] else 2 for output in order]
+            axes += [axis for axis in (1, 2) if axis not in axes]
+            previous = targets
+            for axis in axes:
+                target = targets[axis - 1]
                 channel = self.gate(axis)
                 while True:
                     if not self.check_pause_and_stop():
@@ -1271,6 +1280,9 @@ class MainWindow(QtWidgets.QMainWindow):
             print(f"Startup warning: could not sync SMU states ({e})")
         # A gate on a uVoltDAQ output has no Keysight output, mode or compliance.
         self.apply_gate_output_ui()
+
+        # The axes' matrix and gate outputs, as the Measurement setup defines the axis variables.
+        self.apply_axis_variables()
 
         self.view_control_popup = ViewControlPopup(self, has_grid=True)
 
@@ -2577,8 +2589,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "ramprate1": 0.1,
             "ramprate2": 0.1,
             "ramp_step": 0.05,
-            "c1_name": "Vc1",
-            "c2_name": "Vc2",
+            "c1_name": "CH1",  # the axes: outputs, or sweep variables of the setup
+            "c2_name": "CH2",
             "v1_compliance": GATE_CURRENT_COMPLIANCE_A,
             "v1_voltage_compliance": 10.0,
             "v2_compliance": GATE_CURRENT_COMPLIANCE_A,
@@ -2598,11 +2610,6 @@ class MainWindow(QtWidgets.QMainWindow):
             "ramp_to_zero": False,
             "gate_output_1": DEFAULT_GATE_OUTPUTS[1],
             "gate_output_2": DEFAULT_GATE_OUTPUTS[2],
-            # Allowed voltage window per gate (V) until the user sets one.
-            "v1_min": DEFAULT_GATE_LIMITS_V[0],
-            "v1_max": DEFAULT_GATE_LIMITS_V[1],
-            "v2_min": DEFAULT_GATE_LIMITS_V[0],
-            "v2_max": DEFAULT_GATE_LIMITS_V[1],
         }
         self.stored_settings = defaults.copy()
         if os.path.exists(storage_path):
@@ -2643,9 +2650,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 if "ramp_rate_2" in raw_data:
                     self.stored_settings.setdefault("ramprate2", raw_data["ramp_rate_2"])
                 if str(self.stored_settings.get("c1_name", "")).strip().lower() in ("c1", ""):
-                    self.stored_settings["c1_name"] = "Vc1"
+                    self.stored_settings["c1_name"] = "CH1"
                 if str(self.stored_settings.get("c2_name", "")).strip().lower() in ("c2", ""):
-                    self.stored_settings["c2_name"] = "Vc2"
+                    self.stored_settings["c2_name"] = "CH2"
             except Exception as e:
                 print(f"Error loading value_storage: {e}")
         self.gate_outputs = self.stored_gate_outputs()
@@ -2743,9 +2750,8 @@ class MainWindow(QtWidgets.QMainWindow):
             # Overhead per point measured in a sweep, for the next sweep's first estimate.
             if getattr(self, "measured_point_overhead_s", None) is not None:
                 current_data["dual_gate"][STORAGE_KEY] = round(self.measured_point_overhead_s, 4)
-            for axis, (lowest, highest) in self.gate_limits().items():
-                current_data["dual_gate"][f"v{axis}_min"] = lowest
-                current_data["dual_gate"][f"v{axis}_max"] = highest
+            # The gate windows (v1_min ... v2_max) are no longer saved here: since 26 Nov 2026 the
+            # channel limits are the Measurement setup's (measurement_setup.json).
 
             # Purge deprecated root-level keys and legacy c1/c2 compliance keys
             deprecated_keys = [
@@ -2787,6 +2793,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.c2_name_edit.blockSignals(True)
         self.c2_name_edit.setText(self.stored_settings.get("c2_name", "Vc2"))
         self.c2_name_edit.blockSignals(False)
+        for axis in (1, 2):
+            combo = getattr(self, f"c{axis}_axis_combo")
+            with QtCore.QSignalBlocker(combo):
+                combo.set_name(self.stored_settings.get(f"c{axis}_name", f"Vc{axis}"))
 
         self.ch1_ramp_rate.blockSignals(True)
         self.ch1_ramp_rate.setValue(self.stored_settings.get("ramprate1", 0.1))
@@ -2869,18 +2879,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ramp_zero_box.setChecked(self.stored_settings.get("ramp_to_zero", False))
         self.ramp_zero_box.blockSignals(False)
 
-        for axis, boxes in getattr(self, "gate_limit_boxes", {}).items():
-            for box, value in zip(boxes, self.stored_gate_limits(axis)):
-                box.blockSignals(True)
-                box.setValue(value)
-                box.blockSignals(False)
-
         self.update_step_calculations()
         self.update_variable_names()
         self.update_coordinates_from_ui()
         self.on_compliance_changed()
         self.set_gate_output_combos()
         self.apply_gate_output_ui()
+        self.on_channel_limits_changed()
+        self.apply_axis_variables()
 
     def create_scientific_validator(self, minimum, maximum, decimals):
         validator = QtGui.QDoubleValidator(minimum, maximum, decimals, self)
@@ -2923,6 +2929,8 @@ class MainWindow(QtWidgets.QMainWindow):
         scroll_area = QtWidgets.QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setFixedWidth(680)
+        # The controls fit this width and scroll down only, never sideways.
+        scroll_area.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll_area.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         left_widget = QtWidgets.QWidget()
         left_layout = QtWidgets.QVBoxLayout(left_widget)
@@ -3213,16 +3221,28 @@ class MainWindow(QtWidgets.QMainWindow):
         gate_layout = QtWidgets.QVBoxLayout(gate_box)
         gate_layout.setSpacing(10)
 
-        # Name fields
+        # The two axes: sweep variables of the Measurement setup, or outputs (sweep_variables.py).
+        # Only the setup defines them; the matrix below shows their coefficients, and V1 and V2
+        # are the two outputs they use.
         names_layout = QtWidgets.QGridLayout()
         names_layout.setSpacing(10)
-        names_layout.addWidget(QtWidgets.QLabel("Virtual Gate 1 name:"), 0, 0)
+        self.c1_axis_combo = VariableCombo(self.allowed_gate_outputs)
+        self.c2_axis_combo = VariableCombo(self.allowed_gate_outputs)
+        for row, (combo, name) in enumerate(((self.c1_axis_combo, c1_default_name),
+                                             (self.c2_axis_combo, c2_default_name))):
+            combo.set_name(name)
+            combo.setToolTip("A sweep variable of the Measurement setup, or an output. The two axes "
+                             "together use two outputs, which drive V1 and V2.")
+            names_layout.addWidget(QtWidgets.QLabel(f"Axis {row + 1}:"), row, 0)
+            names_layout.addWidget(combo, row, 1)
+        names_layout.setColumnStretch(2, 1)
+        # The axes' names, as the files and the Data plotter keep them; not edited here.
         self.c1_name_edit = QtWidgets.QLineEdit(c1_default_name)
-        names_layout.addWidget(self.c1_name_edit, 0, 1)
-        
-        names_layout.addWidget(QtWidgets.QLabel("Virtual Gate 2 name:"), 1, 0)
         self.c2_name_edit = QtWidgets.QLineEdit(c2_default_name)
-        names_layout.addWidget(self.c2_name_edit, 1, 1)
+        for column, edit in enumerate((self.c1_name_edit, self.c2_name_edit)):
+            edit.setReadOnly(True)
+            names_layout.addWidget(edit, 2, column)
+            edit.hide()
         gate_layout.addLayout(names_layout)
 
         # 2x2 grid for formulas
@@ -3280,36 +3300,21 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.v2_c2_label = QtWidgets.QLabel(f" * {c2_default_name}")
         matrix_grid.addWidget(self.v2_c2_label, 1, 4)
+        # The coefficients come from the Measurement setup's variables, and are set only there.
+        for box in (self.coeff_a, self.coeff_b, self.coeff_c, self.coeff_d):
+            box.setReadOnly(True)
+            box.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+            box.setToolTip("The axis variable's coefficient, from the Measurement setup (set it there).")
 
         gate_layout.addLayout(matrix_grid)
-        # Per-gate voltage windows: no sweep point (after the matrix) or setpoint goes outside them.
-        limits_grid = QtWidgets.QGridLayout()
-        limits_grid.setSpacing(6)
-        self.gate_limit_boxes = {}
-        for row, axis in enumerate((1, 2)):
-            limits_grid.addWidget(QtWidgets.QLabel(f"ch{axis} allowed from"), row, 0)
-            lowest, highest = self.stored_gate_limits(axis)
-            boxes = []
-            for side, low, high, value in (("lowest", -GATE_MAX_ABS_VOLTAGE_V, 0.0, lowest),
-                                           ("highest", 0.0, GATE_MAX_ABS_VOLTAGE_V, highest)):
-                box = QtWidgets.QDoubleSpinBox()
-                box.setRange(low, high)
-                box.setDecimals(3)
-                box.setSingleStep(0.1)
-                box.setKeyboardTracking(False)
-                box.setValue(value)
-                box.setToolTip(f"The {side} voltage channel {axis} may get, in volts. Both limits include 0 V. "
-                               f"A sweep whose matrix would take channel {axis} outside them does not start; "
-                               "a setpoint outside them is refused.")
-                box.editingFinished.connect(self.on_gate_limits_changed)
-                boxes.append(box)
-            limits_grid.addWidget(boxes[0], row, 1)
-            limits_grid.addWidget(QtWidgets.QLabel("to"), row, 2)
-            limits_grid.addWidget(boxes[1], row, 3)
-            limits_grid.addWidget(QtWidgets.QLabel("V"), row, 4)
-            self.gate_limit_boxes[axis] = tuple(boxes)
-        limits_grid.setColumnStretch(5, 1)
-        gate_layout.addLayout(limits_grid)
+        # The limits of the outputs driving the gates, from the Measurement setup (set only there):
+        # no sweep point (after the matrix) or setpoint goes outside them.
+        self.limits_line = LimitsLine(self.gate_output_keys)
+        self.limits_line.setVisible(not getattr(self, "plotter_mode", False))
+        from measurements.setup_window import hub as setup_hub
+        setup_hub().changed.connect(self.on_channel_limits_changed)
+        setup_hub().changed.connect(self.on_setup_variables_changed)
+        gate_layout.addWidget(self.limits_line)
         self.det_label = QtWidgets.QLabel()
         self.det_label.setWordWrap(True)
         gate_layout.addWidget(self.det_label)
@@ -3320,6 +3325,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.c2_name_edit.textChanged.connect(self.update_variable_names)
         self.c1_name_edit.editingFinished.connect(self.save_storage)
         self.c2_name_edit.editingFinished.connect(self.save_storage)
+        self.c1_axis_combo.currentTextChanged.connect(self.on_axis_variable_changed)
+        self.c2_axis_combo.currentTextChanged.connect(self.on_axis_variable_changed)
 
         # Connect coefficient updates to automatically recalculate coordinates
         self.coeff_a.editingFinished.connect(self.on_sweep_range_changed)
@@ -3451,6 +3458,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.status_lbl = QtWidgets.QLabel("Status: Idle")
         self.status_lbl.setStyleSheet("color: #0F172A; font-style: italic; font-weight: bold;")
+        # A long status (an error, the outputs driving the gates) wraps instead of widening the panel.
+        self.status_lbl.setWordWrap(True)
         meas_layout.addWidget(self.status_lbl)
 
         self.lbl_target_vc1 = QtWidgets.QLabel("V1 = --‑‑ V")
@@ -3872,10 +3881,12 @@ class MainWindow(QtWidgets.QMainWindow):
         combo.setToolTip(
             f"Instrument output driving V{axis}. A uVoltDAQ output (±{DAC_RANGE_V:g} V, lower noise) "
             "has no current readback, current compliance or output switch: its currents are saved "
-            "as NaN. Changing this never changes a voltage; wire the gate to the selected output.")
+            "as NaN. It follows the axis variables: the outputs they use drive V1 and V2.")
         with QtCore.QSignalBlocker(combo):
             combo.setCurrentIndex(combo.findData(self.gate_outputs[axis]))
         combo.currentIndexChanged.connect(lambda _index, a=axis: self.on_gate_output_changed(a))
+        # It shows the output the axis variables use; they are chosen in the Gate Variable box.
+        combo.setEnabled(False)
         layout.addWidget(combo, 0, 1)
         info = QtWidgets.QLabel()
         info.setWordWrap(True)
@@ -3904,33 +3915,48 @@ class MainWindow(QtWidgets.QMainWindow):
         return " SIMULATED: connect it in the Device Manager." if getattr(dac, "simulated", False) else ""
 
     def on_gate_output_changed(self, axis):
-        """Route V{axis} to another output. Never writes to an instrument."""
+        """Route V{axis} to the output its selector shows. The selectors only show the outputs
+        the axis variables use (apply_axis_variables). Never writes to an instrument."""
         combo = getattr(self, f"ch{axis}_output_combo")
         requested = dict(self.gate_outputs)
         requested[axis] = combo.currentData()
+        problem = self.route_gate_outputs(requested)
+        if problem:
+            QtWidgets.QMessageBox.warning(self, "Gate output", problem)
+
+    def route_gate_outputs(self, requested):
+        """Drive V1 and V2 from these outputs ({1: key, 2: key}): '' when done, otherwise why
+        not. Never writes to an instrument."""
         ramp = self.ramp_worker
         dashboard = getattr(self, "dashboard", None)
         try:
-            if not self.allow_dac_gate_outputs:
+            requested = normalize_gate_outputs(requested)
+            if not self.allow_dac_gate_outputs and requested != DEFAULT_GATE_OUTPUTS:
                 raise ValueError("This panel drives both gates with the Keysight.")
             if (self.plotter_mode or self.is_running or (ramp is not None and ramp.isRunning())
                     or (dashboard is not None and dashboard.measurement_active())):
                 raise ValueError("Finish the active measurement or ramp before changing a gate output.")
-            requested = normalize_gate_outputs(requested)
-            if is_dac_output(requested[axis]):
+            if any(is_dac_output(key) for key in requested.values()):
                 find_dac(self.station)
         except Exception as exc:
             self.set_gate_output_combos()
-            QtWidgets.QMessageBox.warning(self, "Gate output", str(exc))
-            return
+            return str(exc)
+        changed = [axis for axis in (1, 2) if requested[axis] != self.gate_outputs[axis]]
         self.gate_outputs = requested
-        if not is_dac_output(requested[axis]):
-            self.sync_keysight_channel(axis)
+        for axis in changed:
+            if not is_dac_output(requested[axis]):
+                self.sync_keysight_channel(axis)
+        self.set_gate_output_combos()
         self.apply_gate_output_ui()
-        self.show_gate_setpoint(axis)
+        for axis in changed:
+            self.show_gate_setpoint(axis)
+        # The gates now have the limits of their new outputs.
+        self.on_channel_limits_changed()
         self.save_storage()
-        self.status_lbl.setText(f"Status: V{axis} is driven by {gate_output_label(requested[axis])}. "
-                                "No voltage was changed.")
+        if changed:
+            self.status_lbl.setText("Status: " + "; ".join(f"V{axis} is driven by {gate_output_label(requested[axis])}"
+                                                            for axis in changed) + ". No voltage was changed.")
+        return ""
 
     def sync_keysight_channel(self, axis):
         """Show a Keysight channel's actual output state and source mode (read only)."""
@@ -4117,50 +4143,105 @@ class MainWindow(QtWidgets.QMainWindow):
             self.reset_plot_scaling(reset_spectrum=False)
             self.save_storage()
 
-    def stored_gate_limits(self, axis):
-        """The saved (lowest, highest) voltage for a gate. A missing or unusable side gets
-        the default on that side (DEFAULT_GATE_LIMITS_V, -1 V to +1 V)."""
-        window = []
-        for key, default in ((f"v{axis}_min", DEFAULT_GATE_LIMITS_V[0]), (f"v{axis}_max", DEFAULT_GATE_LIMITS_V[1])):
-            try:
-                value = float(self.stored_settings.get(key, default))
-                validate_gate_limits(*((value, 0.0) if default < 0 else (0.0, value)), axis)
-            except (TypeError, ValueError):
-                value = float(default)
-            window.append(value)
-        return tuple(window)
+    def gate_output_keys(self):
+        """The outputs driving V1 and V2, e.g. ('smu:1', 'smu:2') or ('dac:0', 'dac:1')."""
+        outputs = normalize_gate_outputs(getattr(self, 'gate_outputs', None) or DEFAULT_GATE_OUTPUTS)
+        return outputs[1], outputs[2]
+
+    def allowed_gate_outputs(self):
+        """The outputs the axes may use: any (Dual-Gate), Keysight CH1 and CH2 (Position DGS)."""
+        return cl.OUTPUTS if self.allow_dac_gate_outputs else ("smu:1", "smu:2")
+
+    def axis_names(self):
+        return self.c1_axis_combo.name(), self.c2_axis_combo.name()
+
+    def on_axis_variable_changed(self, *args):
+        self.apply_axis_variables()
+
+    def on_setup_variables_changed(self):
+        """The Measurement setup changed: its variables may mean something else now."""
+        if not self.is_running:
+            self.apply_axis_variables()
+
+    def apply_axis_variables(self, *args):
+        """Show the axis variables' coefficients and drive V1 and V2 from the outputs they use,
+        as the Measurement setup defines them. Writes no voltage. A problem disables Begin."""
+        if getattr(self, "plotter_mode", False) or not hasattr(self, "c1_axis_combo"):
+            return
+        names = self.axis_names()
+        try:
+            outputs, matrix = gate_axes_matrix(measurement_setup.variables(), names,
+                                               keysight_only=not self.allow_dac_gate_outputs)
+            problem = ""
+        except ValueError as exc:
+            outputs, matrix, problem = None, None, str(exc)
+        if outputs is not None and outputs != normalize_gate_outputs(self.gate_outputs):
+            problem = self.route_gate_outputs(outputs)
+            if problem:
+                matrix = None  # the outputs stay as they were, so their matrix does too
+        self.axis_problem = problem
+        for edit, name in ((self.c1_name_edit, names[0]), (self.c2_name_edit, names[1])):
+            with QtCore.QSignalBlocker(edit):
+                edit.setText(name)
+        if matrix is not None:
+            for box, value in zip((self.coeff_a, self.coeff_b, self.coeff_c, self.coeff_d), matrix):
+                with QtCore.QSignalBlocker(box):
+                    box.setValue(value)
+        self.update_variable_names()
 
     def gate_limits(self):
-        """{1: (lowest, highest), 2: (...)} in volts: no sweep point or setpoint goes outside them."""
-        return {axis: (float(low.value()), float(high.value()))
-                for axis, (low, high) in (getattr(self, "gate_limit_boxes", None) or {}).items()}
+        """{1: (lowest, highest), 2: (...)} in volts: the Measurement setup's limits for the
+        outputs driving V1 and V2 (difference limits: measurement_setup.limits())."""
+        limits = measurement_setup.limits()
+        return {axis: limits.window(output) for axis, output in zip((1, 2), self.gate_output_keys())}
 
-    def on_gate_limits_changed(self):
+    def on_channel_limits_changed(self):
+        """The Measurement setup changed: show the new limits and what they leave of the sweep."""
         if getattr(self, "plotter_mode", False):
             return
-        for axis, (lowest, highest) in self.gate_limits().items():
-            self.stored_settings[f"v{axis}_min"] = lowest
-            self.stored_settings[f"v{axis}_max"] = highest
+        if hasattr(self, "limits_line"):
+            self.limits_line.refresh()
         self.update_det_label()
-        self.save_storage()
 
     def check_setpoint_limit(self, axis, value, what="setpoint"):
-        """Show why a voltage outside the gate's window is refused; True when it is inside."""
+        """Show why a voltage outside the channel limits is refused (also a difference limit with
+        the other output's voltage now); True when it is inside."""
+        output = self.gate_output_keys()[axis - 1]
         try:
-            check_gate_limits(value if axis == 1 else (), value if axis == 2 else (), self.gate_limits())
+            fixed = {key: volts for key, volts in cl.known_setpoints(read=True).items() if key != output}
+            measurement_setup.limits().check({output: value}, fixed=fixed)
             return True
         except ValueError as exc:
             QtWidgets.QMessageBox.warning(self, "Gate limit", f"The {what} is refused. {exc}")
             return False
 
+    def sweep_plan_params(self, read_setpoints=False):
+        """The fields gate_sweep_plan needs, as begin_sweep passes them to the sweep. The other
+        outputs' voltages are the last known ones; read_setpoints=True (Begin) reads them."""
+        mode, serpentine = getattr(self, 'sweep_mode_combo', None), getattr(self, 'serpentine_box', None)
+        return {
+            'a': self.coeff_a.value(), 'b': self.coeff_b.value(),
+            'c': self.coeff_c.value(), 'd': self.coeff_d.value(),
+            'c1_start': self.c1_start.value(), 'c1_end': self.c1_end.value(), 'c1_pts': self.c1_pts.value(),
+            'c2_start': self.c2_start.value(), 'c2_end': self.c2_end.value(), 'c2_pts': self.c2_pts.value(),
+            'sweep_mode': mode.currentText() if mode is not None else "Hold C2, sweep C1",
+            'serpentine': bool(serpentine is not None and serpentine.isChecked()),
+            'gate_outputs': dict(getattr(self, 'gate_outputs', None) or DEFAULT_GATE_OUTPUTS),
+            # The Measurement setup's limits, and where the other outputs are (difference limits).
+            'channel_limits': measurement_setup.limits(),
+            'fixed_setpoints': cl.known_setpoints(read=read_setpoints),
+        }
+
     def update_det_label(self):
-        """Show the matrix determinant and the voltage range each gate will cover, and
-        disable Begin when the matrix is singular or a gate would exceed its limit."""
+        """Show the matrix determinant, the voltage range each gate covers and, when part of
+        the grid is beyond a channel limit, how many points are measured. Begin is disabled
+        when the matrix is singular or no point is within the limits."""
         a = self.coeff_a.value()
         b = self.coeff_b.value()
         c = self.coeff_c.value()
         d = self.coeff_d.value()
         det = a * d - b * c
+        partial = False
         try:
             transform_c_to_v(0, 0, a, b, c, d)
             valid = True
@@ -4168,19 +4249,28 @@ class MainWindow(QtWidgets.QMainWindow):
         except ValueError as error:
             valid = False
             text = f"Sweep disabled: {error}"
-        grids = (getattr(self, 'v1_grid', None), getattr(self, 'v2_grid', None))
-        if (valid and not getattr(self, 'plotter_mode', False)
-                and all(grid is not None and np.size(grid) and np.isfinite(grid).all() for grid in grids)):
+        problem = '' if getattr(self, 'plotter_mode', False) else getattr(self, 'axis_problem', '')
+        if problem:
+            valid = False
+            text = f"Sweep disabled: {problem}"
+        fields = ('c1_start', 'c1_end', 'c1_pts', 'c2_start', 'c2_end', 'c2_pts')
+        if valid and not getattr(self, 'plotter_mode', False) and all(hasattr(self, name) for name in fields):
             try:
-                check_gate_limits(grids[0], grids[1], self.gate_limits())
-                text += " · " + ", ".join(f"ch{axis}: {np.min(grid):+.3f} to {np.max(grid):+.3f} V"
-                                          for axis, grid in zip((1, 2), grids))
+                plan = plan_sweep(self.sweep_plan_params())
             except ValueError as error:
                 valid = False
                 text = f"Sweep disabled: {error}"
+            else:
+                measured = ((1, plan.v1[plan.in_limits]), (2, plan.v2[plan.in_limits]))
+                text += " · " + ", ".join(f"ch{axis}: {values.min():+.3f} to {values.max():+.3f} V"
+                                          for axis, values in measured)
+                if plan.skipped:
+                    partial = True
+                    text += (f" · {plan.points} of {plan.in_limits.size} points within the limits; "
+                             f"{plan.skipped} skipped")
         if hasattr(self, 'det_label'):
             self.det_label.setText(text)
-            color = '#16a34a' if valid else '#dc2626'
+            color = '#b45309' if valid and partial else '#16a34a' if valid else '#dc2626'
             self.det_label.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 11px;")
         can_begin = valid and not getattr(self, 'plotter_mode', False)
         ramp = getattr(self, 'ramp_worker', None)
@@ -4200,10 +4290,12 @@ class MainWindow(QtWidgets.QMainWindow):
         # Update formula row labels (channel names are fixed; VG names update the row prefix)
         self.v1_formula_label.setText(f"{c1_name} =")
         self.v2_formula_label.setText(f"{c2_name} =")
-        self.v1_c1_label.setText(" * ch1  + ")
-        self.v1_c2_label.setText(" * ch2")
-        self.v2_c1_label.setText(" * ch1  + ")
-        self.v2_c2_label.setText(" * ch2")
+        outputs = normalize_gate_outputs(getattr(self, 'gate_outputs', None) or DEFAULT_GATE_OUTPUTS)
+        first, second = cl.SHORT_NAMES[outputs[1]], cl.SHORT_NAMES[outputs[2]]
+        self.v1_c1_label.setText(f" × {first}  + ")
+        self.v1_c2_label.setText(f" × {second}")
+        self.v2_c1_label.setText(f" × {first}  + ")
+        self.v2_c2_label.setText(f" × {second}")
         self.update_det_label()
 
         # Format axes label strings
@@ -4571,7 +4663,12 @@ class MainWindow(QtWidgets.QMainWindow):
         for axis in (1, 2):
             combo = getattr(self, f'ch{axis}_output_combo', None)
             if combo is not None:
-                combo.setEnabled(enabled)
+                # It shows the output the axis variables use; they are chosen above.
+                combo.setEnabled(False)
+                combo.setToolTip("Follows the axis variables, which the Measurement setup defines.")
+            axis_combo = getattr(self, f'c{axis}_axis_combo', None)
+            if axis_combo is not None:
+                axis_combo.setEnabled(enabled)
         self.ch1_out_btn.setEnabled(enabled and not self.gate_is_dac(1))
         self.ch2_out_btn.setEnabled(enabled and not self.gate_is_dac(2))
         self.ch1_setpoint.setEnabled(enabled)
@@ -4590,9 +4687,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.coeff_b.setEnabled(enabled)
         self.coeff_c.setEnabled(enabled)
         self.coeff_d.setEnabled(enabled)
-        for boxes in getattr(self, "gate_limit_boxes", {}).values():
-            for box in boxes:
-                box.setEnabled(enabled)
+        if hasattr(self, "limits_line"):
+            self.limits_line.button.setEnabled(enabled)
 
         # Control Variables
         self.c1_start.setEnabled(enabled)
@@ -4632,14 +4728,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.begin_blocked_reason = None
 
         try:
-            validate_dgs_parameters({
-                'a': self.coeff_a.value(), 'b': self.coeff_b.value(),
-                'c': self.coeff_c.value(), 'd': self.coeff_d.value(),
-                'c1_start': self.c1_start.value(), 'c1_end': self.c1_end.value(), 'c1_pts': self.c1_pts.value(),
-                'c2_start': self.c2_start.value(), 'c2_end': self.c2_end.value(), 'c2_pts': self.c2_pts.value(),
-                'gate_outputs': self.gate_outputs,
-                'gate_limits': self.gate_limits(),
-            })
+            # The axes as the Measurement setup defines their variables now: their matrix and
+            # the outputs they use (refused when they do not fix two outputs).
+            self.apply_axis_variables()
+            if getattr(self, 'axis_problem', ''):
+                raise ValueError(self.axis_problem)
+            # Which points are measured: those within the channel limits (gate_sweep_plan),
+            # with the other outputs where they are now.
+            self.sweep_plan_inputs = self.sweep_plan_params(read_setpoints=True)
+            self.sweep_plan = validate_dgs_parameters(self.sweep_plan_inputs)
+            measurement_setup.require_confirmed(self.gate_output_keys())
             if self.ch1_mode.currentText() != 'VOLT' or self.ch2_mode.currentText() != 'VOLT':
                 raise ValueError('Gate sweeps require both DC sources in voltage mode.')
             if any(self.gate_is_dac(axis) for axis in (1, 2)):
@@ -4649,6 +4747,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.status_lbl.setText(f'Sweep blocked: {exc}')
             self.tell_user('critical', 'Gate protection', str(exc))
             return
+        if self.sweep_plan.skipped:
+            print(f"Dual-Gate Sweep: {self.sweep_plan.summary()}")  # also in the application log
         self.reset_slice_levels = True
 
         # Pause the status worker first to avoid any race conditions during monochromator/camera queries
@@ -4728,16 +4828,19 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             num_spectra = 1
 
-        self.data_spectra = np.zeros((c2_pts_actual, c1_pts_actual, num_pixels))
-        self.data_raw_spectra = np.zeros((c2_pts_actual, c1_pts_actual, num_spectra, num_pixels))
-        # A uVoltDAQ gate has no current readback: its currents stay NaN.
-        current_shape = (c2_pts_actual, c1_pts_actual)
-        self.data_current_ch1 = np.full(current_shape, np.nan) if self.gate_is_dac(1) else np.zeros(current_shape)
-        self.data_current_ch2 = np.full(current_shape, np.nan) if self.gate_is_dac(2) else np.zeros(current_shape)
-        self.data_measured_volt_ch1 = np.zeros((c2_pts_actual, c1_pts_actual))
-        self.data_measured_volt_ch2 = np.zeros((c2_pts_actual, c1_pts_actual))
-        self.data_measured_b = np.zeros((c2_pts_actual, c1_pts_actual))
-        self.data_measured_mask = np.zeros((c2_pts_actual, c1_pts_actual), dtype=bool)
+        # A point that is not measured stays NaN: beyond a channel limit (in_limits_mask False)
+        # or not reached when the sweep stops; measured_mask says which were. (Until 26 Nov 2026
+        # they were 0.) A uVoltDAQ gate has no current readback: its currents stay NaN throughout.
+        grid = (c2_pts_actual, c1_pts_actual)
+        self.data_spectra = np.full(grid + (num_pixels,), np.nan)
+        self.data_raw_spectra = np.full(grid + (num_spectra, num_pixels), np.nan)
+        self.data_current_ch1 = np.full(grid, np.nan)
+        self.data_current_ch2 = np.full(grid, np.nan)
+        self.data_measured_volt_ch1 = np.full(grid, np.nan)
+        self.data_measured_volt_ch2 = np.full(grid, np.nan)
+        self.data_measured_b = np.full(grid, np.nan)
+        self.data_measured_mask = np.zeros(grid, dtype=bool)
+        self.data_in_limits_mask = self.sweep_plan.in_limits.copy()
         # How long each step of every point took (sweep_timing); NaN until measured.
         self.data_timing = {name: np.full((c2_pts_actual, c1_pts_actual), np.nan) for name in TIMING_FIELDS}
 
@@ -4794,8 +4897,11 @@ class MainWindow(QtWidgets.QMainWindow):
             'num_pixels': num_pixels,
             'wl_axis': wavelengths,
             'gate_outputs': dict(self.gate_outputs),
-            'gate_ramp_rates': {1: self.ch1_ramp_rate.value(), 2: self.ch2_ramp_rate.value()},
-            'gate_limits': self.gate_limits(),
+            # Each gate's output ramps at its rate in the Measurement setup.
+            'gate_ramp_rates': {axis: measurement_setup.ramp_rate(self.gate_outputs[axis]) for axis in (1, 2)},
+            # The same limits and other outputs' voltages the plan was made with.
+            'channel_limits': self.sweep_plan_inputs['channel_limits'],
+            'fixed_setpoints': self.sweep_plan_inputs['fixed_setpoints'],
         }
 
         # Calculate total expected duration
@@ -4850,37 +4956,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 else:
                     prev_v2 = start_value
 
-        v_points = []
-        is_c2_outer = (self.sweep_mode_combo.currentText() == "Hold C2, sweep C1")
-        serpentine = self.serpentine_box.isChecked()
-
-        if is_c2_outer:
-            outer_arr = self.c2_coords
-            inner_arr = self.c1_coords
-        else:
-            outer_arr = self.c1_coords
-            inner_arr = self.c2_coords
-
-        a = self.coeff_a.value()
-        b = self.coeff_b.value()
-        c = self.coeff_c.value()
-        d = self.coeff_d.value()
-
-        for idx_outer, val_outer in enumerate(outer_arr):
-            if serpentine and (idx_outer % 2 == 1):
-                inner_indices = list(range(len(inner_arr) - 1, -1, -1))
-            else:
-                inner_indices = list(range(len(inner_arr)))
-            for idx_inner in inner_indices:
-                val_inner = inner_arr[idx_inner]
-                if is_c2_outer:
-                    c2_val = val_outer
-                    c1_val = val_inner
-                else:
-                    c1_val = val_outer
-                    c2_val = val_inner
-                v1_target, v2_target = transform_c_to_v(c1_val, c2_val, a, b, c, d)
-                v_points.append((v1_target, v2_target))
+        # The gate voltages of the points the sweep measures, in its order.
+        plan = self.sweep_plan
+        v_points = [(plan.v1[j, i], plan.v2[j, i]) for i, j in plan.order]
 
         num_spectra = 1
         storage_path = os.path.join(parent_dir, "value_storage")
@@ -4907,6 +4985,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.measurement_device_modes = measurement_device_modes(self.station)
         self.measurement_gate_outputs = dict(self.gate_outputs)
         self.measurement_gate_limits = self.gate_limits()
+        self.measurement_setup_snapshot = measurement_setup.snapshot()
         self.total_paused_time = 0.0
         self.pause_start_time = None
 
@@ -5886,10 +5965,19 @@ class MainWindow(QtWidgets.QMainWindow):
                 if self.data_measured_b is not None and self.data_measured_b.size > 0:
                     f.create_dataset("measured_b", data=self.data_measured_b)
                 f.create_dataset("measured_mask", data=self.data_measured_mask)
+                # True where both channels are within their limits: the points this sweep could
+                # measure. The others were skipped and stay NaN (gate_sweep_plan, since 26 Nov 2026).
+                in_limits = getattr(self, "data_in_limits_mask", None)
+                if in_limits is not None and np.shape(in_limits) == np.shape(self.data_measured_mask):
+                    f.create_dataset("in_limits_mask", data=in_limits)
                 self.write_sweep_timing(f)
                 for axis, (lowest, highest) in (getattr(self, "measurement_gate_limits", None) or {}).items():
                     f.attrs[f"gate_limit_ch{axis}_min_V"] = lowest
                     f.attrs[f"gate_limit_ch{axis}_max_V"] = highest
+                # The sample name and every channel limit the run had (Measurement setup).
+                setup = getattr(self, "measurement_setup_snapshot", None) or measurement_setup.snapshot()
+                for key, value in setup.file_attributes().items():
+                    f.attrs[key] = value
 
                 # Save background and reference if available
                 single_win = getattr(self, "single_spectra_window", None)
@@ -5951,6 +6039,12 @@ class MainWindow(QtWidgets.QMainWindow):
                     print(f"Failed to embed value_storage in HDF5: {e}")
                 f.attrs["c1_name"] = self.c1_name_edit.text()
                 f.attrs["c2_name"] = self.c2_name_edit.text()
+                # Each axis as the Measurement setup defines it (sweep_variables_json lists them all).
+                variables = setup.variables
+                for axis in (1, 2):
+                    variable = variables.get(getattr(self, f"c{axis}_name_edit").text())
+                    if variable is not None:
+                        f.attrs[f"c{axis}_definition"] = variable.text(ascii=True)
                 f.attrs["exposure_time"] = self.exposure_box.value()
                 f.attrs["settling_time"] = self.settling_box.value()
                 f.attrs["timestamp"] = timestamp

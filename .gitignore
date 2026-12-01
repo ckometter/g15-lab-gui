@@ -21,3 +21,6 @@ ENV/
 # Ignore local measurement data directory
 data/
 
+# The Measurement setup of this lab PC: sample name, data folder, channel limits (measurement_setup.py)
+measurement_setup.json
+.measurement_setup.*.tmp

@@ -22,7 +22,14 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
-from gate_safety import GateRampCancelled, validate_gate_voltage, validate_map_gate_targets
+import channel_limits as cl
+import measurement_setup
+from gate_safety import GateRampCancelled, map_gate_targets, validate_gate_voltage, validate_map_gate_targets
+from dgs_gate_outputs import gate_output_label, gate_slots, is_dac_output, require_driven_gates_ready, slot_channels
+import sweep_variables as sv
+from measurements.variable_widgets import HoldPanel, VariableCombo
+
+from measurements.queue_hooks import QueueRunHooks
 from measurement_data_paths import dated_measurement_filename, dated_measurement_path
 from measurement_data_paths import measurement_data_dir, measurement_start_text, new_measurement_start, measurement_device_modes
 from measurement_acquisition import acquire_sweep_spectrum
@@ -155,6 +162,8 @@ class PLMapWorker(QtCore.QThread):
         self.params = params
         self._running = True
         self._is_paused = False
+        # The gates V1 and V2 and the outputs driving them (preflight_gate_scan).
+        self.slots, self.driven, self.gate_channels = {1: 'smu:1', 2: 'smu:2'}, (), {}
         self.mutex = QtCore.QMutex()
         self.pause_cond = QtCore.QWaitCondition()
 
@@ -173,14 +182,15 @@ class PLMapWorker(QtCore.QThread):
         self.mutex.lock()
         self._running = False
         self._is_paused = False
-        try:
-            self.station.smu.ch1.ramp_stop_requested = True
-        except Exception:
-            pass
-        try:
-            self.station.smu.ch2.ramp_stop_requested = True
-        except Exception:
-            pass
+        channels = [channel for channel in self.gate_channels.values() if channel is not None]
+        if not channels:
+            smu = getattr(self.station, 'smu', None)
+            channels = [getattr(smu, 'ch1', None), getattr(smu, 'ch2', None)]
+        for channel in channels:
+            try:
+                channel.ramp_stop_requested = True
+            except Exception:
+                pass
         self.pause_cond.wakeAll()
         self.mutex.unlock()
 
@@ -200,25 +210,28 @@ class PLMapWorker(QtCore.QThread):
 
     def preflight_gate_scan(self, x_vals, y_vals):
         validate_map_scanner_targets(getattr(self.station, 'piezo300', None), self.params, x_vals, y_vals)
-        channels = validate_map_gate_targets(self.params, x_vals, y_vals)
-        if channels:
-            smu = getattr(self.station, 'smu', None)
-            if smu is None:
-                raise RuntimeError('A gate scan requires a connected SMU.')
-            for number in sorted(channels):
-                channel = getattr(smu, f'ch{number}')
-                if channel.source_mode() != 'VOLT':
-                    raise RuntimeError(f'Channel {number} must be in voltage-source mode for a gate scan.')
-                validate_gate_voltage(channel.volt(), number)
+        # The outputs the gate axes and held variables use, Keysight channels or uVoltDAQ DACs,
+        # drive the gates V1 and V2; within their ranges and the Measurement setup's limits.
+        self.driven = tuple(output for output in cl.OUTPUTS
+                            if output in validate_map_gate_targets(self.params, x_vals, y_vals))
+        targets = map_gate_targets(self.params, x_vals, y_vals)
+        if targets:
+            self.map_limits().check(targets, fixed=self.fixed_setpoints(), context='Map blocked')
+            measurement_setup.require_confirmed(targets)
+        self.slots = gate_slots(self.driven)
+        self.gate_channels = slot_channels(self.station, self.slots, self.driven, self.params.get('ramp_rates'))
+        if self.driven:
             if not self.check_pause_and_stop():
                 raise GateRampCancelled('Map stopped before gate preparation.')
-            smu.enforce_current_compliance()
+            require_driven_gates_ready(self.gate_channels, self.slots, self.driven)
 
-    def set_smu_volt(self, ch, val):
-        validate_gate_voltage(val, ch)
+    def ramp_output(self, output, val):
+        """Ramp one driven gate output to val, stopping with the map."""
+        axis = 1 if self.slots[1] == output else 2
+        validate_gate_voltage(val, axis)
         if not self.check_pause_and_stop():
             raise GateRampCancelled('Map stopped before gate ramp.')
-        channel = getattr(self.station.smu, f'ch{ch}')
+        channel = self.gate_channels[axis]
         self.mutex.lock()
         try:
             if not self._running:
@@ -230,6 +243,31 @@ class PLMapWorker(QtCore.QThread):
         channel.set_r.volt(val)
         if channel.ramp_stop_requested or not self.check_pause_and_stop():
             raise GateRampCancelled('Map gate ramp cancelled.')
+
+    def map_limits(self):
+        """The Measurement setup's limits this map started with (only the instrument ranges
+        without a setup)."""
+        limits = self.params.get('channel_limits')
+        return limits if limits is not None else measurement_setup.limits()
+
+    def fixed_setpoints(self):
+        """The voltages of the outputs a map does not drive (for difference limits)."""
+        return {output: value for output, value in (self.params.get('fixed_setpoints') or {}).items()
+                if output not in self.driven}
+
+    def move_gates(self, targets):
+        """Ramp the driven gates to {output: V}: V1 first, as always, unless a difference limit
+        with them needs another order or small steps to hold on the way."""
+        limits = self.map_limits()
+        order = [output for output in (self.slots[1], self.slots[2]) if output in targets]
+        if not any(set(limit.outputs) & set(targets) for limit in limits.differences):
+            for output in order:
+                self.ramp_output(output, targets[output])
+            return
+        channel_of = {self.slots[axis]: self.gate_channels[axis] for axis in (1, 2)}
+        start = {output: float(channel_of[output].volt()) for output in order}
+        for output, value in cl.plan_moves(limits, start, targets, fixed=self.fixed_setpoints(), order=order):
+            self.ramp_output(output, value)
 
     def set_magnet(self, val):
         try:
@@ -263,41 +301,11 @@ class PLMapWorker(QtCore.QThread):
                 time.sleep(0.02)
             self.set_piezo(2, vy)
             
-        # 3. SMU Channels (V1, V2)
-        if px == "V1":
-            self.set_smu_volt(1, vx)
-        if py == "V1":
-            self.set_smu_volt(1, vy)
-            
-        if px == "V2":
-            self.set_smu_volt(2, vx)
-        if py == "V2":
-            self.set_smu_volt(2, vy)
-            
-        # 4. Virtual Gates (Vc1, Vc2 or their custom names)
-        c1_name = self.params.get('c1_name', 'Vc1')
-        c2_name = self.params.get('c2_name', 'Vc2')
-        if px in ("Vc1", "Vc2", c1_name, c2_name) or py in ("Vc1", "Vc2", c1_name, c2_name):
-            vc1 = 0.0
-            vc2 = 0.0
-            if px in ("Vc1", c1_name):
-                vc1 = vx
-            elif px in ("Vc2", c2_name):
-                vc2 = vx
-            if py in ("Vc1", c1_name):
-                vc1 = vy
-            elif py in ("Vc2", c2_name):
-                vc2 = vy
-                 
-            a = self.params.get('coeff_a', 1.0)
-            b = self.params.get('coeff_b', 0.0)
-            c = self.params.get('coeff_c', 0.0)
-            d = self.params.get('coeff_d', 1.0)
-            
-            v1 = a * vc1 + b * vc2
-            v2 = c * vc1 + d * vc2
-            self.set_smu_volt(1, v1)
-            self.set_smu_volt(2, v2)
+        # 3. Keysight channels: where this point takes them (direct V1/V2 axes, or both by the
+        #    virtual-gate transform), CH1 first unless a difference limit needs another order.
+        targets = map_gate_targets({**self.params, 'x_param': px, 'y_param': py}, [vx], [vy])
+        if targets:
+            self.move_gates({output: float(values[0, 0]) for output, values in targets.items()})
 
     def run(self):
         smu = getattr(self.station, "smu", None)
@@ -422,23 +430,18 @@ class PLMapWorker(QtCore.QThread):
                             return
                         raise
 
-                    # Read SMU currents and voltages if SMU is present
-                    curr_ch1, meas_v1 = 0.0, 0.0
-                    curr_ch2, meas_v2 = 0.0, 0.0
-                    smu = getattr(self.station, 'smu', None)
-                    if smu:
+                    # Read the gates: a Keysight channel's current and voltage while it is on, a DAC's
+                    # setpoint (it has no current readback: NaN).
+                    readings = {}
+                    for axis in (1, 2):
+                        channel = self.gate_channels.get(axis)
                         try:
-                            ch1_on = bool(smu.ch1.output())
-                            curr_ch1 = smu.ch1.measure_curr() if ch1_on else 0.0
-                            meas_v1 = smu.ch1.measure_volt() if ch1_on else 0.0
+                            on = channel is not None and bool(channel.output())
+                            readings[axis] = (channel.measure_curr() if on else 0.0, channel.measure_volt() if on else 0.0)
                         except Exception as e:
-                            print(f"PLMapWorker error measuring SMU ch1: {e}")
-                        try:
-                            ch2_on = bool(smu.ch2.output())
-                            curr_ch2 = smu.ch2.measure_curr() if ch2_on else 0.0
-                            meas_v2 = smu.ch2.measure_volt() if ch2_on else 0.0
-                        except Exception as e:
-                            print(f"PLMapWorker error measuring SMU ch2: {e}")
+                            print(f"PLMapWorker error measuring gate V{axis}: {e}")
+                            readings[axis] = (0.0, 0.0)
+                    (curr_ch1, meas_v1), (curr_ch2, meas_v2) = readings[1], readings[2]
 
                     meas_b = 0.0
                     magnet = getattr(self.station, 'magnet', None)
@@ -641,7 +644,7 @@ class ViewControlPopup(QtWidgets.QFrame):
             return "None"
 
 
-class PhotoluminescenceMapWindow(QtWidgets.QWidget):
+class PhotoluminescenceMapWindow(QtWidgets.QWidget, QueueRunHooks):
     """Photoluminescence Map measurement tab.
 
     Layout matches the Dual-Gate Sweep UI (with Panel B and D switched):
@@ -650,6 +653,10 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
         C: Wavelength vs X horizontal slice at selected Y position (Bottom Left)
         D: CCD spectrum at selected crosshair position (Bottom Right)
     """
+    # After a run that Begin started: "finished", "error" or "stopped", and a message (queue_hooks.py).
+    run_ended = QtCore.pyqtSignal(str, str)
+    queue_title = "Vector Map"
+
     def __init__(self, station, embed=False):
         super().__init__()
         self.station = station
@@ -720,12 +727,21 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
         param_group = QtWidgets.QGroupBox("Parameter setup")
         param_layout = QtWidgets.QFormLayout(param_group)
         left_layout.addWidget(param_group)
-        self.x_param_cb = QtWidgets.QComboBox()
-        self.x_param_cb.addItems(["position X", "position Y", "V1", "V2", "Vc1", "Vc2", "B"])
-        self.y_param_cb = QtWidgets.QComboBox()
-        self.y_param_cb.addItems(["position X", "position Y", "V1", "V2", "Vc1", "Vc2", "B"])
+        # Each axis: the scanner, B, or a sweep variable of the Measurement setup (or CH1, CH2).
+        # The variables held below fix the gates together with the gate axes (sweep_variables.py).
+        self.x_param_cb = VariableCombo(lambda: cl.OUTPUTS, before=("position X", "position Y"), after=("B",))
+        self.y_param_cb = VariableCombo(lambda: cl.OUTPUTS, before=("position X", "position Y"), after=("B",))
         param_layout.addRow("X parameter", self.x_param_cb)
         param_layout.addRow("Y parameter", self.y_param_cb)
+        self.hold_panel = HoldPanel(self.axis_names, lambda: cl.OUTPUTS)
+        param_layout.addRow(self.hold_panel)
+        # The Keysight channels the gate axes and held variables drive stay within the Measurement setup's limits.
+        from measurements.setup_window import LimitsLine
+        self.limits_line = LimitsLine(self.driven_outputs)
+        param_layout.addRow(self.limits_line)
+        self.x_param_cb.currentTextChanged.connect(self.on_axis_changed)
+        self.y_param_cb.currentTextChanged.connect(self.on_axis_changed)
+        self.hold_panel.changed.connect(self.on_holds_changed)
 
         self.scan_group = QtWidgets.QGroupBox("Scan area")
         scan_layout = QtWidgets.QGridLayout(self.scan_group)
@@ -1156,6 +1172,11 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
         return hist
 
     def start_sweep(self):
+        # The gate axes and the held variables must fix every channel they use.
+        problem = self.hold_panel.problem()
+        if problem:
+            self.refuse_begin("Map", problem)
+            return
         if self.is_paused:
             # Resume sweep
             self.is_paused = False
@@ -1187,22 +1208,6 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
         
         self._autosaved_this_run = False
             
-        # Read virtual gate coefficients from value_storage
-        a, b, c, d = 1.0, 0.0, 0.0, 1.0
-        try:
-            storage_path = os.path.join(parent_dir, "value_storage")
-            if os.path.exists(storage_path):
-                with open(storage_path, "r") as f:
-                    raw_data = json.load(f)
-                shared_data = raw_data.get("shared", {})
-                dg_data = raw_data.get("dual_gate", {})
-                bv_data = raw_data.get("bv_sweep", {})
-                a = shared_data.get("coeff_a", dg_data.get("dg_coeff_a", bv_data.get("bv_coeff_a", 1.0)))
-                b = shared_data.get("coeff_b", dg_data.get("dg_coeff_b", bv_data.get("bv_coeff_b", 0.0)))
-                c = shared_data.get("coeff_c", dg_data.get("dg_coeff_c", bv_data.get("bv_coeff_c", 0.0)))
-                d = shared_data.get("coeff_d", dg_data.get("dg_coeff_d", bv_data.get("bv_coeff_d", 1.0)))
-        except Exception:
-            pass
 
         # Determine number of pixels and wavelengths dynamically from camera
         num_pixels = 512 # fallback
@@ -1234,6 +1239,11 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
         params = {
             'x_param': self.x_param_cb.currentText(),
             'y_param': self.y_param_cb.currentText(),
+            # The setup's sweep variables, and those held while the axes are swept.
+            'variables': measurement_setup.variables(),
+            'held': self.hold_panel.holds(),
+            # Each output's ramp rate, from the Measurement setup.
+            'ramp_rates': measurement_setup.ramp_rates(),
             'x_start': self.x_start_spin.value(),
             'x_end'  : self.x_end_spin.value(),
             'x_pts'  : self.x_pts_spin.value(),
@@ -1242,17 +1252,19 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
             'y_pts'  : self.y_pts_spin.value(),
             'pixel_x': self.pixel_x_spin.value(),
             'pixel_y': self.pixel_y_spin.value(),
-            'coeff_a': a,
-            'coeff_b': b,
-            'coeff_c': c,
-            'coeff_d': d,
             'settling_time': self.value_storage.get("shared", {}).get("settling_time", self.value_storage.get("settling_time", 0.1)) if isinstance(self.value_storage, dict) else 0.1,
-            'c1_name': getattr(self, 'c1_name', 'Vc1'),
-            'c2_name': getattr(self, 'c2_name', 'Vc2'),
+            # The Measurement setup's limits, and where the other outputs are now.
+            'channel_limits': measurement_setup.limits(),
+            'fixed_setpoints': cl.known_setpoints(read=True),
             'num_pixels': num_pixels,
             'wl_axis': wavelengths
         }
         self.value_storage['params'] = params
+        try:  # the outputs that drive the gates V1 and V2, for the file
+            self.measurement_slots = gate_slots(map_gate_targets(params, [params['x_start']], [params['y_start']]))
+        except ValueError:
+            self.measurement_slots = {1: 'smu:1', 2: 'smu:2'}
+        self.measurement_setup_snapshot = measurement_setup.snapshot()
         
         # Set up grids and coordinates
         self.x_coords = np.linspace(params['x_start'], params['x_end'], params['x_pts'])
@@ -1308,6 +1320,7 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
         self.reset_plot_bounds()
 
         self.is_running = True
+        self.open_queue_run()
         self.is_paused = False
         self.was_aborted = False
         self.lbl_status.setText("Status: Sweeping...")
@@ -1380,46 +1393,20 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
 
         v_points = []
         b_points = []
-        c1_name = getattr(self, 'c1_name', 'Vc1')
-        c2_name = getattr(self, 'c2_name', 'Vc2')
-
-        for xv in self.x_coords:
-            for yv in self.y_coords:
-                v1_target = init_v1
-                v2_target = init_v2
-                b_target = init_b
-
-                # X parameter changes
-                if params['x_param'] == "B":
-                    b_target = xv
-                elif params['x_param'] == "V1":
-                    v1_target = xv
-                elif params['x_param'] == "V2":
-                    v2_target = xv
-
-                # Y parameter changes
-                if params['y_param'] == "B":
-                    b_target = yv
-                elif params['y_param'] == "V1":
-                    v1_target = yv
-                elif params['y_param'] == "V2":
-                    v2_target = yv
-
-                # Virtual Gates check
-                if params['x_param'] in ("Vc1", "Vc2", c1_name, c2_name) or params['y_param'] in ("Vc1", "Vc2", c1_name, c2_name):
-                    vc1 = 0.0
-                    vc2 = 0.0
-                    if params['x_param'] in ("Vc1", c1_name):
-                        vc1 = xv
-                    elif params['x_param'] in ("Vc2", c2_name):
-                        vc2 = xv
-                    if params['y_param'] in ("Vc1", c1_name):
-                        vc1 = yv
-                    elif params['y_param'] in ("Vc2", c2_name):
-                        vc2 = yv
-                    v1_target = a * vc1 + b * vc2
-                    v2_target = c * vc1 + d * vc2
-
+        # Where each point takes CH1 and CH2 (map_gate_targets); a channel it does not move stays.
+        try:
+            gate_grid = map_gate_targets(params, self.x_coords, self.y_coords)
+            slots = gate_slots(gate_grid)
+        except ValueError:
+            gate_grid, slots = {}, {1: 'smu:1', 2: 'smu:2'}
+        # The gates start where their outputs are now (a DAC's setpoint as well as a Keysight's).
+        present = cl.known_setpoints(tuple(slots.values()))
+        init_v1, init_v2 = (float(present.get(slots[axis], start)) for axis, start in ((1, init_v1), (2, init_v2)))
+        for ix, xv in enumerate(self.x_coords):
+            for iy, yv in enumerate(self.y_coords):
+                v1_target = float(gate_grid[slots[1]][iy, ix]) if slots[1] in gate_grid else init_v1
+                v2_target = float(gate_grid[slots[2]][iy, ix]) if slots[2] in gate_grid else init_v2
+                b_target = xv if params['x_param'] == "B" else yv if params['y_param'] == "B" else init_b
                 v_points.append((v1_target, v2_target))
                 b_points.append(b_target)
 
@@ -1577,6 +1564,25 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
             self.pause_start_time = time.time()
             if self.sweep_worker:
                 self.sweep_worker.pause()
+
+    def axis_names(self):
+        return [self.x_param_cb.currentText(), self.y_param_cb.currentText()]
+
+    def driven_outputs(self):
+        """The Keysight channels the gate axes and the held variables move."""
+        variables = measurement_setup.variables()
+        names = (self.hold_panel.names() if hasattr(self, "hold_panel")
+                 else [name for name in self.axis_names() if name not in sv.OTHER_AXES])
+        rows = [variables.get(name) for name in names]
+        return sv.used_outputs([row for row in rows if row is not None])
+
+    def on_axis_changed(self, *args):
+        self.hold_panel.refresh()  # drops a hold of an axis, adds what the axes need
+        self.limits_line.refresh()
+
+    def on_holds_changed(self):
+        if hasattr(self, "limits_line"):
+            self.limits_line.refresh()
 
     def begin_sweep(self):
         """Alias for start_sweep to maintain compatibility with Dual_gate GUI naming."""
@@ -1751,6 +1757,7 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
             self.lbl_status.setText("Status: Idle")
             QtCore.QTimer.singleShot(500, self.resume_status_worker)
             self.was_aborted = False
+            self.report_run_end("stopped", "Stopped with Reset.")
             return
 
         if not self.is_running:
@@ -1767,7 +1774,8 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
         self.update_map_plot()
         self.set_inputs_enabled(True)
         QtCore.QTimer.singleShot(500, self.resume_status_worker)
-        QtWidgets.QMessageBox.information(self, "Sweep Complete", "Vector map sweep finished successfully!")
+        self.tell_user("information", "Sweep Complete", "Vector map sweep finished successfully!")
+        self.report_run_end("finished")
 
     def _on_sweep_error(self, msg):
         if getattr(self, "was_aborted", False):
@@ -1788,11 +1796,13 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
             self.lbl_status.setText("Status: Idle")
             QtCore.QTimer.singleShot(500, self.resume_status_worker)
             self.was_aborted = False
+            self.report_run_end("stopped", "Stopped with Reset.")
             return
             
         self.trigger_autosave(was_interrupted=True)
         self.is_running = False
-        QtWidgets.QMessageBox.critical(self, "Sweep Error", msg)
+        self.tell_user("critical", "Sweep Error", msg)
+        self.report_run_end("error", msg)
         self.btn_start.setEnabled(True)
         self.btn_pause.setEnabled(False)
         self.btn_reset.setEnabled(True)
@@ -1934,9 +1944,21 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
 
             with h5py.File(filename, "w") as f:
                 f.attrs["device_modes"] = json.dumps(getattr(self, "measurement_device_modes", {}))
+                # The outputs that drove the gates V1 and V2 (measured_v1, current_ch1 ...).
+                slots = getattr(self, "measurement_slots", None) or {1: "smu:1", 2: "smu:2"}
+                for axis in (1, 2):
+                    f.attrs[f"gate_output_ch{axis}"] = slots[axis]
+                    f.attrs[f"gate_output_ch{axis}_label"] = gate_output_label(slots[axis])
+                    if is_dac_output(slots[axis]):
+                        f.attrs[f"current_ch{axis}_note"] = "Not measured: the uVoltDAQ has no current readback (NaN)."
                 f.attrs["measurement_started_at"] = measurement_start_text(
                     getattr(self, "measurement_started_at", None)
                 )
+                # The sample name and every channel limit of the run (Measurement setup).
+                setup = getattr(self, "measurement_setup_snapshot", None) or measurement_setup.snapshot()
+                # For a queued run also its record, entry number and note (docs/MEASUREMENT_QUEUE.md).
+                for key, value in {**setup.file_attributes(), **self.queue_attributes()}.items():
+                    f.attrs[key] = value
                 f.create_dataset("x_coords", data=self.x_coords)
                 f.create_dataset("y_coords", data=self.y_coords)
                 f.create_dataset("wavelengths", data=self.wavelengths)
@@ -2016,6 +2038,7 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
         try:
             self.save_data(file_path=file_path)
             self._autosaved_this_run = True
+            self.last_autosave_path = file_path
         except Exception as e:
             print(f"Auto-save trigger failed: {e}")
 
@@ -2052,6 +2075,7 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
             "y_pts": 21,
             "pixel_x": 1.0,
             "pixel_y": 1.0,
+            "held": [],  # [[sweep variable, value], ...]
         }
         self.stored_settings = defaults.copy()
         c1_name = "Vc1"
@@ -2074,31 +2098,15 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
         self.c2_name = c2_name
 
         # Update items in parameter combos dynamically based on shared variables
-        self.x_param_cb.blockSignals(True)
-        self.y_param_cb.blockSignals(True)
-        self.x_param_cb.clear()
-        self.y_param_cb.clear()
-        param_list = ["position X", "position Y", "V1", "V2", c1_name, c2_name, "B"]
-        self.x_param_cb.addItems(param_list)
-        self.y_param_cb.addItems(param_list)
-
-        # Handle backward compatibility / rename fallback mapping
-        x_val = self.stored_settings["x_param"]
-        if x_val == "Vc1":
-            x_val = c1_name
-        elif x_val == "Vc2":
-            x_val = c2_name
-
-        y_val = self.stored_settings["y_param"]
-        if y_val == "Vc1":
-            y_val = c1_name
-        elif y_val == "Vc2":
-            y_val = c2_name
-
-        self.x_param_cb.setCurrentText(x_val)
-        self.y_param_cb.setCurrentText(y_val)
-        self.x_param_cb.blockSignals(False)
-        self.y_param_cb.blockSignals(False)
+        # An axis called V1 or V2 is CH1 or CH2 now; Vc1 and Vc2 were the Dual-Gate names.
+        names = {"V1": "CH1", "V2": "CH2", "Vc1": c1_name, "Vc2": c2_name}
+        for combo, key in ((self.x_param_cb, "x_param"), (self.y_param_cb, "y_param")):
+            with QtCore.QSignalBlocker(combo):
+                combo.set_name(names.get(self.stored_settings[key], self.stored_settings[key]))
+        with QtCore.QSignalBlocker(self.hold_panel):
+            held = self.stored_settings.get("held")
+            self.hold_panel.set_holds(held if isinstance(held, list) else [])
+            self.hold_panel.refresh()  # adds what the axes need, e.g. p0 for an n0 axis
 
         # Populate UI from stored_settings
         self.x_start_spin.setValue(self.stored_settings["x_start"])
@@ -2132,6 +2140,7 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
                 
             current_data["photoluminescence_map"]["x_param"] = self.x_param_cb.currentText()
             current_data["photoluminescence_map"]["y_param"] = self.y_param_cb.currentText()
+            current_data["photoluminescence_map"]["held"] = self.hold_panel.queue_value()
             current_data["photoluminescence_map"]["x_start"] = self.x_start_spin.value()
             current_data["photoluminescence_map"]["x_end"] = self.x_end_spin.value()
             current_data["photoluminescence_map"]["x_pts"] = self.x_pts_spin.value()
@@ -2165,6 +2174,7 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget):
         """Lock or unlock parameter and scan area configuration inputs."""
         self.x_param_cb.setEnabled(enabled)
         self.y_param_cb.setEnabled(enabled)
+        self.hold_panel.set_editable(enabled)
         self.scan_group.setEnabled(enabled)
 
     def centralWidget(self):

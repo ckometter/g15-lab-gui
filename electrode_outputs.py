@@ -15,7 +15,9 @@ import math
 import threading
 import time
 
-from electrode_sweep import ELECTRODE_LABELS, ELECTRODES, ElectrodeLimits, interpolate_path, swept_electrodes
+import channel_limits as cl
+import measurement_setup
+from electrode_sweep import ELECTRODE_LABELS, ELECTRODES, interpolate_path, swept_electrodes
 from drivers.qpg_uvoltdaq import DAC_RANGE_V, validate_dac_voltage
 from gate_safety import (GATE_MAX_ABS_VOLTAGE_V, GATE_MAX_RAMP_STEP_V, GateRampCancelled,
                          validate_gate_voltage, validate_positive_ramp_value)
@@ -280,6 +282,9 @@ class ExternalElectrode:
 
 
 def make_output(station, key, *, role, fixed_voltage, dac_ramp_rate):
+    """``dac_ramp_rate``: V/s, or {output: V/s} (the Measurement setup's ramp rates)."""
+    if isinstance(dac_ramp_rate, dict):
+        dac_ramp_rate = dac_ramp_rate.get(key, 1.0)
     if key == "none":
         return ExternalElectrode(role, fixed_voltage)
     kind, _, number = str(key).partition(":")
@@ -290,12 +295,13 @@ def make_output(station, key, *, role, fixed_voltage, dac_ramp_rate):
     raise ValueError(f"Unknown electrode output {key!r}.")
 
 
-def validate_wiring(wiring, fixed):
-    """Swept electrodes must be driven; no output may drive two electrodes."""
+def validate_wiring(wiring, fixed=None):
+    """Swept electrodes must be driven; no output may drive two electrodes. With sweep
+    variables (``fixed`` None, since 27 Nov 2026) the variables say which outputs move."""
     for role in ELECTRODES:
         if wiring.get(role) not in OUTPUT_LABELS:
             raise ValueError(f"{ELECTRODE_LABELS[role]}: choose a valid output.")
-    for role in swept_electrodes(fixed):
+    for role in (swept_electrodes(fixed) if fixed is not None else ()):
         if wiring[role] == "none":
             raise ValueError(f"{ELECTRODE_LABELS[role]} follows the sweep and must be driven "
                              "by a Keysight or DAC output.")
@@ -306,23 +312,55 @@ def validate_wiring(wiring, fixed):
 
 
 class ElectrodeSet:
-    """The three electrode outputs of one measurement, always moved together."""
+    """The three electrode outputs of one measurement, always moved together.
 
-    def __init__(self, station, wiring, *, fixed, fixed_voltage, limits, dac_ramp_rate,
-                 max_step=GATE_MAX_RAMP_STEP_V):
+    Every target of a driven electrode must be within the channel limits of its output, the
+    Measurement setup's (``limits``: a channel_limits.ChannelLimits; the setup in use when
+    None), including difference limits between the outputs and with ``fixed_setpoints``, the
+    voltages of outputs this measurement does not drive. An electrode held externally has no
+    output here, so no limit; with the sample held at 0 V, the gates' own windows bound the
+    voltage across their dielectrics.
+    """
+
+    def __init__(self, station, wiring, *, fixed, fixed_voltage, limits=None, dac_ramp_rate,
+                 max_step=GATE_MAX_RAMP_STEP_V, fixed_setpoints=None):
         validate_wiring(wiring, fixed)
         self.wiring = dict(wiring)
-        self.limits = limits if isinstance(limits, ElectrodeLimits) else ElectrodeLimits(**limits)
+        self.limits = limits if limits is not None else measurement_setup.limits()
         self.max_step = min(float(max_step), GATE_MAX_RAMP_STEP_V)
         self.outputs = {role: make_output(station, wiring[role], role=role,
                                           fixed_voltage=fixed_voltage, dac_ramp_rate=dac_ramp_rate)
                         for role in ELECTRODES}
+        driven = set(self.driven_outputs().values())
+        self.fixed_setpoints = {output: value for output, value in (fixed_setpoints or {}).items()
+                                if output not in driven}
+
+    def driven_outputs(self):
+        """{role: output key} of the electrodes this GUI drives."""
+        return {role: self.wiring[role] for role in ELECTRODES if self.outputs[role].driven}
 
     def output_caps(self):
         return {role: output.max_abs for role, output in self.outputs.items()}
 
     def check(self, vt, vb, vs, context="Target"):
-        self.limits.check(vt, vb, vs, output_caps=self.output_caps(), context=context)
+        """Raise ValueError when a driven electrode's target is beyond its output's limits."""
+        values = {"top": vt, "bottom": vb, "sample": vs}
+        targets = {output: values[role] for role, output in self.driven_outputs().items()}
+        try:
+            self.limits.check(targets, fixed=self.fixed_setpoints)
+        except ValueError as exc:
+            raise ValueError(f"{context}: {exc} Nothing was moved.") from None
+
+    def step_order(self, before, after):
+        """The order of one coordinated step's ramps: top, bottom, sample, unless a difference
+        limit between two of them needs another order to hold in between."""
+        outputs = self.driven_outputs()
+        roles_of = {output: role for role, output in outputs.items()}
+        order = cl.order_writes(self.limits, {output: before[role] for role, output in outputs.items()},
+                                {output: after[role] for role, output in outputs.items()},
+                                fixed=self.fixed_setpoints, order=list(outputs.values()))
+        roles = [roles_of[output] for output in order or []]
+        return roles + [role for role in ELECTRODES if role not in roles]
 
     def preflight(self):
         for output in self.outputs.values():
@@ -341,7 +379,7 @@ class ElectrodeSet:
         previous = start
         for step in interpolate_path(start, targets, self.max_step):
             control.check()
-            for role in ELECTRODES:
+            for role in self.step_order(previous, step):
                 if not math.isclose(step[role], previous[role], rel_tol=0, abs_tol=1e-15):
                     self.outputs[role].ramp_to(step[role], control)
             previous = step

@@ -16,8 +16,9 @@ window. Several Data plotters can be open at once, and closing the dashboard
 does not close them. Started from the dashboard, it has no console; its output
 goes to `g15_data_plotter.log` in the Windows temporary folder (`%TEMP%`).
 
-Choose Browse folder or Open file, or double-click an HDF5 file in the
-browser (Enter opens the selected file). Its contents select the matching tab,
+It starts in the Measurement setup's data folder. Choose Browse folder or Open
+file, or double-click an HDF5 file in the browser (Enter opens the selected
+file). The info line names the sample of files that record one. Its contents select the matching tab,
 which shows it with that tab's own plots and analysis controls (Signal,
 Signal - Background, contrast, regions, slices, cuts); the acquisition controls
 are hidden. A file chosen while another one loads opens next. Invalid files
@@ -27,7 +28,9 @@ file again and keeps the selected scanner pixel.
 - **Dual-Gate Sweep, Position DGS:** the exact recorded physical voltage grids,
   measured mask and saved background/reference. Unmeasured gate cells are
   displayed as missing data, including when selecting positions or
-  autoscaling. Position DGS reads a single position's DGS on selection; click a
+  autoscaling. For a file with gate points skipped beyond the channel limits
+  (`in_limits_mask`, since 26 Nov 2026), `--check` counts the measured points
+  against those within the limits and names how many were skipped. Position DGS reads a single position's DGS on selection; click a
   scanner pixel to inspect its spectrum and gate maps.
 - **B/V Sweep, Vector Map, Scalar Map:** the recorded axes (for the maps, the X
   and Y parameters recorded with the scan) and the file's own background and

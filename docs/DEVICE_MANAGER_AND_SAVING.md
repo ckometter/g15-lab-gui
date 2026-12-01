@@ -3,6 +3,11 @@
 Run `lab_gui.py` (or `start_lab_gui.pyw`) to open the Device Manager. Running
 `device_manager.py` opens the same shared application. Use **Open Measurement
 Dashboard** to show the GUI. Both windows share one station in one process.
+The first time after each start, it asks for the **Measurement setup** (sample,
+data folder and channel limits, filled in with the last values) before the
+dashboard opens; after a physical Keysight or uVoltDAQ connects, it asks again
+for that instrument's outputs, which until then only move toward 0 V. See
+[MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md).
 
 Select **Physical** and click **Connect / Retry** to activate an instrument.
 The existing dashboard and measurement data are retained. Device changes
@@ -66,7 +71,8 @@ Autosaves and manually chosen save filenames begin with the measurement's
 start date: `yyyy_mm_dd_rest`, for example
 `2026_10_03_bv_sweep_153025.h5`. Saving after midnight retains the start date.
 The date is also retained in measurement metadata and the existing dated data
-directory. A custom name chosen in the save dialog receives the same prefix.
+directory, which lies in the Measurement setup's data folder (`data/` in the
+code folder by default). A custom name chosen in the save dialog receives the same prefix.
 Programmatic saves to an explicitly supplied path keep that exact path.
 
 A Dual-Gate autosave never replaces an earlier one: a run that ends in the same

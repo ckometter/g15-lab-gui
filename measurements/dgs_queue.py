@@ -1,12 +1,12 @@
 """Dual-Gate Sweep runs in the measurement queue (docs/MEASUREMENT_QUEUE.md).
 
 An entry holds the tab's sweep settings: what to sweep and how to acquire. The
-gate outputs (wiring), voltage windows, current limits, source modes, Output
-switches, ramp rates and the Single Spectra settings (frames per point, grating,
-centre wavelength) stay as they are set on the tab. The queue never changes
-them, and it checks every entry against them. A queued run puts the entry's
-values in the tab's fields and calls the tab's own ``begin_sweep()``, as
-pressing Begin does.
+gate outputs (wiring), current limits, source modes, Output switches, ramp rates
+and the Single Spectra settings (frames per point, grating, centre wavelength)
+stay as they are set on the tab, and the channel limits as they are in the
+Measurement setup. The queue never changes them, and it checks every entry
+against them. A queued run puts the entry's values in the tab's fields and calls
+the tab's own ``begin_sweep()``, as pressing Begin does.
 """
 import json
 import math
@@ -17,8 +17,10 @@ from pathlib import Path
 import numpy as np
 from PyQt6 import QtCore
 
+import channel_limits as cl
 import measurement_queue as mq
-from dgs_gate_outputs import gate_output_label, is_dac_output, normalize_gate_outputs
+import measurement_setup
+from dgs_gate_outputs import gate_axes_matrix, gate_output_label, is_dac_output, normalize_gate_outputs
 from measurement_data_paths import dated_measurement_filename, measurement_data_dir, measurement_device_modes
 from measurements import Dual_gate_sweep_gui as dgs
 from measurements.queue_panel import QueueAdapter
@@ -54,7 +56,7 @@ FIELD_WIDGETS = {
 }
 # "gate_outputs" is recorded only to check that the tab still drives the gates the same way.
 SETTING_KEYS = (*FIELD_WIDGETS, "gate_outputs")
-LABELS = {"c1_name": "Virtual gate 1 name", "c2_name": "Virtual gate 2 name",
+LABELS = {"c1_name": "Axis 1 variable", "c2_name": "Axis 2 variable",
           "coeff_a": "Matrix a", "coeff_b": "Matrix b", "coeff_c": "Matrix c", "coeff_d": "Matrix d",
           "sweep_mode": "Variable order", "serpentine": "Serpentine",
           "ramp_to_zero": "Ramp gates to 0 V when complete", "exposure_time": "Exposure",
@@ -127,8 +129,10 @@ def field_problems(settings):
     return problems
 
 
-def sweep_parameters(settings, gate_outputs, gate_limits):
-    """The parameters Begin passes to validate_dgs_parameters, for these settings."""
+def sweep_parameters(settings, gate_outputs, limits=None, fixed=None):
+    """The parameters Begin passes to validate_dgs_parameters, for these settings. ``limits``:
+    the channel limits (the Measurement setup's when None); ``fixed``: the other outputs'
+    voltages, for difference limits."""
     return {
         'a': float(settings['coeff_a']), 'b': float(settings['coeff_b']),
         'c': float(settings['coeff_c']), 'd': float(settings['coeff_d']),
@@ -136,19 +140,43 @@ def sweep_parameters(settings, gate_outputs, gate_limits):
         'c1_pts': int(settings['c1_pts']),
         'c2_start': float(settings['c2_start']), 'c2_end': float(settings['c2_end']),
         'c2_pts': int(settings['c2_pts']),
-        'gate_outputs': dict(gate_outputs), 'gate_limits': gate_limits,
+        'gate_outputs': dict(gate_outputs),
+        'channel_limits': limits if limits is not None else measurement_setup.limits(),
+        'fixed_setpoints': dict(fixed or {}),
     }
 
 
-def entry_problems(settings, *, gate_outputs, gate_limits, source_modes=("VOLT", "VOLT"),
-                   dac_connected=True):
+def axis_problems(settings, variables=None, keysight_only=False):
+    """Why the entry's axes are not what the Measurement setup's variables of those names are
+    now (their matrix and the outputs they use), or []."""
+    variables = measurement_setup.variables() if variables is None else variables
+    names = (settings["c1_name"], settings["c2_name"])
+    try:
+        outputs, matrix = gate_axes_matrix(variables, names, keysight_only=keysight_only)
+    except ValueError as exc:
+        return [f"Axes: {exc}"]
+    recorded = tuple(float(settings[f"coeff_{key}"]) for key in "abcd")
+    recorded_outputs = normalize_gate_outputs(settings["gate_outputs"])
+    if any(abs(now - then) > 1e-9 for now, then in zip(matrix, recorded)) or outputs != recorded_outputs:
+        def described(values, wiring):
+            return "({:g}, {:g}; {:g}, {:g})".format(*values) + (f" on {gate_output_label(wiring[1])} and "
+                                                                    f"{gate_output_label(wiring[2])}")
+        return [f"{names[0]} and {names[1]} are not what they were when the entry was made: the entry has the "
+                f"matrix {described(recorded, recorded_outputs)}, the Measurement setup's variables now give "
+                f"{described(matrix, outputs)}. Replace the entry."]
+    return []
+
+
+def entry_problems(settings, *, gate_outputs, limits=None, fixed=None, source_modes=("VOLT", "VOLT"),
+                   dac_connected=True, variables=None, keysight_only=False):
     """Why this entry cannot run on the tab as it is set now; [] when it can.
 
     These are Begin's own checks, made before the first run: the whole sweep with
-    validate_dgs_parameters (the SMU's +/-210 V, the uVoltDAQ's +/-10 V, each gate's
-    voltage window, a singular matrix), voltage-source mode and a connected uVoltDAQ.
-    Also every value must fit its field exactly, and the tab must drive the gates
-    from the outputs the entry was made with. Nothing here touches an instrument.
+    validate_dgs_parameters (the channel limits of the Measurement setup, within the SMU's
+    +/-210 V and the uVoltDAQ's +/-10 V; a singular matrix), voltage-source mode and a
+    connected uVoltDAQ. Also every value must fit its field exactly, the tab must drive
+    the gates from the outputs the entry was made with, and the setup's sweep variables of
+    the entry's axis names must still give its matrix. Nothing here touches an instrument.
     """
     if not isinstance(settings, dict):
         return ["The entry has no settings."]
@@ -165,12 +193,13 @@ def entry_problems(settings, *, gate_outputs, gate_limits, source_modes=("VOLT",
             problems.append(f"The entry was made with V{axis} on {gate_output_label(recorded[axis])}, but the "
                             f"tab drives V{axis} with {gate_output_label(outputs[axis])}. Check the wiring, "
                             "then set the tab's Output or replace the entry.")
+    problems.extend(axis_problems(settings, variables, keysight_only))
     if tuple(source_modes) != ("VOLT", "VOLT"):
         problems.append("Gate sweeps require both DC sources in voltage mode.")
     if any(is_dac_output(outputs[axis]) for axis in (1, 2)) and not dac_connected:
         problems.append("The uVoltDAQ is not initialized. Connect it in the Device Manager.")
     try:
-        dgs.validate_dgs_parameters(sweep_parameters(settings, outputs, gate_limits))
+        dgs.validate_dgs_parameters(sweep_parameters(settings, outputs, limits, fixed))
     except (RuntimeError, TypeError, ValueError) as exc:
         problems.append(str(exc))
     return problems
@@ -205,23 +234,18 @@ def _axis_values(settings, key):
     return np.linspace(start, float(settings[f"{key}_end"]), points) if points > 1 else np.array([start])
 
 
-def sweep_targets(settings):
-    """The physical (V1, V2) of every point, in the order the sweep worker visits them."""
-    c1, c2 = _axis_values(settings, "c1"), _axis_values(settings, "c2")
-    hold_c2 = settings["sweep_mode"] == "Hold C2, sweep C1"
-    outer, inner = (c2, c1) if hold_c2 else (c1, c2)
-    index = np.tile(np.arange(len(inner)), (len(outer), 1))
-    if settings.get("serpentine"):
-        index[1::2] = index[1::2, ::-1]
-    inner_values, outer_values = inner[index].ravel(), np.repeat(outer, len(inner))
-    c1_values, c2_values = (inner_values, outer_values) if hold_c2 else (outer_values, inner_values)
-    v1, v2 = dgs.transform_c_to_v(c1_values, c2_values, *(float(settings[f"coeff_{key}"]) for key in "abcd"))
-    return np.column_stack((np.broadcast_to(v1, c1_values.shape), np.broadcast_to(v2, c1_values.shape)))
+def sweep_targets(settings, limits=None, fixed=None):
+    """The physical (V1, V2) of every point the sweep measures, in the order the sweep worker
+    visits them. Points beyond a channel limit are skipped, as in the sweep (gate_sweep_plan)."""
+    params = sweep_parameters(settings, normalize_gate_outputs(settings.get("gate_outputs")), limits, fixed)
+    params.update(sweep_mode=settings["sweep_mode"], serpentine=bool(settings.get("serpentine")))
+    plan = dgs.plan_sweep(params)
+    return np.array([(plan.v1[j, i], plan.v2[j, i]) for i, j in plan.order], dtype=float)
 
 
-def entry_estimate(settings, start, rates, *, frames, overhead, end_ramp=False):
+def entry_estimate(settings, start, rates, *, frames, overhead, end_ramp=False, limits=None, fixed=None):
     """(seconds, (V1, V2) afterwards): the Expected End model of sweep_timing, plus the end ramp."""
-    targets = sweep_targets(settings)
+    targets = sweep_targets(settings, limits, fixed)
     estimate = SweepEstimate(targets, start, rates, exposure=float(settings["exposure_time"]),
                              frames=frames, settling=float(settings["settling_time"]), overhead=overhead)
     seconds = estimate.total()
@@ -291,9 +315,12 @@ class DualGateQueueAdapter(QueueAdapter):
 
     def problems(self, settings):
         w = self.window
-        return entry_problems(settings, gate_outputs=w.gate_outputs, gate_limits=w.gate_limits(),
+        return entry_problems(settings, gate_outputs=w.gate_outputs, limits=measurement_setup.limits(),
+                              fixed=cl.known_setpoints(),
                               source_modes=(w.ch1_mode.currentText(), w.ch2_mode.currentText()),
-                              dac_connected=getattr(w.station, "dac", None) is not None)
+                              dac_connected=getattr(w.station, "dac", None) is not None,
+                              variables=measurement_setup.variables(),
+                              keysight_only=not w.allow_dac_gate_outputs)
 
     def summary(self, settings):
         return entry_summary(settings)
@@ -308,7 +335,8 @@ class DualGateQueueAdapter(QueueAdapter):
             stored = stored_point_overhead(os.path.join(root, "value_storage"))
             overhead = default_point_overhead(frames) if stored is None else stored
             rates = (float(self.window.ch1_ramp_rate.value()), float(self.window.ch2_ramp_rate.value()))
-            return entry_estimate(settings, start, rates, frames=frames, overhead=overhead, end_ramp=end_ramp)
+            return entry_estimate(settings, start, rates, frames=frames, overhead=overhead, end_ramp=end_ramp,
+                                  limits=measurement_setup.limits(), fixed=cl.known_setpoints())
         except Exception:
             return None, start
 
@@ -340,6 +368,13 @@ class DualGateQueueAdapter(QueueAdapter):
         # What on_timing_params_changed and on_sweep_range_changed do after an edit.
         w.stored_settings["exposure_time"] = w.exposure_box.value()
         w.stored_settings["settling_time"] = w.settling_box.value()
+        # The axes: the setup's variables of the entry's names (problems() checks that they still
+        # give the entry's matrix), which also put their coefficients in the matrix fields.
+        for axis in (1, 2):
+            combo = getattr(w, f"c{axis}_axis_combo")
+            with QtCore.QSignalBlocker(combo):
+                combo.set_name(settings[f"c{axis}_name"])
+        w.apply_axis_variables()
         w.update_step_calculations()
         w.update_variable_names()
         w.update_coordinates_from_ui()
@@ -404,6 +439,8 @@ class DualGateQueueAdapter(QueueAdapter):
         return {
             "gate_outputs": {str(axis): w.gate_outputs[axis] for axis in (1, 2)},
             "gate_limits_V": {str(axis): list(window) for axis, window in w.gate_limits().items()},
+            "channel_limits": measurement_setup.limits().to_dict(),
+            "sample_name": measurement_setup.sample_name(),
             "ramp_rates_V_per_s": {"1": w.ch1_ramp_rate.value(), "2": w.ch2_ramp_rate.value()},
             "current_limits_A": current_limits,
             "source_modes": {"1": w.ch1_mode.currentText(), "2": w.ch2_mode.currentText()},

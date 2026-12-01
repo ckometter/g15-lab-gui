@@ -42,10 +42,17 @@ The other lock-in reads the voltage, so the two can be swapped in the GUI.
   divider**. R4 does not depend on the divider or the **Series resistor**.
 - **Electrodes and limits**: the defaults follow the script. The back gate is
   on DAC0 and the top gate on DAC1. The sample is not driven: it is grounded
-  through the lock-in or preamp and held at 0 V. Coordinates are direct
-  (x = V_top slow, y = V_bottom fast, -0.8..0 V × -4.5..0 V). The limits are
-  the script station's: |Vt − Vs| ≤ 0.8 V, |Vb − Vs| ≤ 10 V and |V| ≤ 10 V.
-  The n0/p0 coordinates (the scripts' `RotatedBasis`) are available too.
+  through the lock-in or preamp and held at 0 V. The axes are the gates'
+  outputs (x = DAC1, the top gate, slow; y = DAC0, the back gate, fast;
+  -0.8..0 V × -4.5..0 V). The limits are
+  the channel limits of the Measurement setup, for the outputs the electrodes
+  are wired to ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md)); the script
+  station's (top gate ±0.8 V and back gate ±10 V, with the sample at 0 V) are
+  set there as those outputs' windows. Until 26 Nov 2026 the tab had its own
+  Max |V| and dielectric limits, the top one 0.8 V by default.
+  Any sweep variables of the Measurement setup over the wired outputs can be
+  the axes instead, such as the scripts' n0/p0 (`RotatedBasis`), with others held
+  at a value ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md#sweep-variables)).
 - **Time constant**: *Keep front-panel value* (default), or a value applied to
   both lock-ins at Begin.
 - **Point settle**: N × the longer time constant (default 3, the script's
@@ -106,13 +113,14 @@ The other lock-in reads the voltage, so the two can be swapped in the GUI.
 
 **Save Dataset** proposes names like
 `2026_11_11_transport_4pt_V_top_m0p8-0V_V_bottom_m4p5-0V_20x40_141500.h5` in
-`data/YYYY-MM-DD/`. Autosaves go to `data/YYYY-MM-DD/autosave/`, with
+`YYYY-MM-DD/` in the Measurement setup's data folder (`data/` in the code folder
+by default). Autosaves go to `YYYY-MM-DD/autosave/` there, with
 `_interrupted` after a stop or error. **Open saved…** displays a file without
 sending anything to the instruments.
 
 | Dataset | Meaning |
 |---|---|
-| `x_coords`, `y_coords`, `target_v_*`, `n0`, `p0` | the sweep grid, as in capacitance files |
+| `x_coords`, `y_coords`, `target_v_*`, `x_values`, `y_values` | the sweep grid, as in capacitance files (`n0`, `p0` until 27 Nov 2026) |
 | `resistance_4pt` | R4 = `voltage_x / current_x` (Ω) |
 | `resistance_2pt` | R2 = `excitation_V_rms / current_x - series_resistance_ohm` (Ω) |
 | `current_x`, `current_y` | sample current (A), after the preamp conversion |
@@ -161,8 +169,8 @@ model. The simulation never reconfigures a physical lock-in.
 
 ## Potentially dangerous
 
-- The default limits are the script station's (top gate ±0.8 V, back gate
-  ±10 V), not a guarantee for another device.
+- The limits are only what the Measurement setup holds for the wired outputs;
+  check them for this device before measuring.
 - **Set the excitation at Begin** writes the sine amplitude, up to 5 V rms;
   with a small series resistor that drives a large current.
 - Autorange changes the lock-in sensitivity during the run.

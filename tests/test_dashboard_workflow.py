@@ -16,6 +16,11 @@ import numpy as np
 from PyQt6 import QtCore, QtWidgets, QtTest
 from qcodes.station import Station
 from lab_gui import LabMainWindow
+import channel_limits as cl
+import measurement_setup as ms
+import sweep_variables as sv
+from limits_helpers import use_setup
+from measurements.setup_window import hub as setup_hub
 from measurements.position_tab import PositionTab
 from scanner_safety import MAX_RAMP_RATE
 from station_devices import configure_device, remove_device
@@ -844,85 +849,93 @@ class DashboardWorkflowTests(unittest.TestCase):
             self.wait_for(lambda: not window.is_running, timeout=20)
         self.errors.assert_not_called()
 
-    def set_gate_limits(self, window, ch1, ch2):
-        """Set each channel's (lowest, highest) voltage as typed into the panel."""
-        for axis, window_limits in ((1, ch1), (2, ch2)):
-            for box, value in zip(window.gate_limit_boxes[axis], window_limits):
-                box.setValue(value)
-        window.on_gate_limits_changed()
+    def set_channel_limits(self, ch1, ch2, differences=()):
+        """The Measurement setup's limits for Keysight CH1 and CH2, the Dual-Gate gates by default,
+        and its sweep variables VG1 = CH1 + CH2 and VG2 = CH1 - CH2."""
+        variables = (sv.Variable.define("VG1", {"smu:1": 1, "smu:2": 1}),
+                     sv.Variable.define("VG2", {"smu:1": 1, "smu:2": -1}))
+        use_setup(self, {"smu:1": ch1, "smu:2": ch2}, differences=differences, sample_name="G15",
+                  variables=variables)
+        setup_hub().changed.emit()
 
-    def limit_values(self, window):
-        return tuple(tuple(box.value() for box in window.gate_limit_boxes[axis]) for axis in (1, 2))
-
-    def test_gate_limits_block_a_matrix_sweep_outside_them_and_are_saved(self):
+    def test_channel_limits_skip_matrix_points_outside_them_and_are_saved(self):
         window = self.gate_sweep((3, 3))
-        self.assertEqual(self.limit_values(window), ((-1, 1), (-1, 1)))  # Default until set.
+        self.set_channel_limits((-1, 1), (-1, 1))
+        self.assertIn("Limits: CH1 -1 V to +1 V · CH2 -1 V to +1 V", window.limits_line.label.text())
         # VG1 = ch1 + ch2 and VG2 = ch1 - ch2: ch1 = (VG1 + VG2) / 2 runs from 0 to +0.4 V and
-        # ch2 = (VG1 - VG2) / 2 from -0.2 to +0.2 V.
-        for name, value in (("coeff_a", 1), ("coeff_b", 1), ("coeff_c", 1), ("coeff_d", -1)):
-            getattr(window, name).setValue(value)
+        # ch2 = (VG1 - VG2) / 2 from -0.2 to +0.2 V. The matrix comes from the setup's variables.
+        for axis, name in ((1, "VG1"), (2, "VG2")):
+            combo = getattr(window, f"c{axis}_axis_combo")
+            combo.setCurrentIndex(combo.findText(name))
+        self.assertEqual([getattr(window, f"coeff_{key}").value() for key in "abcd"], [1, 1, 1, -1])
         for axis in (1, 2):
             getattr(window, f"c{axis}_end").setValue(0.4)
-        self.set_gate_limits(window, (-210, 0.3), (-210, 210))
+        # Until 26 Nov 2026 a point beyond a limit disabled the sweep; now only that point is skipped.
+        self.set_channel_limits((-210, 0.3), (-210, 210))
         window.on_sweep_range_changed()
-        self.assertIn("Sweep disabled: Channel 1 would reach +0.4 V, above its highest allowed +0.3 V",
+        self.assertIn("ch1: +0.000 to +0.300 V, ch2: -0.200 to +0.200 V · 8 of 9 points within the limits; 1 skipped",
                       window.det_label.text())
-        self.assertFalse(window.begin_btn.isEnabled())
-        window.begin_sweep()
-        self.assertFalse(window.is_running)
-        self.errors.assert_called_once()
-        self.assertIn("Channel 1 would reach +0.4 V", self.errors.call_args.args[2])
-        self.assertEqual((self.station.smu.ch1.volt(), self.station.smu.ch2.volt()), (0.0, 0.0))
-        # The negative side has its own limit.
-        self.set_gate_limits(window, (-210, 0.4), (-0.1, 210))
-        self.assertIn("Sweep disabled: Channel 2 would reach -0.2 V, below its lowest allowed -0.1 V",
-                      window.det_label.text())
-        self.assertFalse(window.begin_btn.isEnabled())
-        # Inside both windows the panel shows each channel's range, and the sweep runs.
-        self.set_gate_limits(window, (-210, 0.4), (-0.2, 210))
-        self.assertIn("ch1: +0.000 to +0.400 V, ch2: -0.200 to +0.200 V", window.det_label.text())
         self.assertTrue(window.begin_btn.isEnabled())
+        # The negative side has its own limit.
+        self.set_channel_limits((-210, 0.4), (-0.1, 210))
+        self.assertIn("ch2: -0.100 to +0.200 V · 8 of 9 points within the limits", window.det_label.text())
+        # Inside both windows every point is measured.
+        self.set_channel_limits((-210, 0.4), (-0.2, 210))
+        self.assertIn("ch1: +0.000 to +0.400 V, ch2: -0.200 to +0.200 V", window.det_label.text())
+        self.assertNotIn("skipped", window.det_label.text())
+        # A difference limit between the gates: |ch1 - ch2| = |VG2| up to 0.25 V leaves out the row VG2 = 0.4 V.
+        self.set_channel_limits((-1, 1), (-1, 1), [("smu:1", "smu:2", 0.25)])
+        self.assertIn("6 of 9 points within the limits; 3 skipped", window.det_label.text())
+        self.assertIn("|CH1 − CH2| ≤ 0.25 V", window.limits_line.label.text())
+        # A sweep with ch1 at most +0.3 V measures all but VG1 = VG2 = 0.4 V (ch1 = +0.4 V).
+        self.set_channel_limits((-210, 0.3), (-210, 210))
         window.begin_sweep()
-        self.assertFalse(any(box.isEnabled() for box in window.gate_limit_boxes[1]))
+        self.assertFalse(window.limits_line.button.isEnabled())
         self.wait_for(lambda: not window.is_running, timeout=10)
-        self.assertTrue(np.all(window.data_measured_mask))
-        self.assertTrue(all(box.isEnabled() for box in window.gate_limit_boxes[1]))
+        expected = np.ones((3, 3), dtype=bool)
+        expected[2, 2] = False
+        np.testing.assert_array_equal(window.data_measured_mask, expected)
+        self.assertTrue(window.limits_line.button.isEnabled())
+        # The limits are the Measurement setup's: value_storage no longer holds them.
         stored = json.loads((self.directory / "value_storage").read_text())["dual_gate"]
-        self.assertEqual(tuple(stored[key] for key in ("v1_min", "v1_max", "v2_min", "v2_max")),
-                         (-210, 0.4, -0.2, 210))
+        self.assertFalse({"v1_min", "v1_max", "v2_min", "v2_max"} & set(stored))
         files = list(self.directory.rglob("*gate_sweep*.h5"))
         self.assertEqual(len(files), 1)
         with h5py.File(files[0]) as data:
             self.assertEqual(tuple(data.attrs[f"gate_limit_ch{axis}_{side}_V"]
-                                   for axis in (1, 2) for side in ("min", "max")), (-210, 0.4, -0.2, 210))
-            self.assertLessEqual(np.max(data["v1_grid"][()]), 0.4 + 1e-9)
-            self.assertGreaterEqual(np.min(data["v2_grid"][()]), -0.2 - 1e-9)
-        self.errors.assert_called_once()
-        # The saved limits come back after a reload; an unusable side gets the default (-1 V / +1 V).
-        self.set_gate_limits(window, (-5, 5), (-5, 5))
-        (self.directory / "value_storage").write_text(json.dumps({"dual_gate": {
-            **stored, "v1_min": -0.7, "v1_max": "unusable", "v2_min": 5, "v2_max": 3}}))
-        window.reload_gui_from_storage()
-        self.assertEqual(self.limit_values(window), ((-0.7, 1), (-1, 3)))
+                                   for axis in (1, 2) for side in ("min", "max")), (-210, 0.3, -210, 210))
+            self.assertEqual(data.attrs["sample_name"], "G15")
+            recorded = cl.ChannelLimits.from_dict(json.loads(data.attrs["channel_limits_json"]))
+            self.assertEqual(recorded.window("smu:1"), (-210.0, 0.3))
+            np.testing.assert_array_equal(data["in_limits_mask"][()], expected)
+            np.testing.assert_array_equal(data["measured_mask"][()], expected)
+            # The skipped point holds no data; v1_grid keeps the voltage it would have needed.
+            for name in ("spectra", "raw_intensities", "current_ch1", "current_ch2",
+                         "measured_volt_ch1", "measured_volt_ch2", "measured_b"):
+                self.assertTrue(np.isnan(data[name][2, 2]).all(), name)
+                self.assertTrue(np.isfinite(data[name][()][expected]).all(), name)
+            self.assertLessEqual(np.max(data["measured_volt_ch1"][()][expected]), 0.3 + 1e-9)
+            self.assertAlmostEqual(data["v1_grid"][2, 2], 0.4)
+        self.errors.assert_not_called()
 
-    def test_manual_setpoint_or_switch_on_outside_the_gate_limits_is_refused(self):
+    def test_manual_setpoint_or_switch_on_outside_the_channel_limits_is_refused(self):
         window = self.gate_sweep((2, 2))
         smu = self.station.smu
+        self.set_channel_limits((-1, 1), (-1, 1))
         with patch.object(QtWidgets.QMessageBox, "warning") as warning:
-            # The default window is -1 V to +1 V.
             window.ch2_setpoint.setValue(1.5)
             window.on_setpoint_enter(2)
             QtTest.QTest.qWait(200)
             self.assertEqual(smu.ch2.volt(), 0.0)
-            self.assertIn("Channel 2 would reach +1.5 V, above its highest allowed +1 V", warning.call_args.args[2])
-            self.set_gate_limits(window, (-0.3, 0.2), (-0.2, 0.2))
+            self.assertIn("Keysight CH2 would reach +1.5 V, above its highest allowed +1 V", warning.call_args.args[2])
+            self.set_channel_limits((-0.3, 0.2), (-0.2, 0.2))
             for value, message in ((0.5, "+0.5 V, above its highest allowed +0.2 V"),
                                    (-0.4, "-0.4 V, below its lowest allowed -0.3 V")):
                 window.ch1_setpoint.setValue(value)
                 window.on_setpoint_enter(1)
                 QtTest.QTest.qWait(200)
                 self.assertEqual(smu.ch1.volt(), 0.0)
-                self.assertIn(f"The setpoint is refused. Channel 1 would reach {message}", warning.call_args.args[2])
+                self.assertIn(f"The setpoint is refused. Keysight CH1 would reach {message}", warning.call_args.args[2])
             window.ch1_setpoint.setValue(0.1)
             window.on_setpoint_enter(1)
             self.wait_for(lambda: smu.ch1.volt() == 0.1)
@@ -935,10 +948,82 @@ class DashboardWorkflowTests(unittest.TestCase):
             warning.reset_mock()
             window.ch2_out_btn.click()
             QtTest.QTest.qWait(200)
-            self.assertIn("The output switch-on is refused. Channel 2 would reach +0.5 V", warning.call_args.args[2])
+            self.assertIn("The output switch-on is refused. Keysight CH2 would reach +0.5 V", warning.call_args.args[2])
             self.assertFalse(smu.ch2.output())
             self.assertFalse(window.ch2_out_btn.isChecked())
         self.errors.assert_not_called()
+
+    def test_a_manual_setpoint_keeps_a_difference_limit_with_the_other_gate(self):
+        window = self.gate_sweep((2, 2))
+        self.set_channel_limits((-1, 1), (-1, 1), [("smu:1", "smu:2", 0.15)])
+        with patch.object(QtWidgets.QMessageBox, "warning") as warning:
+            window.ch1_setpoint.setValue(0.2)
+            window.on_setpoint_enter(1)
+            QtTest.QTest.qWait(200)
+            self.assertEqual(self.station.smu.ch1.volt(), 0.0)
+            self.assertIn("The setpoint is refused. |CH1 - CH2| would reach 0.2 V, above its limit of 0.15 V",
+                          warning.call_args.args[2])
+        self.errors.assert_not_called()
+
+    def fake_setup_dialog(self, result):
+        """Replace the Measurement setup window: it answers OK with ``result``, or Cancel (None)."""
+        opened = []
+
+        class FakeDialog:
+            def __init__(self, setup, **kwargs):
+                opened.append((setup, kwargs))
+                self.result_setup = result
+
+            def exec(self):
+                return (QtWidgets.QDialog.DialogCode.Accepted if result is not None
+                        else QtWidgets.QDialog.DialogCode.Rejected)
+
+        self.context.enter_context(patch("lab_gui.MeasurementSetupDialog", FakeDialog))
+        self.context.enter_context(patch.object(ms, "CODE_DIR", self.directory))
+        self.addCleanup(ms.reset)
+        return opened
+
+    def test_the_first_open_asks_for_the_setup_which_every_tab_then_uses(self):
+        guard = cl.install(cl.ChannelLimits(), confirmed=())  # as at startup: outputs only toward 0 V
+        self.addCleanup(cl.uninstall)
+        setup = ms.MeasurementSetup("G15", str(self.directory / "G15 data"),
+                                    cl.ChannelLimits({"smu:1": (-0.3, 0.3), "dac:0": (-4, 4.7)},
+                                                     {"dac:0": "top gate"}))
+        opened = self.fake_setup_dialog(setup)
+        self.dashboard.setup_note = "First start with the Measurement setup"
+        self.assertTrue(self.dashboard.confirm_setup_on_open())
+        self.assertEqual(opened[0][1]["note"], "First start with the Measurement setup")
+        self.assertEqual(ms.current(), setup)
+        self.assertEqual(ms.load_setup(self.directory), (setup, ""))  # saved next to the code
+        self.assertTrue(all(guard.is_confirmed(name) for name in cl.INSTRUMENTS))
+        self.assertIn("Sample: G15", self.dashboard.setup_label.text())
+        self.assertIn("CH1 ±0.3", self.dashboard.setup_label.text())
+        self.assertIn("CH1 -0.3 V to +0.3 V", self.dashboard.dual_window.limits_line.label.text())
+        self.assertIn("DAC0 -4 V to +4.7 V", self.dashboard.capacitance_window.limits_line.label.text())
+        self.assertIn("CH1 -0.3 V to +0.3 V", self.dashboard.bv_window.limits_line.label.text())
+        # Once per start: returning from the Device Manager does not ask again.
+        self.assertTrue(self.dashboard.confirm_setup_on_open())
+        self.assertEqual(len(opened), 1)
+        # Files go to the setup's data folder.
+        from measurement_data_paths import measurement_data_dir
+        self.assertTrue(Path(measurement_data_dir(self.directory)).is_relative_to(self.directory / "G15 data"))
+
+    def test_cancel_keeps_the_dashboard_closed_and_the_limits_unconfirmed(self):
+        guard = cl.install(cl.ChannelLimits(), confirmed=())
+        self.addCleanup(cl.uninstall)
+        self.fake_setup_dialog(None)
+        self.assertFalse(self.dashboard.confirm_setup_on_open())
+        self.assertFalse(self.dashboard.setup_confirmed)
+        self.assertEqual(guard.unconfirmed(), cl.INSTRUMENTS)
+        self.assertFalse((self.directory / ms.SETUP_FILENAME).exists())
+
+    def test_the_setup_cannot_change_while_a_measurement_runs(self):
+        opened = self.fake_setup_dialog(ms.MeasurementSetup("G15"))
+        with patch.object(self.dashboard, "measurement_active", return_value=True), \
+                patch.object(QtWidgets.QMessageBox, "information") as info:
+            self.assertFalse(self.dashboard.edit_measurement_setup())
+        self.assertEqual(opened, [])
+        self.assertIn("cannot change while a measurement", info.call_args.args[2])
 
     def test_dgs_optional_end_ramp_returns_gates_to_zero_and_is_persisted(self):
         window = self.dashboard.dual_window

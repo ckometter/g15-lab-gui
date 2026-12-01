@@ -59,6 +59,17 @@ from position_dgs import PositionScanStore
 
 
 REPO_DIR = Path(__file__).resolve().parent
+
+
+def default_folder():
+    """The Measurement setup's data folder (read-only), where the dashboard saves files."""
+    try:
+        import measurement_setup
+        return measurement_setup.load_setup(REPO_DIR)[0].folder(REPO_DIR)
+    except Exception:
+        return REPO_DIR / 'data'
+
+
 # One tab per measurement tab of the dashboard that saves files, in the dashboard's order.
 TAB_TITLES = {'spectrum': 'Spectrum', 'dgs': 'Dual-Gate Sweep', 'bv': 'B/V Sweep', 'vector_map': 'Vector Map',
               'scalar_map': 'Scalar Map', 'position_dgs': 'Position DGS', 'capacitance': 'Capacitance',
@@ -271,8 +282,8 @@ def _read_bv(f, result):
     result['data'] = {**_spectra_fields(f, shape, energy.size),
                       **_grid_fields(f, shape, ('current_ch1', 'current_ch2', 'measured_mask'),
                                      ('measured_v1', 'measured_v2', 'measured_b'))}
-    result['control'] = [float(f.attrs[name]) if name in f.attrs else None
-                         for name in ('control_coeff_ch1', 'control_coeff_ch2')]
+    # What v_coords is: the swept variable, or "Control" (= a*CH1 + b*CH2) before 27 Nov 2026.
+    result['control_name'] = _text(f.attrs['control_variable']) if 'control_variable' in f.attrs else 'Control'
     return result
 
 
@@ -344,6 +355,9 @@ def _read_file(f, path, position=None):
         if grid.shape != gate_shape:
             raise ValueError(f'{name} shape does not match the gate coordinates.')
         result['grids'][name] = grid
+    # Gate points within the channel limits; the others were skipped (files since 26 Nov 2026).
+    in_limits = np.asarray(f['in_limits_mask'], dtype=bool) if 'in_limits_mask' in f else None
+    result['in_limits'] = in_limits if in_limits is not None and in_limits.shape == gate_shape else None
     if kind == 'position_dgs':
         result['scan_x'], result['scan_y'] = _axis(f, 'x_voltages'), _axis(f, 'y_voltages')
         shape = (len(result['scan_y']), len(result['scan_x'])) + gate_shape
@@ -440,15 +454,27 @@ def describe(data):
         axes = data['axes']
         gates = (f"{len(axes['c1_coords'])} x {len(axes['c2_coords'])} gates, "
                  f"{len(axes['energy_axis'])} spectral samples")
+        in_limits = data.get('in_limits')
+        skipped = 0 if in_limits is None else int(in_limits.size - np.count_nonzero(in_limits))
         if kind == 'dgs':
             mask = data['data']['measured_mask']
-            text = f'{TAB_TITLES[kind]}: {gates}; {np.count_nonzero(mask)} / {mask.size} gate points measured'
+            if skipped:
+                text = (f'{TAB_TITLES[kind]}: {gates}; {np.count_nonzero(mask)} / {np.count_nonzero(in_limits)} '
+                        f'gate points within the channel limits measured, {skipped} beyond them skipped')
+            else:
+                text = f'{TAB_TITLES[kind]}: {gates}; {np.count_nonzero(mask)} / {mask.size} gate points measured'
         else:
+            if skipped:
+                gates += f' ({skipped} beyond the channel limits skipped)'
             counts = data['position_counts']
             text = (f'{TAB_TITLES[kind]}: {counts.shape[1]} x {counts.shape[0]} positions, {gates}; '
                     f'{np.count_nonzero(counts)} / {counts.size} positions with data')
             if 'status' in data['attrs']:
                 text += f"; recorded status {_text(data['attrs']['status'])}"
+    # Files since 26 Nov 2026 record the Measurement setup's sample name.
+    sample = _text((data.get('attrs') or {}).get('sample_name', '')).strip()
+    if sample:
+        text += f'; sample {sample}'
     if data.get('changing'):
         text += ' (the file changed while it was read)'
     return text
@@ -878,9 +904,9 @@ def _show_bv(window, data):
     for prefix, coords in (('v', window.v_coords), ('b', window.b_coords)):
         for suffix, value in (('start', coords[0]), ('end', coords[-1]), ('pts', len(coords))):
             _set_control(getattr(window, f'{prefix}_{suffix}'), value)
-    for box, value in zip((window.control_coeff_ch1, window.control_coeff_ch2), data['control']):
-        if value is not None:
-            _set_control(box, value)
+    with QtCore.QSignalBlocker(window.sweep_variable_combo):
+        window.sweep_variable_combo.set_name(data['control_name'])
+    window.update_variable_names()
     redraw_gate_data(window, initialize_regions=True)
 
 
@@ -893,7 +919,13 @@ def _show_map(window, data):
     if 'measured_b' not in data['data']:
         window.data_measured_b = np.zeros(shape)
     for combo, key in ((window.x_param_cb, 'x_param'), (window.y_param_cb, 'y_param')):
-        index = combo.findText(str(data['params'].get(key, '')))
+        name = str(data['params'].get(key, ''))
+        if hasattr(combo, 'set_name') and name:
+            # A sweep variable chooser shows the file's name even when this setup has no such variable.
+            with QtCore.QSignalBlocker(combo):
+                combo.set_name(name)
+            continue
+        index = combo.findText(name)
         if index >= 0:
             _set_control(combo, index)
     if data['kind'] == 'vector_map':
@@ -1073,7 +1105,7 @@ class DataPlotterWindow(QtWidgets.QMainWindow):
         from gui_safety import install_parameter_wheel_guard
         install_parameter_wheel_guard(self)
         self._open_browser()
-        start = Path(start) if start else REPO_DIR / 'data'
+        start = Path(start) if start else default_folder()
         if start.is_file():
             self.set_folder(start.parent)
             QtCore.QTimer.singleShot(0, lambda: self.load_file(start))

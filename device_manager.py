@@ -9,7 +9,10 @@ from datetime import datetime
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
+import channel_limits
+import measurement_setup
 import station_setup
+from measurements.setup_window import hub as setup_hub
 from station_devices import DEVICE_LABELS, DEVICE_NAMES, configure_device, ensure_simulated_devices
 from drivers.qpg_uvoltdaq import INITIALIZE_RAMP_RATE_V_PER_S, READBACK_TOLERANCE_V
 from gate_safety import GATE_MAX_RAMP_STEP_V
@@ -175,6 +178,9 @@ class DeviceManagerWindow(QtWidgets.QMainWindow):
         self.connect_buttons = {}
         self.dashboard = None
         self._last_health = None
+        # The Keysight and uVoltDAQ objects last seen: a new physical one asks for its limits.
+        self._output_instruments = {}
+        self._limit_prompts = set()
         self.setWindowTitle("G15 Lab Device Manager")
         self.resize(1120, 940)
         self.setMinimumSize(1000, 780)
@@ -401,7 +407,39 @@ class DeviceManagerWindow(QtWidgets.QMainWindow):
         if name == "camera":
             self.spectrometer_info.setText(f"Spectrometer: {status}\n{details.splitlines()[0] if details else 'See device details below.'}")
         self.append_log(f"\n[{datetime.now().astimezone().isoformat(timespec='seconds')}] {DEVICE_LABELS[name]}: {status}\n{details}\n")
+        if name in channel_limits.INSTRUMENTS:
+            self.note_output_instrument(name)
         self.update_summary()
+
+    def note_output_instrument(self, name):
+        """A Keysight or uVoltDAQ that just connected as physical hardware: until its limits are
+        confirmed again (asked when the device check ends), its outputs only move toward 0 V."""
+        component = self.station.components.get(name)
+        previous = self._output_instruments.get(name)
+        self._output_instruments[name] = component
+        if component is not None and component is not previous:
+            # A new Keysight takes the Measurement setup's current limits (confirmed before any ramp).
+            measurement_setup.apply_output_settings(self.station)
+        if component is None or component is previous or getattr(component, "simulated", True):
+            return
+        guard = channel_limits.guard()
+        if guard is not None:
+            guard.unconfirm(name)
+        self._limit_prompts.add(name)
+        setup_hub().changed.emit()
+
+    def ask_for_limits(self):
+        """Ask for the limits of the instruments that connected, once the dashboard's setup was
+        confirmed (before that, opening the dashboard asks for everything)."""
+        pending, self._limit_prompts = sorted(self._limit_prompts), set()
+        dashboard = self.dashboard
+        if not pending or dashboard is None or not getattr(dashboard, "setup_confirmed", False):
+            return
+        names = " and the ".join(channel_limits.INSTRUMENT_NAMES[name] for name in pending)
+        dashboard.edit_measurement_setup(
+            note=(f"The {names} just connected. Check the limits of its outputs (marked blue) before "
+                  "you measure; until you confirm them, they only move toward 0 V."),
+            focus=pending[0], parent=self)
 
     def on_worker_finished(self):
         if self.worker is not None:
@@ -415,6 +453,7 @@ class DeviceManagerWindow(QtWidgets.QMainWindow):
             button.setText("Connect / Retry")
         self.dashboard_button.setEnabled(True)
         self.update_summary()
+        self.ask_for_limits()
 
     def fill_missing_devices(self):
         missing = [name for name in DEVICE_NAMES if name not in self.station.components]

@@ -11,6 +11,7 @@ import h5py
 import numpy as np
 
 import transport_lockin as tl
+from limits_helpers import use_setup, wide_limits
 from drivers.qpg_uvoltdaq import UVoltDacChannel
 from drivers.stanford_sr830 import CURRENT_SENSITIVITIES, StanfordSR830
 
@@ -144,10 +145,15 @@ class TransportDashboardTests(unittest.TestCase):
         self.dashboard.tab_widget.setCurrentIndex(TRANSPORT_TAB)
         window = self.dashboard.transport_window
         defaults = dict(x_points=5, y_points=4, line_settle=0.0)
+        max_ts = values.pop("max_ts", None)
+        if max_ts is not None:
+            # With the sample held at 0 V, the top gate's output window (DAC1 by default) bounds
+            # the voltage across its dielectric: the Measurement setup's, since 26 Nov 2026.
+            use_setup(self, wide_limits(dac_1=(-max_ts, max_ts)))
         defaults.update(values)
         widgets = {"x_points": window.x_points_spin, "y_points": window.y_points_spin,
                    "line_settle": window.line_settle_spin, "point_settle": window.point_settle_spin,
-                   "max_ts": window.max_ts_spin, "preamp": window.preamp_spin, "gain": window.voltage_gain_spin,
+                   "preamp": window.preamp_spin, "gain": window.voltage_gain_spin,
                    "series": window.series_spin}
         for key, value in defaults.items():
             widgets[key].setValue(value)
@@ -170,12 +176,12 @@ class TransportDashboardTests(unittest.TestCase):
         window = self.window(x_points=20, y_points=40)
         settings = window.collect_settings()
         self.assertEqual(settings["wiring"], {"top": "dac:1", "bottom": "dac:0", "sample": "none"})
-        self.assertEqual((settings["coordinate_mode"], settings["fixed"], settings["fast_axis"]),
-                         ("direct", "sample", "y"))
+        # The two gates' outputs as axes; the sample is held externally (through the lock-in).
+        self.assertEqual((settings["x_axis"], settings["y_axis"], settings["held"], settings["fast_axis"]),
+                         ("DAC1", "DAC0", [], "y"))
         plan = window.build_plan(settings)
         np.testing.assert_allclose(plan.x, np.linspace(-0.8, 0, 20))   # top gate, slow
         np.testing.assert_allclose(plan.y, np.linspace(-4.5, 0, 40))   # back gate, fast
-        self.assertEqual(settings["max_top_sample"], 0.8)
         self.assertTrue(window._preview_ok, window.preview_label.text())
 
     def test_simulated_map_saves_resistance_and_ramps_to_zero(self):
@@ -185,7 +191,7 @@ class TransportDashboardTests(unittest.TestCase):
         self.assertTrue(window.measured_mask.all())
         files = self.files()
         self.assertEqual(len(files), 1)
-        self.assertIn("transport_4pt_V_top_m0p8-0V_V_bottom_m4p5-0V_5x4", files[0].name)
+        self.assertIn("transport_4pt_DAC1_m0p8-0V_DAC0_m4p5-0V_5x4", files[0].name)
         with h5py.File(files[0]) as data:
             self.assertEqual(data.attrs["schema"], "g15/transport_lockin/1")
             self.assertEqual(data.attrs["status"], "complete")
@@ -289,7 +295,8 @@ class TransportDashboardTests(unittest.TestCase):
     def test_out_of_limit_top_gate_is_blocked_before_any_output_write(self):
         window = self.window(max_ts=0.5)
         self.assertFalse(window._preview_ok)
-        self.assertIn("dielectric limit", window.preview_label.text())
+        self.assertIn("uVoltDAQ DAC1 would reach -0.8 V, below its lowest allowed -0.5 V",
+                      window.preview_label.text())
         with patch.object(UVoltDacChannel, "_write_step") as write:
             window.begin_sweep()
             self.app.processEvents()

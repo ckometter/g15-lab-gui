@@ -8,7 +8,11 @@ if current_dir not in sys.path:
 
 from PyQt6 import QtWidgets, QtGui, QtCore
 
+import channel_limits
+import measurement_setup
 import station_setup
+from measurements.setup_window import MeasurementSetupDialog, compact_summary, confirmation_text
+from measurements.setup_window import hub as setup_hub
 from measurements.single_spectra_gui import SingleSpectraWindow
 from measurements.Dual_gate_sweep_gui import MainWindow as DualGateMainWindow
 from measurements.B_V_sweep_gui import BVSweepWindow
@@ -118,7 +122,26 @@ class LabMainWindow(QtWidgets.QMainWindow):
                                        'locks or writes files and never contacts devices.')
         self.plotter_button.clicked.connect(self.open_data_plotter)
         self.plotter_toolbar.addWidget(self.plotter_button)
+
+        # The Measurement setup (measurement_setup.py): sample name, data folder and channel
+        # limits for every tab. Asked when the dashboard first opens from the Device Manager.
+        self.setup_confirmed = False
+        self.setup_note = ""
+        self.setup_toolbar = QtWidgets.QToolBar('Measurement setup', self)
+        self.setup_toolbar.setMovable(False)
+        self.setup_button = QtWidgets.QPushButton('Measurement setup…')
+        self.setup_button.setToolTip('Sample name, data folder and channel limits, for every tab. '
+                                     'They can change only while nothing measures or ramps.')
+        self.setup_button.clicked.connect(lambda: self.edit_measurement_setup())
+        self.setup_toolbar.addWidget(self.setup_button)
+        self.setup_label = QtWidgets.QLabel()
+        self.setup_label.setContentsMargins(8, 0, 8, 0)
+        self.setup_toolbar.addWidget(self.setup_label)
+        self.addToolBar(self.setup_toolbar)
         self.addToolBar(self.plotter_toolbar)
+        setup_hub().edit_requested.connect(self.edit_measurement_setup)
+        setup_hub().changed.connect(self.refresh_setup_summary)
+        self.refresh_setup_summary()
 
         # Connect tab change signal to reload values from value_storage
         self.tab_widget.currentChanged.connect(self.on_tab_changed)
@@ -208,6 +231,73 @@ class LabMainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage(f'Could not start the Data plotter: {exc}', 10000)
             return
         self.statusBar().showMessage('Data plotter is starting as a separate, read-only program.', 6000)
+
+    # -- Measurement setup ------------------------------------------------------------
+    def setup_change_blocked(self):
+        """The setup never changes under a running measurement, queue or ramp."""
+        return (self.measurement_active() or bool(getattr(self.position_dgs_window, "is_running", False))
+                or any(window.busy() for window in self.gate_map_tabs.values()))
+
+    def refresh_setup_summary(self):
+        setup = measurement_setup.current()
+        if setup is None:
+            self.setup_label.setText("No measurement setup")
+            return
+        limits = setup.limits
+        warning = confirmation_text()
+        text = (f"Sample: {setup.sample_name or '—'}  ·  Data: {setup.folder()}  ·  "
+                f"Limits: {compact_summary(limits)}")
+        self.setup_label.setText(text + (f"  ·  {warning}" if warning else ""))
+        self.setup_label.setStyleSheet("color: #b45309; font-weight: bold;" if warning else "")
+        self.setup_label.setToolTip("\n".join(
+            [f"Sample: {setup.sample_name or '(none)'}", f"Data folder: {setup.folder()}"]
+            + [f"{limits.name(output)}: {limits.window_text(output)}" for output in channel_limits.OUTPUTS]
+            + [limit.text() for limit in limits.differences] + ([warning] if warning else [])))
+
+    def confirm_setup_on_open(self, parent=None):
+        """Opening the dashboard from the Device Manager asks for the Measurement setup once per
+        start (the sample, the data folder and the limits of this run). True to show it."""
+        if self.setup_confirmed:
+            return True
+        note = self.setup_note or ("Check the sample, the data folder and the limits before you "
+                                   "measure; the dashboard asks once each time it starts.")
+        return self.edit_measurement_setup(note=note, parent=parent)
+
+    def edit_measurement_setup(self, note="", focus=None, parent=None):
+        """Show the Measurement setup; on OK save it, use it in every tab and confirm the limits of
+        every instrument. Returns True when the user confirmed it."""
+        parent = parent or self
+        if self.setup_change_blocked():
+            QtWidgets.QMessageBox.information(
+                parent, "Measurement setup", "The setup cannot change while a measurement, the queue or a "
+                "ramp runs. Finish or stop it first.")
+            return False
+        setup = measurement_setup.current() or measurement_setup.load_setup()[0]
+        try:
+            setpoints = channel_limits.known_setpoints(read=True)
+        except Exception:
+            setpoints = {}
+        dialog = MeasurementSetupDialog(setup, parent=parent, note=note, focus=focus, setpoints=setpoints)
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted or dialog.result_setup is None:
+            return False
+        setup = dialog.result_setup
+        try:
+            measurement_setup.save_setup(setup)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(parent, "Measurement setup", f"The setup is used now, but it could not "
+                                          f"be saved ({exc}). The next start will ask with the old values.")
+        measurement_setup.apply(setup)
+        # The Keysight's current limits from the setup (it confirms them before any ramp).
+        measurement_setup.apply_output_settings(self.station)
+        guard = channel_limits.guard()
+        if guard is not None:
+            guard.confirm(*channel_limits.INSTRUMENTS)
+        self.setup_confirmed = True
+        self.setup_note = ""
+        print(f"Measurement setup: sample {setup.sample_name or '(none)'}, data in {setup.folder()}, "
+              f"limits {setup.limits.summary()}")
+        setup_hub().changed.emit()
+        return True
 
     def apply_theme(self):
         """Premium light theme styling matching Single Spectra applied globally to the main dashboard window, tab bar, and unstyled tabs."""
@@ -375,7 +465,9 @@ class LabMainWindow(QtWidgets.QMainWindow):
 
     def on_tab_changed(self, index):
         previous = getattr(self, 'current_tab_idx', 0)
-        if index != previous and self.measurement_active():
+        # The measurement queue opens the next entry's tab between runs (queue_panel.show_tab).
+        queue_switch = getattr(self, 'queue_tab_change', False)
+        if index != previous and self.measurement_active() and not queue_switch:
             live_alignment = (getattr(self.single_window, 'is_running', False)
                               and getattr(self.single_window, 'active_acquisition_mode', None) == 'continuous')
             if not ((live_alignment and index in (0, 5, 6)) or self.spectrum_navigation_allowed(index)):
@@ -511,6 +603,8 @@ class LabMainWindow(QtWidgets.QMainWindow):
         # Gate-map tabs: capacitance bridge and transport (sweeps, balances, AWG, manual electrode ramps)
         if any(window.busy() for window in self.gate_map_tabs.values()):
             meas_running = True
+        # The Measurement setup changes only while everything is idle.
+        self.setup_button.setEnabled(not meas_running)
 
         # 2. Control tab bar interaction
         current_idx = self.tab_widget.currentIndex()
@@ -652,6 +746,13 @@ class LabMainWindow(QtWidgets.QMainWindow):
         # The window closes now: end the queue. A queued run in progress is autosaved.
         if getattr(self, "queue_panel", None) is not None:
             self.queue_panel.abort("The dashboard was closed.")
+        # A closed dashboard no longer opens the Measurement setup or shows it.
+        for signal, slot in ((setup_hub().edit_requested, self.edit_measurement_setup),
+                             (setup_hub().changed, self.refresh_setup_summary)):
+            try:
+                signal.disconnect(slot)
+            except TypeError:
+                pass  # already disconnected
         self.lockout_timer.stop()
         self.levelmeter_worker.stop()
         self.levelmeter_worker.wait(3000)
@@ -774,11 +875,21 @@ class LabMainWindow(QtWidgets.QMainWindow):
 
     def setup_measurement_queue(self):
         """The measurement queue (docs/MEASUREMENT_QUEUE.md): a dock below the tabs, shown
-        from the status bar or by Add to queue on the Dual-Gate tab."""
+        from the status bar or by + Add to queue next to any measurement tab's Begin."""
+        from measurements import tab_queues as tq
         from measurements.dgs_queue import DualGateQueueAdapter
         from measurements.queue_panel import MeasurementQueuePanel
         adapter = DualGateQueueAdapter(self.dual_window, tab_index=1, parent=self)
-        self.queue_panel = MeasurementQueuePanel(self, {adapter.key: adapter})
+        adapters = [adapter,
+                    tq.SingleSpectrumQueueAdapter(self.single_window, 0, parent=self),
+                    tq.BVSweepQueueAdapter(self.bv_window, 2, parent=self),
+                    tq.VectorMapQueueAdapter(self.pl_map_window, 3, parent=self),
+                    tq.ScalarMapQueueAdapter(self.scalar_map_window, 4, parent=self),
+                    tq.PositionDGSQueueAdapter(self.position_dgs_window, tab_index=7, parent=self),
+                    tq.CapacitanceQueueAdapter(self.capacitance_window, CAPACITANCE_TAB, parent=self),
+                    tq.TransportQueueAdapter(self.transport_window, TRANSPORT_TAB, parent=self)]
+        self.queue_adapters = {queued.key: queued for queued in adapters}
+        self.queue_panel = MeasurementQueuePanel(self, self.queue_adapters)
         self.queue_dock = QtWidgets.QDockWidget("Measurement queue", self)
         self.queue_dock.setObjectName("measurement_queue_dock")
         self.queue_dock.setWidget(self.queue_panel)
@@ -790,17 +901,52 @@ class LabMainWindow(QtWidgets.QMainWindow):
         self.queue_button = QtWidgets.QToolButton()
         self.queue_button.setDefaultAction(toggle)
         self.statusBar().addPermanentWidget(self.queue_button)
-        # Next to Begin on the Dual-Gate tab only; Position DGS shares that tab's code, not this button.
-        window = self.dual_window
-        self.queue_add_button = QtWidgets.QPushButton("+ Add to queue")
-        self.queue_add_button.setToolTip(
-            "Add these sweep settings to the measurement queue, to run one after another later. "
-            "Ramp rates, current limits, outputs and voltage windows stay as set on this tab.")
-        self.queue_add_button.clicked.connect(lambda: self.queue_panel.add_from(adapter, show_dock=True))
-        layout = window.begin_btn.parentWidget().layout()
-        layout.insertWidget(layout.indexOf(window.begin_btn) + 1, self.queue_add_button)
-        self.queue_panel.add_buttons[self.queue_add_button] = adapter
+        # "+ Add to queue" next to every measurement tab's Begin (Single Spectra: Acquire).
+        self.queue_add_buttons = {}
+        for queued in adapters:
+            button = QtWidgets.QPushButton("+ Add to queue")
+            button.setToolTip(
+                f"Add these {queued.title} settings to the measurement queue, to run one after another "
+                "later. Wiring, outputs, current limits, ramp rates and the Measurement setup stay as set.")
+            button.clicked.connect(lambda _checked=False, a=queued: self.queue_panel.add_from(a, show_dock=True))
+            place_beside(queued.begin_button() if hasattr(queued, "begin_button") else queued.window.begin_btn,
+                         button)
+            self.queue_panel.add_buttons[button] = queued
+            self.queue_add_buttons[queued.key] = button
+        self.queue_add_button = self.queue_add_buttons[adapter.key]  # the Dual-Gate tab's
         self.queue_panel.update_buttons()
+
+
+def _containing_layout(layout, widget):
+    if layout is None:
+        return None
+    if layout.indexOf(widget) >= 0:
+        return layout
+    for index in range(layout.count()):
+        found = _containing_layout(layout.itemAt(index).layout(), widget)
+        if found is not None:
+            return found
+    return None
+
+
+def place_beside(widget, extra):
+    """Put ``extra`` right after ``widget`` in the layout that holds it (a row, a grid cell or a form)."""
+    parent = widget.parentWidget()
+    layout = _containing_layout(parent.layout() if parent is not None else None, widget)
+    if isinstance(layout, QtWidgets.QBoxLayout):
+        layout.insertWidget(layout.indexOf(widget) + 1, extra)
+        return
+    if isinstance(layout, QtWidgets.QGridLayout):
+        row, column, rows, columns = layout.getItemPosition(layout.indexOf(widget))
+        cell = QtWidgets.QWidget(parent)
+        box = QtWidgets.QHBoxLayout(cell)
+        box.setContentsMargins(0, 0, 0, 0)
+        layout.removeWidget(widget)
+        box.addWidget(widget)
+        box.addWidget(extra)
+        layout.addWidget(cell, row, column, rows, columns)
+        return
+    raise RuntimeError(f"No place for the queue button next to {widget.objectName() or widget.text()!r}.")
 
 
 def main():
@@ -825,7 +971,14 @@ def main():
 
     station = None
     try:
+        # The Measurement setup before any instrument: the drivers check every voltage step
+        # against its limits, and until the user confirms them (when the dashboard first
+        # opens) the outputs may only move toward 0 V.
+        setup, setup_note = measurement_setup.load_setup(current_dir)
+        channel_limits.install(setup.limits)
+        measurement_setup.apply(setup)
         station = create_station(os.path.join(current_dir, "my_measurement_data.db"))
+        measurement_setup.apply_output_settings(station)
         manager = None
 
         def open_dashboard():
@@ -835,6 +988,8 @@ def main():
                     dashboard = LabMainWindow(station, device_manager=manager)
                     manager.dashboard = dashboard
                     manager.dashboard_button.setText("Return to Measurement Dashboard")
+                if not dashboard.confirm_setup_on_open(parent=manager):
+                    return
                 dashboard.show()
                 dashboard.raise_()
                 dashboard.activateWindow()
@@ -851,6 +1006,7 @@ def main():
         sys.stdout, sys.stderr = stdout_stream, stderr_stream
         manager.fill_missing_devices()
         manager.dashboard = LabMainWindow(station, device_manager=manager)
+        manager.dashboard.setup_note = setup_note
         manager.show()
         try:
             return app.exec()

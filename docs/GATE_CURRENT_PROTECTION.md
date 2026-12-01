@@ -31,8 +31,10 @@ the values but never apply them to hardware automatically.
 The voltage range and ramp bounds remain configured in code. Both gate channels use the SMU range of -210 through +210 V **after**
 any coordinate calculation. A complete sweep is checked before motion starts;
 the driver also checks every requested voltage and its initial source readback.
-A rejected sweep is not silently clipped. Dual Gate Sweep adds a lowest and a
-highest voltage per gate, set in the GUI (see [Per-gate voltage limits](#per-gate-voltage-limits-dual-gate-sweep)).
+A rejected sweep is not silently clipped. Every output also has the lowest and
+highest voltage of the Measurement setup, for every tab (see
+[Channel limits in gate sweeps](#channel-limits-in-gate-sweeps) and
+[MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md)).
 
 Position DGS compliance fields remain read-only; voltage compliance in current
 source mode is also read-only. Incorrect readbacks remain visible in red; a
@@ -43,15 +45,17 @@ reload never set compliance, and saved-data plotting cannot edit it. Compliance
 editing is blocked during acquisition. DGS exports record the per-channel
 current limits confirmed for the measurement.
 
-Dual Gate stores its matrix in `dual_gate.coeff_a` through `coeff_d`. These
-take precedence over legacy DGS settings and old shared coefficients. Shared
-coefficients remain a compatibility mirror for map panels. B/V stores its
-two independent weights in `bv_sweep.control_coeff_ch1` and
-`bv_sweep.control_coeff_ch2`; changing either sweep leaves the other's
-coefficients intact. Renaming a DGS coordinate does not reset its coefficients.
-A saved singular DGS matrix opens with an inline explanation and undefined
-target grids. DGS acquisition remains blocked until its determinant is nonzero;
-the application does not silently substitute a different calibration.
+What the gate tabs sweep, their coordinates, is defined once for every tab: the
+**sweep variables** of the Measurement setup
+([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md#sweep-variables)), such as
+n0 = 0.7111·CH1 + 1.2889·CH2. Dual Gate's two axes are variables (or outputs);
+its matrix fields show their coefficients, read-only, and V1/V2 are driven by the
+outputs they use. Its value_storage keeps only the axes' names (`dual_gate.c1_name`,
+`c2_name`). Two axes that depend on each other, or that do not use exactly two
+outputs, block the sweep with the reason; the application does not substitute a
+different calibration. Until 27 Nov 2026 Dual Gate stored its own matrix
+(`coeff_a` … `coeff_d`), B/V its own control weights and the maps applied the
+shared matrix the wrong way round.
 
 All direct `channel.volt(...)` and `channel.set_r.volt(...)` writes share one
 ramp. It queries the actual source setpoint, checks protection, advances in
@@ -93,56 +97,78 @@ the driver, within the voltage cap.
   charging transients or dielectric breakdown.
 - Front-panel changes and other control programs remain outside this GUI's
   control. The driver checks protection before its next ramp/output operation.
-- DGS uses the inverse of its displayed matrix; map modules retain their direct
-  mapping. B/V defines one control, `C = a*CH1 + b*CH2`, with user-chosen weights.
-  It follows `CH1 = a*C/(a*a+b*b)` and `CH2 = b*C/(a*a+b*b)`, keeping the other
-  independent combination zero. With `a = b = 0.5`, both channels equal C.
-  B/V weights are stored separately from DGS; old B/V fixed-coordinate and
-  matrix settings do not define this new control. Both zero weights and any
-  resulting physical target outside the instrument range block acquisition.
-  A spectrum is acquired at each control/magnetic-field pair, and exports
-  record the acquisition weights and physical target grids.
+- Every gate tab solves the same equations for its targets
+  (`sweep_variables.solve`): its swept and held variables, which must be
+  independent and as many as the outputs they use. Dual Gate inverts its axes'
+  matrix (a·d − b·c ≠ 0); B/V sweeps one variable with others held,
+  for example n0 with p0 held at 0.3; the maps do the same for their gate axes. A
+  set that does not fix its outputs, or any physical target outside the instrument
+  range, blocks acquisition. A spectrum is acquired at each variable/field pair,
+  and exports record the variables' definitions, the held values and the physical
+  target grids. Until 27 Nov 2026 B/V swept `C = a*CH1 + b*CH2` with the other
+  combination at zero (`CH1 = a*C/(a*a+b*b)`, `CH2 = b*C/(a*a+b*b)`).
 - No physical instrument was used for validation. Recheck instrument readbacks
   after relaunch before using a sample.
 
-## Per-gate voltage limits (Dual Gate Sweep)
+## Channel limits in gate sweeps
 
-The **Gate Variable** box has a voltage window for each physical channel,
-after the matrix: **ch1 allowed from** [lowest] **to** [highest] **V**, and the
-same for ch2. The negative and positive sides are set separately, for example
--3 V to +4 V. The lowest is at most 0 V and the highest at least 0 V, because
-switching an output on and the optional end ramp pass through 0 V. They are
-saved as `dual_gate.v1_min`, `v1_max`, `v2_min` and `v2_max` (volts). The
-default is -1 V to +1 V for both channels (`DEFAULT_GATE_LIMITS_V` in
-`gate_safety.py`); it also replaces a missing or unusable saved value. Widen a
-window before sweeping or setting a gate beyond it.
+Every output has a lowest and a highest voltage, and pairs of outputs may have a
+difference limit, all set in the **Measurement setup** for every tab at once
+([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md)). Until 26 Nov 2026 Dual Gate Sweep
+had its own window per gate (**ch1/ch2 allowed from … to …**, saved as
+`dual_gate.v1_min` … `v2_max`), and Position DGS a separate copy of it. A gate
+gets the limits of the output driving it: Keysight CH1 or CH2, or a uVoltDAQ
+DAC, within the instrument's range (±210 V, ±10 V): the outputs the axis
+variables use. The tab shows them below the matrix, read-only, with a
+**Measurement setup…** button.
 
-- Below the matrix the tab shows the voltage range each channel will cover,
-  for example `ch1: -3.300 to +3.600 V`. When a sweep would take a channel outside
-  its window, the line names the channel, the voltage and the side, for example
-  `Sweep disabled: Channel 1 would reach +4.2 V, above its highest allowed +4 V.`,
-  and **Begin** is disabled. With a matrix, the corners of the swept rectangle
-  are the extremes.
+- A sweep measures only the grid points where both gates stay within their
+  limits, including a difference limit between their outputs and one with an
+  output the sweep does not drive (at its voltage when Begin is pressed). In
+  each row the fast axis runs from the first allowed point to the last, and rows
+  without one are skipped, so with a matrix the measured region need not be a
+  rectangle. Between two measured points V1 ramps and then V2, so each channel
+  only passes between two allowed values of its own window. With a difference
+  limit between the gates the sweep picks the order, or small steps, that keep it
+  on the way too. (Until 26 Nov 2026 a single point outside a window disabled the
+  whole sweep.) The logic is in [`gate_sweep_plan.py`](../gate_sweep_plan.py) and
+  `channel_limits.plan_moves`.
+- Below the matrix the tab shows the voltage range each channel covers over the
+  measured points, for example `ch1: -3.300 to +3.600 V`. When points are
+  skipped, the line turns amber and ends with, for example,
+  `13 of 25 points within the limits; 12 skipped`; the application log repeats
+  it when the sweep starts. Only when no point is within the limits does the
+  line read `Sweep disabled: No point of this sweep is within the channel limits
+  (channel 1 -1 to +1 V, channel 2 -1 to +1 V). ...`, and **Begin** is disabled.
 - The sweep is checked again before it starts and at every point before its
-  ramp; a point outside a window stops the sweep. Points are never clipped or
-  skipped.
-- A manual voltage setpoint outside the window is refused, and so is switching
-  an output on whose programmed setpoint is outside it. Ramping toward 0 V,
-  including the optional end ramp, stays inside the windows.
-- The windows are locked during a sweep and recorded in the file as
-  `gate_limit_ch1_min_V`, `gate_limit_ch1_max_V` and the same for ch2.
-- Position DGS uses its panel's windows for every pixel; changes made there are
-  not saved, like its other settings.
-- In current-source mode the voltage is bounded by the Keysight's voltage
-  compliance, not by these windows. A uVoltDAQ gate also keeps its +/-10 V range.
+  ramp; a point beyond a limit stops the sweep. Points are never clipped. The
+  Keysight and uVoltDAQ drivers check every voltage step as well.
+- In the saved file, skipped points are NaN in every per-point array.
+  `in_limits_mask` (`[c2, c1]`) is true for the points within the limits and
+  `measured_mask` for those measured, so a sweep that ended early can be told
+  apart from one that skipped points. A point that was not reached is NaN too
+  (until 26 Nov 2026 it was 0). `v1_grid` and `v2_grid` keep the voltages every
+  grid point would need, the skipped ones included.
+- A manual voltage setpoint beyond the limits is refused, and so is switching
+  an output on whose programmed setpoint is beyond them. Ramping toward 0 V,
+  including the optional end ramp, stays inside the limits.
+- The limits cannot change during a sweep. Files record the windows of the two
+  gates' outputs as `gate_limit_ch1_min_V`, `gate_limit_ch1_max_V` and the same
+  for ch2, and all limits as `channel_limits_json`.
+- Position DGS uses the same limits for every pixel.
+- In current-source mode the Keysight's voltage compliance is lowered to keep the
+  output within its window and its difference limits.
 
-## uVoltDAQ gate outputs in Dual Gate Sweep
+## uVoltDAQ gate outputs
 
-Each Dual Gate channel box has an **Output** selector. V1 is driven by Keysight
-CH1 or one uVoltDAQ DAC output (DAC0 to DAC3); V2 by Keysight CH2 or another DAC
-output. The Keysight is the default, and the choice is saved as
-`dual_gate.gate_output_1` and `dual_gate.gate_output_2`. Changing the selection
-never writes to an instrument: wire the gate to the selected output first.
+V1 is driven by Keysight CH1 or one uVoltDAQ DAC output (DAC0 to DAC3); V2 by
+Keysight CH2 or another DAC output. Since 27 Nov 2026 the outputs follow the sweep
+variables (Measurement setup): the outputs the axis variables use drive the gates,
+in Dual Gate, Position DGS, B/V Sweep and both maps, and each channel box's
+**Output** shows which one. Choosing variables never writes to an instrument: wire
+the gate to its output first. Until then Dual Gate had an **Output** selector of
+its own and B/V Sweep, the maps and Position DGS drove only the Keysight. A DAC gate
+ramps at its gate's ramp rate in the Dual Gate tab.
 
 The uVoltDAQ is a lower-noise voltage source with no current readback, current
 compliance or output switch. For a gate on a DAC output:
@@ -160,7 +186,8 @@ compliance or output switch. For a gate on a DAC output:
 - Only a Keysight channel that drives a gate is checked and gets its compliance
   confirmed; an unused Keysight channel is left untouched.
 
-Position DGS always drives both gates with the Keysight.
+Position DGS drives the same outputs as Dual Gate; B/V Sweep and the maps drive the
+outputs of their swept and held variables, at most two, in the same way.
 
 ### Initializing the uVoltDAQ after power-on
 
@@ -193,13 +220,13 @@ Manager once the DAC is connected:
 The measurement queue ([MEASUREMENT_QUEUE.md](MEASUREMENT_QUEUE.md)) starts each
 run through Begin, so every run gets the checks above:
 
-- the whole sweep against ±210 V, the DAC range and the voltage windows;
+- the whole sweep against ±210 V, the DAC range and the channel limits;
 - voltage-source mode;
 - current limits confirmed on the instrument.
 
 Every entry is checked before the first run. The queue never changes outputs,
-windows, current limits, source modes or ramp rates, and it sends no instrument
-command of its own.
+channel limits, current limits, source modes or ramp rates, and it sends no
+instrument command of its own.
 
 - **Between runs**, the next Begin ramps the gates from where the last run left
   them: V1, then V2, in steps of at most 0.05 V.

@@ -44,9 +44,10 @@ DEFAULT_WIRING = {"top": "dac:1", "bottom": "dac:0", "sample": "none"}
 ASSUMED_TIME_CONSTANT_S = 0.3
 
 DEFAULTS = dict(COMMON_DEFAULTS, **{
-    "fixed": "sample",
+    # The script's sweep: top gate (DAC1) by back gate (DAC0), the sample held externally at 0 V.
+    "x_axis": "DAC1",
+    "y_axis": "DAC0",
     "v_fixed": 0.0,
-    "coordinate_mode": "direct",
     # The script's grid: top gate -0.8..0 V (20 points, slow), back gate -4.5..0 V (40, fast).
     "x_start": -0.8, "x_end": 0.0, "x_points": 20,
     "y_start": -4.5, "y_end": 0.0, "y_points": 40,
@@ -55,8 +56,8 @@ DEFAULTS = dict(COMMON_DEFAULTS, **{
     "line_settle": 1.0,
     "wiring": dict(DEFAULT_WIRING),
     "dac_ramp_rate": 0.5,
-    # The script's station limits: top gate within +-0.8 V, back gate +-10 V (sample at 0 V).
-    "max_top_sample": 0.8,
+    # The script's station limits (top gate within +-0.8 V, back gate +-10 V, sample at 0 V)
+    # are channel limits now, set in the Measurement setup for the outputs wired to them.
     "current_lockin": "lockin",
     "current_mode": "direct",
     "preamp_sensitivity": 1e-6,
@@ -598,7 +599,7 @@ class TransportWindow(GateMapWindow):
         voltage.frequency(float(current.frequency()))
         voltage.time_constant(float(current.time_constant()))
         reader = self.electrode_voltage_reader(electrodes)
-        signals = SimulatedTransportSignals(SimulatedTransportSample(delta=settings["delta"]),
+        signals = SimulatedTransportSignals(SimulatedTransportSample(),
                                             lambda: float(current.amplitude()), reader, settings, noise=1e-3)
         current.signal_source = signals.current_input
         voltage.signal_source = signals.voltage_input
