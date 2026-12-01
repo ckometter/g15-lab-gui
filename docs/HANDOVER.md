@@ -41,15 +41,22 @@ document, linked below. Update or delete this page when its points are done.
 4. **A crash of the test suite, not explained for certain.** On 1 Dec 2026 a full run
    crashed (exit code 139) while other test runs shared the PC. The same tests passed
    when run alone. Closed test windows then stayed in memory, up to 25 GB; they are
-   deleted now (`tests/window_helpers.py`). The command below records where a crash
-   happens, should one return.
+   deleted now (`tests/window_helpers.py`), and the next two full runs did not crash.
+   The command below records where a crash happens, should one return.
+5. **The tests change `value_storage`** in the folder they run in. The tests with
+   windows redirect it to a temporary folder, yet a full run still writes the real
+   file; the queue tests on their own do not. Find the write and redirect it, too.
 
 ## Tests
 
-They use simulated instruments only. Run them alone, from the code folder, in Git
-Bash (about 10 minutes):
+They use simulated instruments only. **Never run them in the folder the GUI runs
+from**: a full run changes `value_storage` there, the GUI's saved settings (found on
+1 Dec 2026). Use a separate checkout, with nothing heavy running next to it. In Git
+Bash (about 12 minutes; 551 tests passed on 1 Dec 2026):
 
 ```bash
+git worktree add --detach ../g15-tests main   # once; later: git -C ../g15-tests checkout --detach main
+cd ../g15-tests
 QT_QPA_PLATFORM=offscreen PYTHONPATH=tests PYTHONIOENCODING=utf-8 \
   python -X faulthandler -u -m unittest discover -v -s tests > suite.log 2>&1
 echo "python exit code: $?"
