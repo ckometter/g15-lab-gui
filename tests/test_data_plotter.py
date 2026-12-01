@@ -28,6 +28,7 @@ from measurements.capacitance_gui import write_capacitance_file
 from measurements.transport_gui import write_transport_file
 from position_dgs import PositionScanStore
 import test_dashboard_workflow as dashboard_checks
+from window_helpers import close_window, dispose
 
 REPO = Path(data_plotter.__file__).resolve().parent
 MEASUREMENT_MODULES = ('single_spectra_gui', 'Dual_gate_sweep_gui', 'B_V_sweep_gui', 'photoluminescence_map_gui',
@@ -214,10 +215,10 @@ class DataPlotterWindowTests(unittest.TestCase):
 
     def close_viewer(self):
         self.wait_for(lambda: not self.viewer.busy() and not self.viewer.position_dgs_window.position_reader_busy())
-        self.viewer.close()
-        self.app.processEvents()
+        close_window(self.viewer)
         for component in list(self.station.components.values()):
             component.close()
+        dispose(self.viewer)
 
     def wait_for(self, predicate, timeout=10):
         deadline = time.monotonic() + timeout

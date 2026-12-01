@@ -18,6 +18,7 @@ from PyQt6 import QtCore, QtGui, QtTest, QtWidgets
 import pyqtgraph as pg
 
 import theme
+from window_helpers import close_window, dispose
 
 MEASUREMENT_MODULES = ("single_spectra_gui", "Dual_gate_sweep_gui", "B_V_sweep_gui", "photoluminescence_map_gui",
                        "scalar_map_gui", "polarization_control_gui", "position_dgs_gui", "gate_map_gui",
@@ -320,10 +321,10 @@ class DashboardThemeTests(unittest.TestCase):
         return dashboard
 
     def close(self, dashboard, station):
-        dashboard.close()
-        self.app.processEvents()
+        close_window(dashboard)
         for component in list(station.components.values()):
             component.close()
+        dispose(dashboard)
 
     def assert_dark(self, dashboard):
         self.assertEqual(theme.shown_style_sheet(dashboard), theme.stylesheet(theme.DARK))
@@ -429,10 +430,10 @@ class DataPlotterThemeTests(unittest.TestCase):
 
         def close():
             self.wait_for(lambda: not viewer.busy())
-            viewer.close()
-            self.app.processEvents()
+            close_window(viewer)
             for component in list(station.components.values()):
                 component.close()
+            dispose(viewer)
         self.addCleanup(close)
         theme.SavedModeFollower(parent=viewer)
         self.assertEqual(theme.shown_style_sheet(viewer), theme.stylesheet(theme.DARK))

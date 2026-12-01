@@ -20,6 +20,7 @@ import channel_limits as cl
 import measurement_setup as ms
 import sweep_variables as sv
 from limits_helpers import use_setup
+from window_helpers import close_window, dispose
 from measurements.setup_window import hub as setup_hub
 from measurements.position_tab import PositionTab
 from scanner_safety import MAX_RAMP_RATE
@@ -62,10 +63,10 @@ class DashboardWorkflowTests(unittest.TestCase):
         self.app.processEvents()
 
     def close_dashboard(self):
-        self.dashboard.close()
-        self.app.processEvents()
+        close_window(self.dashboard)
         for component in list(self.station.components.values()):
             component.close()
+        dispose(self.dashboard)
 
     def wait_for(self, predicate, timeout=5):
         deadline = time.monotonic() + timeout

@@ -414,12 +414,14 @@ class DashboardTests(unittest.TestCase):
             positions = [layout.indexOf(panel) for panel in (dashboard.levelmeter_panel, dashboard.bronkhorst_panel)]
             self.assertEqual(positions[1], positions[0] + 1)
             self.assertTrue(dashboard.bronkhorst_worker.isRunning())
+            ended = []
+            dashboard.bronkhorst_worker.finished.connect(lambda: ended.append(True))
             # It reads the test's folder, which is empty, never the real recording.
             case.wait_for(lambda: dashboard.bronkhorst_panel.summary is not None)
             self.assertEqual(dashboard.bronkhorst_panel.summary.severity, bl.INACTIVE)
             self.assertFalse(dashboard.measurement_active())  # no measurement waits for it
-            case.close_dashboard()
-            self.assertTrue(dashboard.bronkhorst_worker.isFinished())
+            case.close_dashboard()  # which also deletes the window and everything in it
+            self.assertEqual(ended, [True])
         finally:
             case.doCleanups()
 

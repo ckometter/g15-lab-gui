@@ -27,6 +27,7 @@ from measurements import dgs_queue
 import sweep_variables as sv
 from dgs_gate_outputs import normalize_gate_outputs
 from measurements.position_tab import PositionTab
+from window_helpers import close_window, dispose
 
 KEYSIGHT = {"1": "smu:1", "2": "smu:2"}
 # Every output -1 V to +1 V, as in a new Measurement setup.
@@ -296,10 +297,10 @@ class QueueDashboardTests(unittest.TestCase):
         if self._closed:
             return
         self._closed = True
-        self.dashboard.close()
-        self.app.processEvents()
+        close_window(self.dashboard)
         for component in list(self.station.components.values()):
             component.close()
+        dispose(self.dashboard)
 
     def wait_for(self, predicate, timeout=20):
         deadline = time.monotonic() + timeout

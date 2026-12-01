@@ -18,6 +18,7 @@ import measurement_queue as mq
 from lab_gui import CAPACITANCE_TAB, TRANSPORT_TAB, LabMainWindow
 from limits_helpers import use_setup, wide_limits
 from measurements.position_tab import PositionTab
+from window_helpers import close_window, dispose
 
 
 class QueueTabsTests(unittest.TestCase):
@@ -60,10 +61,10 @@ class QueueTabsTests(unittest.TestCase):
         self.app.processEvents()
 
     def close_dashboard(self):
-        self.dashboard.close()
-        self.app.processEvents()
+        close_window(self.dashboard)
         for component in list(self.station.components.values()):
             component.close()
+        dispose(self.dashboard)
 
     def wait_for(self, predicate, timeout=60):
         deadline = time.monotonic() + timeout
