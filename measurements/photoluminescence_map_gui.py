@@ -23,6 +23,7 @@ if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
 import channel_limits as cl
+import manual_moves
 import measurement_setup
 from gate_safety import GateRampCancelled, map_gate_targets, validate_gate_voltage, validate_map_gate_targets
 from dgs_gate_outputs import gate_output_label, gate_slots, is_dac_output, require_driven_gates_ready, slot_channels
@@ -1172,6 +1173,9 @@ class PhotoluminescenceMapWindow(QtWidgets.QWidget, QueueRunHooks):
         return hist
 
     def start_sweep(self):
+        if manual_moves.panel_moving(self):
+            self.refuse_begin("Gates panel", manual_moves.PANEL_MOVING)
+            return
         # The gate axes and the held variables must fix every channel they use.
         problem = self.hold_panel.problem()
         if problem:

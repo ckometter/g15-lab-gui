@@ -504,7 +504,7 @@ class CapacitanceDashboardTests(unittest.TestCase):
                             for i in range(self.dashboard.tab_widget.count())))
         self.errors.assert_not_called()
 
-    def test_manual_awg_balance_and_coordinated_moves(self):
+    def test_manual_awg_and_balance_at_voltages_set_by_hand(self):
         import measurements.capacitance_gui as capacitance_gui
         # A signal named "event" would shadow QObject.event(), which Qt calls on every event.
         self.assertNotIn("event", vars(capacitance_gui.CapacitanceTask))
@@ -516,22 +516,30 @@ class CapacitanceDashboardTests(unittest.TestCase):
         window.run_awg_action("apply")
         finish()
         self.assertTrue(self.station.awg.ch1.enabled() and self.station.awg.ch2.enabled())
-        window.goto_x_spin.setValue(0.4)
-        window.goto_y_spin.setValue(-0.2)
-        window.goto_point()
-        finish()
+        # The electrodes are set in the Gates panel; the button next to the readout opens it.
+        self.assertTrue(self.dashboard.gates_dock.isHidden())
+        window.btn_by_hand.click()
+        self.assertFalse(self.dashboard.gates_dock.isHidden())
         targets = window.coordinate_targets(window.collect_settings(), 0.4, -0.2)
+        outputs = {output: targets[role] for role, output in
+                   window.make_electrodes(window.collect_settings()).driven_outputs().items()}
+        panel = self.dashboard.gates_panel
+        self.wait_for(lambda: not panel.busy())
+        with patch.object(panel, "present", lambda: {output: cl.read_setpoint(output) for output in panel.outputs()}):
+            self.assertTrue(panel.move({cl.SHORT_NAMES[output]: value for output, value in outputs.items()}),
+                            panel.status.text())
+            self.wait_for(lambda: not panel.busy())
+        self.assertEqual(panel.last_outcome, "done", panel.status.text())
         setpoints = window.make_electrodes(window.collect_settings()).setpoints()
         for role, value in targets.items():
             self.assertAlmostEqual(setpoints[role], value)
+        self.assertFalse(window.btn_stop_manual.isEnabled())
         window.balance_now()
+        self.assertTrue(window.btn_stop_manual.isEnabled())
         finish()
+        self.assertFalse(window.btn_stop_manual.isEnabled())
         self.assertTrue(window.last_balance["converged"])
         self.assertEqual(window.balances, [])  # manual balances are not run calibrations
-        window.ramp_to_zero()
-        finish()
-        self.assertEqual(window.make_electrodes(window.collect_settings()).setpoints(),
-                         {"top": 0.0, "bottom": 0.0, "sample": 0.0})
         window.run_awg_action("off")
         finish()
         self.assertFalse(self.station.awg.ch1.enabled() or self.station.awg.ch2.enabled())

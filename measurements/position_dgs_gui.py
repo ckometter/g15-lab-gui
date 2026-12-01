@@ -215,8 +215,7 @@ class PositionDGSWindow(MainWindow):
                 self.station.piezo300.scanner_settings.validate(value)
             scanner_state(self.station.piezo300)
             transform_c_to_v(0, 0, self.coeff_a.value(), self.coeff_b.value(), self.coeff_c.value(), self.coeff_d.value())
-            if self.ch1_mode.currentText() != 'VOLT' or self.ch2_mode.currentText() != 'VOLT':
-                raise ValueError('Dual-gate position scans require their Keysight gates in voltage mode (VOLT).')
+            self.require_voltage_mode()
             self._pending_scan = scan
             super().begin_sweep()
         except Exception as exc:

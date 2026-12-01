@@ -33,7 +33,7 @@ from electrode_sweep import ELECTRODE_LABELS
 from measurement_filenames import axis_token
 from measurements.gate_map_gui import (COMMON_DEFAULTS, GateMapLiveWorker, GateMapTask, GateMapWindow,  # noqa: F401
                                        finite_levels, format_si, grid_writer, held_text, image_extent,
-                                       read_plan_datasets, run_move, run_plan, write_file_attributes,
+                                       read_plan_datasets, run_plan, write_file_attributes,
                                        write_metadata, write_plan_datasets)
 
 STORAGE_KEY = "capacitance"
@@ -508,7 +508,11 @@ class CapacitanceWindow(GateMapWindow):
         self.btn_balance = QtWidgets.QPushButton("Balance now (present voltages)")
         self.btn_balance.setToolTip("Balance without moving electrodes; useful to check the bridge before a run.")
         self.btn_balance.clicked.connect(self.balance_now)
-        form.addRow(self.btn_balance)
+        self.btn_stop_manual = QtWidgets.QPushButton("Stop")
+        self.btn_stop_manual.setEnabled(False)
+        self.btn_stop_manual.setToolTip("Stop the balance or AWG action.")
+        self.btn_stop_manual.clicked.connect(self.stop_manual)
+        form.addRow(self._row(self.btn_balance, self.btn_stop_manual))
         self.balance_label = QtWidgets.QLabel("No balance yet.")
         self.balance_label.setWordWrap(True)
         self.balance_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)

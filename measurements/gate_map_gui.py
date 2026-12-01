@@ -37,13 +37,13 @@ if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
 import channel_limits as cl
+import manual_moves
 import measurement_setup
 from drivers.stanford_sr830 import OVERLOAD_MASK, UNLOCK_MASK
 from electrode_outputs import DEFAULT_WIRING, OUTPUT_CHOICES, ElectrodeSet, MeasurementStopped, RunControl
 from electrode_sweep import (ELECTRODES, ELECTRODE_LABELS, ELECTRODE_SYMBOLS, build_sweep_plan,
                              build_variable_plan, direct_voltages, electrode_voltages,
                              estimate_duration, plan_summary, swept_electrodes)
-import channel_limits as cl
 import sweep_variables as sv
 from gate_safety import GateRampCancelled
 from measurement_data_paths import (dated_measurement_filename, dated_measurement_path, measurement_data_dir,
@@ -76,7 +76,6 @@ COMMON_DEFAULTS = {
     "line_settle": 3.0,
     "ramp_to_zero": True,
     "wiring": dict(DEFAULT_WIRING),
-    "dac_ramp_rate": 1.0,
     "aux_adc": "none",
     "comment": "",
 }
@@ -162,15 +161,6 @@ def run_plan(worker, station, settings, plan, electrodes, *, measure, before_lin
         zero = {role: (0.0 if electrodes.outputs[role].driven else electrodes.outputs[role].setpoint())
                 for role in ELECTRODES}
         electrodes.move_to(zero, control, moved)
-
-
-def run_move(worker, electrodes, targets):
-    emit = worker.emit
-    emit("status", text="Status: Ramping electrodes...")
-    electrodes.preflight()
-    electrodes.move_to(targets, worker.control, lambda values: emit("electrodes", values=values))
-    emit("electrodes", values=electrodes.setpoints())
-    return "Electrodes at the requested voltages."
 
 
 class GateMapTask(QtCore.QThread):
@@ -406,7 +396,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.is_running = False
         self.is_paused = False
         self.sweep_worker = None
-        self.ramp_worker = None
+        self.btn_stop_manual = None     # Capacitance: stops its balance or AWG action
         self.control_worker = None
         self.value_storage = {}
         self.plan = None
@@ -821,11 +811,9 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
                                 f"DC output wired to the {ELECTRODE_LABELS[role].lower()}.")
             self.wiring_combos[role] = combo
             form.addRow(ELECTRODE_LABELS[role], combo)
-        self.dac_rate_spin = self._spin(1.0, 1e-4, 10.0, "V/s", "Ramp rate for uVoltDAQ outputs. Keysight "
-                                        "outputs keep the ramp rate set in the Dual-Gate tab.")
-        form.addRow("DAC ramp rate", self.dac_rate_spin)
-        # The limits of the wired outputs, from the Measurement setup (set only there). Until
-        # 26 Nov 2026 this tab had its own Max |V| and dielectric limits.
+        # The limits of the wired outputs, from the Measurement setup (set only there), as are
+        # their ramp rates. Until 26 Nov 2026 this tab had its own Max |V| and dielectric limits,
+        # until December 2026 its own DAC ramp rate.
         self.limits_line = LimitsLine(lambda: tuple(output for output in (
             combo.currentData() for combo in self.wiring_combos.values()) if output and output != "none"))
         form.addRow(self.limits_line)
@@ -838,24 +826,21 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         return group
 
     def _build_live_group(self):
-        group = QtWidgets.QGroupBox("Live readout and manual moves")
+        group = QtWidgets.QGroupBox("Live readout")
         form = self._form(group)
         self.add_live_rows(form)
         self.live_electrode_label = self._mono_label("Electrodes: --")
         form.addRow(self.live_electrode_label)
-        self.goto_x_spin = self._spin(0.0, -210, 210, "V")
-        self.goto_y_spin = self._spin(0.0, -210, 210, "V")
-        form.addRow("Go to x, y", self._row(self.goto_x_spin, self.goto_y_spin))
-        self.btn_goto = QtWidgets.QPushButton("Ramp to x, y")
-        self.btn_goto.clicked.connect(self.goto_point)
-        self.btn_zero = QtWidgets.QPushButton("Ramp to 0 V")
-        self.btn_zero.setToolTip("Ramp every driven electrode to 0 V together.")
-        self.btn_zero.clicked.connect(self.ramp_to_zero)
-        self.btn_stop_ramp = QtWidgets.QPushButton("Stop ramp")
-        self.btn_stop_ramp.setEnabled(False)
-        self.btn_stop_ramp.clicked.connect(self.stop_manual)
-        form.addRow(self._row(self.btn_goto, self.btn_zero, self.btn_stop_ramp))
+        self.btn_by_hand = QtWidgets.QPushButton("Set by hand…")
+        self.btn_by_hand.setToolTip("Open the Gates panel: set the electrodes' voltages or the variables, "
+                                    "or ramp everything to 0 V.")
+        self.btn_by_hand.clicked.connect(self.open_gates_panel)
+        form.addRow(self.btn_by_hand)
         return group
+
+    def open_gates_panel(self):
+        if self.dashboard is not None:
+            self.dashboard.show_gates_panel()
 
     def _make_map(self, title):
         plot = pg.PlotWidget(viewBox=EnhancedViewBox(), title=title)
@@ -942,7 +927,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
 
     def _connect_preview_signals(self):
         widgets = (self.v_fixed_spin, self.x_start_spin, self.x_end_spin, self.y_start_spin,
-                   self.y_end_spin, self.point_settle_spin, self.line_settle_spin, self.dac_rate_spin,
+                   self.y_end_spin, self.point_settle_spin, self.line_settle_spin,
                    self.x_points_spin, self.y_points_spin,
                    self.x_axis_combo, self.y_axis_combo, self.fast_combo, *self.wiring_combos.values(),
                    self.serpentine_check, self.ramp_zero_check, *self.detector_preview_widgets())
@@ -994,7 +979,6 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             "line_settle": self.line_settle_spin.value(),
             "ramp_to_zero": self.ramp_zero_check.isChecked(),
             "wiring": {role: combo.currentData() for role, combo in self.wiring_combos.items()},
-            "dac_ramp_rate": self.dac_rate_spin.value(),
             "aux_adc": self.aux_combo.currentData(),
             "comment": self.comment_edit.text().strip(),
         }
@@ -1040,7 +1024,6 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         for combo, key in ((self.x_axis_combo, "x_axis"), (self.y_axis_combo, "y_axis")):
             combo.set_name(str(s[key]))
         self.hold_panel.set_holds(s["held"] if isinstance(s["held"], list) else [])
-        self.dac_rate_spin.setValue(float(s["dac_ramp_rate"]))
         self._set_combo(self.aux_combo, s["aux_adc"])
         self.comment_edit.setText(str(s["comment"]))
         self.limits_line.refresh()
@@ -1286,20 +1269,20 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
     # -- buttons and state -----------------------------------------------------
     def busy(self):
         return self.is_running or any(worker is not None and worker.isRunning()
-                                      for worker in (self.sweep_worker, self.ramp_worker, self.control_worker))
+                                      for worker in (self.sweep_worker, self.control_worker))
 
     def _update_buttons(self):
-        manual = self.ramp_worker is not None and self.ramp_worker.isRunning()
         control = self.control_worker is not None and self.control_worker.isRunning()
-        idle = not self.is_running and not manual and not control
+        idle = not self.is_running and not control
         self.btn_begin.setEnabled((idle and self._preview_ok) or (self.is_running and self.is_paused))
         self.btn_pause.setEnabled(self.is_running)
         self.btn_stop.setEnabled(self.is_running)
         self.btn_save.setEnabled(idle and self.measured_mask is not None and bool(np.any(self.measured_mask)))
         self.btn_open.setEnabled(idle)
-        for button in (*self._idle_buttons, self.btn_goto, self.btn_zero):
+        for button in self._idle_buttons:
             button.setEnabled(idle)
-        self.btn_stop_ramp.setEnabled(manual or control)
+        if self.btn_stop_manual is not None:
+            self.btn_stop_manual.setEnabled(control)
 
     def set_inputs_enabled(self, enabled):
         for widget in self.findChildren(QtWidgets.QWidget):
@@ -1338,6 +1321,9 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
                 self.toggle_pause()
             return
         if self.busy():
+            return
+        if manual_moves.panel_moving(self):
+            self.refuse_begin("Gates panel", manual_moves.PANEL_MOVING)
             return
         # The run keeps the variables' definitions with its settings, so its file is complete.
         settings = {**self.collect_settings(), "variables": measurement_setup.variables().to_list()}
@@ -1524,34 +1510,9 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self._update_buttons()
         QtCore.QTimer.singleShot(300, self.resume_status_worker)
 
-    def goto_point(self):
-        settings = self.collect_settings()
-        try:
-            electrodes = self.make_electrodes(settings, read_setpoints=True)
-            targets = self.coordinate_targets(settings, self.goto_x_spin.value(), self.goto_y_spin.value())
-            electrodes.check(targets["top"], targets["bottom"], targets["sample"], context="Go to")
-        except Exception as exc:
-            self._show_blocked("Move blocked", exc)
-            return
-        self.append_log(f"Ramping to Vt {targets['top']:+.4f}, Vb {targets['bottom']:+.4f}, "
-                        f"Vs {targets['sample']:+.4f} V.")
-        self._start_manual("ramp_worker", run_move, electrodes, targets, stop_callbacks=[electrodes.request_stop])
-
-    def ramp_to_zero(self):
-        settings = self.collect_settings()
-        try:
-            electrodes = self.make_electrodes(settings, read_setpoints=True)
-            targets = self.zero_targets(electrodes)
-            electrodes.check(targets["top"], targets["bottom"], targets["sample"], context="Ramp to 0 V")
-        except Exception as exc:
-            self._show_blocked("Move blocked", exc)
-            return
-        self._start_manual("ramp_worker", run_move, electrodes, targets, stop_callbacks=[electrodes.request_stop])
-
     def stop_manual(self):
-        for worker in (self.ramp_worker, self.control_worker):
-            if worker is not None and worker.isRunning():
-                worker.stop()
+        if self.control_worker is not None and self.control_worker.isRunning():
+            self.control_worker.stop()
         self.lbl_status.setText("Status: Stopping...")
 
     # -- live readout ------------------------------------------------------------
@@ -1824,7 +1785,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
     def shutdown(self):
         """Stop polling and workers (called by the dashboard on close)."""
         self._plot_timer.stop()
-        for worker in (self.sweep_worker, self.ramp_worker, self.control_worker):
+        for worker in (self.sweep_worker, self.control_worker):
             if worker is not None and worker.isRunning():
                 worker.stop()
                 worker.wait(10000)
