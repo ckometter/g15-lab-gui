@@ -74,6 +74,19 @@ class DashboardWorkflowTests(unittest.TestCase):
             QtTest.QTest.qWait(20)
         self.assertTrue(predicate())
 
+    def test_the_tabs_of_a_closed_dashboard_no_longer_save_when_the_setup_changes(self):
+        # In the test suite this wrote the value_storage in the code folder: an earlier test's
+        # window heard of a changed setup when its own temporary folder was no longer in use.
+        windows = (self.dashboard.dual_window, self.dashboard.position_dgs_window)
+
+        def windows_that_save():
+            with patch.object(windows[0], "save_storage") as dual, patch.object(windows[1], "save_storage") as position:
+                setup_hub().changed.emit()
+            return [dual.called, position.called]
+        self.assertEqual(windows_that_save(), [True, True])
+        close_window(self.dashboard)
+        self.assertEqual(windows_that_save(), [False, False])
+
     def test_live_never_autosaves_and_recorded_acquisition_still_saves(self):
         window = self.dashboard.single_window
         saved_x = np.array([700., 701.])

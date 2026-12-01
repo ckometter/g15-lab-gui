@@ -825,10 +825,14 @@ class LabMainWindow(QtWidgets.QMainWindow):
         # The window closes now: end the queue. A queued run in progress is autosaved.
         if getattr(self, "queue_panel", None) is not None:
             self.queue_panel.abort("The dashboard was closed.")
-        # A closed dashboard no longer opens the Measurement setup or shows it.
+        # A closed dashboard no longer opens the Measurement setup or shows it, and its tabs no
+        # longer follow it: Dual-Gate saves its settings when the sweep variables change.
+        tab_slots = [(setup_hub().changed, slot) for window in (self.dual_window, self.position_dgs_window)
+                     for slot in (window.on_channel_limits_changed, window.on_setup_variables_changed)]
+        tab_slots += [(setup_hub().changed, window.schedule_preview) for window in self.gate_map_tabs.values()]
         for signal, slot in ((setup_hub().edit_requested, self.edit_measurement_setup),
                              (setup_hub().changed, self.refresh_setup_summary),
-                             (theme.notifier().changed, self.show_theme)):
+                             (theme.notifier().changed, self.show_theme), *tab_slots):
             try:
                 signal.disconnect(slot)
             except TypeError:
