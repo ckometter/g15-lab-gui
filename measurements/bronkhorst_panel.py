@@ -94,7 +94,7 @@ class BronkhorstPanel(QtWidgets.QGroupBox):
         self.setpoint_curve = self._curve(
             self.pressure_plot, pg.mkPen("#c2410c", width=1, style=QtCore.Qt.PenStyle.DashLine))
         self.valve_plot = self._plot("Valve output")
-        self.valve_plot.setLabel("left", "Valve output (%)")
+        self.valve_plot.setLabel("left", "Valve output, %")
         self.valve_curve = self._curve(self.valve_plot, pg.mkPen("#047857", width=1))
         self.valve_plot.setXLink(self.pressure_plot)
         layout.addWidget(self.pressure_plot, 1)
@@ -104,7 +104,9 @@ class BronkhorstPanel(QtWidgets.QGroupBox):
         note.setWordWrap(True)
         note.setStyleSheet("color: #475569; font-size: 11px;")
         layout.addWidget(note)
-        self.setMinimumWidth(340)
+        # Narrow enough that the Dashboard tab needs no sideways scrolling next to the Gates
+        # panel on a 1920-pixel screen; otherwise it takes the width there is.
+        self.setMinimumWidth(300)
 
     @staticmethod
     def _plot(title):
@@ -148,7 +150,7 @@ class BronkhorstPanel(QtWidgets.QGroupBox):
         self.summary_label.setText(summary.text)
         self.summary_label.setToolTip(summary.detail)
         self.summary_label.setStyleSheet(f"color: {COLORS[summary.severity]}; font-weight: bold;")
-        self.pressure_plot.setLabel("left", f"Pressure ({summary.unit})" if summary.unit else "Pressure")
+        self.pressure_plot.setLabel("left", f"Pressure, {summary.unit}" if summary.unit else "Pressure")
         now, seconds = time.time(), self.window_combo.currentData()
         rows = summary.rows
         rows = with_gaps(rows[rows[:, 0] >= now - seconds]) if len(rows) else rows
