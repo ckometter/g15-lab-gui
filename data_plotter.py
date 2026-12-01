@@ -1094,8 +1094,9 @@ class DataPlotterWindow(QtWidgets.QMainWindow):
         notice.setStyleSheet('color: #475569;')
         self.statusBar().addPermanentWidget(notice)
         self.tab_widget.currentChanged.connect(self.on_tab_changed)
-        from theme import SCIENTIFIC_THEME_QSS
+        from theme import SCIENTIFIC_THEME_QSS, restyle_plots
         self.setStyleSheet(SCIENTIFIC_THEME_QSS)
+        restyle_plots()  # the tabs drew their plots light; main() starts with the dashboard's theme
         from gui_safety import install_parameter_wheel_guard
         install_parameter_wheel_guard(self)
         self._open_browser()
@@ -1452,11 +1453,14 @@ def main(argv=None):
         return 2
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
     app.setApplicationName('G15 Data plotter')
+    import theme
+    theme.set_mode(theme.saved_mode())  # the dashboard's Dark theme switch (read only)
     with tempfile.TemporaryDirectory(prefix='g15_data_plotter_', ignore_cleanup_errors=True) as settings:
         use_private_settings(settings)
         station = simulated_station()
         try:
             window = DataPlotterWindow(station, start=argv[0] if argv else None)
+            theme.SavedModeFollower(parent=window)  # and when it is switched while this runs
             install_error_handler(window)
             window.show()
             return app.exec()

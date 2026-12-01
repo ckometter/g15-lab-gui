@@ -14,6 +14,7 @@ from pathlib import Path
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 import measurement_queue as mq
+import theme
 from sweep_timing import clock_text, format_duration
 
 # Tabs whose runs have no ramp of the gates to 0 V at the end (measurements/tab_queues.py).
@@ -346,7 +347,11 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
         self.timer.setInterval(500)
         self.timer.timeout.connect(self.refresh_status)
         self.timer.start()
+        theme.notifier().changed.connect(self.on_theme_changed)
         self.refresh()
+
+    def on_theme_changed(self, _mode):
+        self.refresh()  # the State column's colours (theme.adapt)
 
     # --- Layout ---
     def _build(self):
@@ -848,7 +853,7 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
                 state = self.table.item(row, 5)
                 state.setToolTip(self.state_tooltip(entry))
                 color = self.state_color(entry)
-                state.setForeground(QtGui.QBrush(QtGui.QColor(color)) if color else QtGui.QBrush())
+                state.setForeground(QtGui.QBrush(QtGui.QColor(theme.adapt(color))) if color else QtGui.QBrush())
         finally:
             self._filling = False
         if selected is not None:

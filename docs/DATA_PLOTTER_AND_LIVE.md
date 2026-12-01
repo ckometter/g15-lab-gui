@@ -15,6 +15,10 @@ is enabled at all times, or from a console in the repository folder:
 window. Several Data plotters can be open at once, and closing the dashboard
 does not close them. Started from the dashboard, it has no console; its output
 goes to `g15_data_plotter.log` in the Windows temporary folder (`%TEMP%`).
+It uses the dashboard's light or dark theme: the saved choice of the **Dark
+theme** switch when it starts, and the new one when the switch changes while it
+is open. It only reads that choice
+([DASHBOARD_STRUCTURE.md](DASHBOARD_STRUCTURE.md#light-and-dark-theme-top-bar)).
 
 It starts in the Measurement setup's data folder. Choose Browse folder or Open
 file, or double-click an HDF5 file in the browser (Enter opens the selected

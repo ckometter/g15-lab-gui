@@ -28,6 +28,35 @@ new tab that drives outputs plans and checks its targets with
 `measurement_setup.snapshot().file_attributes()` in its files and saves under
 `measurement_data_dir()`. The drivers refuse a step beyond the limits anyway.
 
+## Light and dark theme (top bar)
+
+The **Dark theme** switch at the right of the top bar, after **Measurement
+setup…** and **Open Data plotter…**, turns the dark theme on or off. Off, the
+default, is the light theme as it always was. The switch acts at once (about a
+second, with a busy cursor) on every tab, the measurement queue, the Measurement
+setup window and the other dialogs, menus and tooltips, and on the plots:
+background, axes and their grid, tick labels, titles and text. Crosshairs and
+data lines keep their colours unless they would be hard to see; black ones turn
+light grey. Red errors, amber warnings, green OK, the purple "simulated" label
+and the amber note box keep their meaning in both themes.
+
+The choice is saved in `gui_preferences.json` next to the code (not in git), so
+the next start uses it; a missing or unreadable file means the light theme. The
+Data plotter starts with the saved choice and follows the switch while it is
+open. The Device Manager keeps its own dark look in both themes, and file
+dialogs keep the Windows colours.
+
+The colours are named once, in `TOKENS` in [`theme.py`](../theme.py), with a light
+and a dark value each. The tabs keep writing their own light colours in their
+stylesheets and pyqtgraph pens. While the dark theme is on, `theme.py` shows each
+one's dark counterpart: the token with that light value, or else the same hue made
+as readable on the dark background as it was on the light one.
+`widget.styleSheet()` and `label.text()` still return what the code set. A tab
+that colours outside stylesheets (a `QPainter`, a table item's colour) passes the
+light colour through `theme.adapt(colour, role)` and repaints on
+`theme.notifier().changed`; plots made after a window is built get the theme with
+`theme.restyle_plots(widget)`.
+
 ## Data plotter (a separate program)
 
 Saved files open in the Data plotter, [`data_plotter.py`](../data_plotter.py),
