@@ -1,7 +1,11 @@
-# Handover, 1 December 2026
+# Handover, 2 December 2026
 
 Where the project stands and what is open. How each part works is in its own
 document, linked below. Update or delete this page when its points are done.
+
+The state handed over is the tag `v2026.12.02` on `main`. The full test suite passed
+on it (552 tests). A GUI that was started before 2 Dec 2026 still runs the old code
+until it is restarted.
 
 ## New since v2026.11.26
 
@@ -23,12 +27,21 @@ document, linked below. Update or delete this page when its points are done.
 - **The Gates panel has only been used with simulated instruments.** Start with small
   steps on real ones, and check the preview line before you press Enter.
 
+## Running on the lab PC
+
+- **Bronkhorst recording** ([BRONKHORST.md](BRONKHORST.md)): runs since 2 Dec 2026,
+  14:51, without FlowSuite. The Windows task "Bronkhorst recording watchdog" restarts
+  it at log-on and within 5 minutes after it stops; a simulated crash was restarted
+  within a second. FlowSuite is only needed to change the controller's settings: stop
+  the recording with `bronkhorst/Bronkhorst-Stop.bat` first, and start it again after.
+  The task runs `bronkhorst_logger.py` from the GUI's code folder, so keep that folder
+  on a branch that has the file.
+- **Level meter**: unchanged ([LEVELMETER.md](LEVELMETER.md)).
+
 ## Open
 
-1. **Start the Bronkhorst recording** ([BRONKHORST.md](BRONKHORST.md)): close FlowSuite,
-   double-click `bronkhorst/Bronkhorst-Start.bat`, and check the values against the
-   controller. The finished recorder has not read the real controller yet: COM4 was in
-   use. To restart it automatically, install the Windows task (optional).
+1. **Compare the recorded pressure with the controller's own readout** once. The values
+   are plausible, but nobody has compared them with the instrument or FlowSuite yet.
 2. **Position DGS: slow return at each new line.** After each line, X ramps back to its
    start at the **Slow X return** rate (0.2 V/s by default), before Y steps. Discussed,
    not changed. Raising that rate, up to the forward rate, is possible today. Scanning
@@ -50,7 +63,7 @@ They use simulated instruments only. **Do not run them in the folder the GUI run
 from**, but in a separate checkout, with nothing heavy running next to it. Until
 1 Dec 2026, a full run wrote the GUI's saved settings (`value_storage`) in the folder
 it ran in. The three writes found are redirected now, but a new test could write there
-again. In Git Bash (about 12 minutes; 552 tests passed on 1 Dec 2026):
+again. In Git Bash (about 12 minutes; 552 tests passed on 1 and 2 Dec 2026):
 
 ```bash
 git worktree add --detach ../g15-tests main   # once; later: git -C ../g15-tests checkout --detach main
