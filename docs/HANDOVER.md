@@ -43,10 +43,12 @@ until it is restarted.
 1. **Compare the recorded pressure with the controller's own readout** once. The values
    are plausible, but nobody has compared them with the instrument or FlowSuite yet.
 2. **Position DGS: slow return at each new line.** After each line, X ramps back to its
-   start at the **Slow X return** rate (0.2 V/s by default), before Y steps. Discussed,
-   not changed. Raising that rate, up to the forward rate, is possible today. Scanning
-   every second line backwards would avoid the return, but piezo hysteresis can shift
-   those lines, so it needs a decision and a test.
+   start at the **Slow X return** rate (0.2 V/s by default), before Y steps. Since
+   2 Dec 2026 the tab remembers its two rates and the settling time between starts, so
+   a faster return (up to the forward rate) has to be set only once
+   ([POSITION_DGS.md](POSITION_DGS.md)). Scanning every second line backwards would
+   avoid the return, but piezo hysteresis can shift those lines, so it needs a decision
+   and a test.
 3. **Old code to remove.** `measurements/Dual_gate_sweep_gui.py` defines many methods of
    its window twice; only the second copies run. The channel controls that the Gates
    panel replaces are hidden in the dashboard and only used by a Dual-Gate window

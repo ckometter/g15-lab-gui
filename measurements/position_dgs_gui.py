@@ -1,5 +1,6 @@
 """Position scan with a complete dual-gate sweep at each ANC300 X/Y offset."""
 import json
+import math
 import os
 from pathlib import Path
 import uuid
@@ -12,6 +13,7 @@ import pyqtgraph as pg
 from pyvisa.errors import InvalidSession
 from PyQt6 import QtCore, QtWidgets
 
+from measurements import Dual_gate_sweep_gui as dual_gate_gui
 from measurements.Dual_gate_sweep_gui import MainWindow, transform_c_to_v
 from measurements.utils import configure_plot_axes
 from measurement_data_paths import dated_measurement_filename, dated_measurement_path
@@ -22,6 +24,30 @@ from position_dgs import (SCANNER_MAX_VOLTAGE, MAX_SCAN_POSITIONS, PositionScanS
 from scanner_safety import MAX_RAMP_RATE
 
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# The scanner motion settings this tab remembers between starts (since 2 Dec 2026; before, every
+# start began at the defaults). They have a section of their own in value_storage: the Dual-Gate
+# settings this tab inherits are the Dual-Gate tab's, and it never saves those.
+STORAGE_SECTION = 'position_dgs'
+REMEMBERED_KEYS = ('move_rate', 'return_rate', 'settle')
+
+
+def storage_path():
+    """The value_storage that the inherited Dual-Gate settings are read from (its load_storage)."""
+    return Path(dual_gate_gui.parent_dir) / 'value_storage'
+
+
+def remembered_motion():
+    """The saved forward/Y rate, slow X return and position settling; only finite numbers."""
+    try:
+        with open(storage_path(), encoding='utf-8') as f:
+            section = json.load(f).get(STORAGE_SECTION)
+    except (OSError, ValueError, AttributeError):
+        return {}
+    if not isinstance(section, dict):
+        return {}
+    return {key: float(value) for key, value in section.items() if key in REMEMBERED_KEYS
+            and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)}
 
 
 class PositionDGSWindow(MainWindow):
@@ -62,6 +88,8 @@ class PositionDGSWindow(MainWindow):
                 }[name])
                 self.scan_inputs[axis + '_' + name] = box
                 layout.addWidget(box, row, col)
+        # Read before the boxes exist: a save while they show their defaults would replace these.
+        remembered = remembered_motion()
         for row, (key, title, default) in enumerate((
                 ('move_rate', 'Forward / Y rate (V/s)', 0.5),
                 ('return_rate', 'Slow X return (V/s)', 0.2),
@@ -71,13 +99,15 @@ class PositionDGSWindow(MainWindow):
             box.setRange(0 if key == 'settle' else 0.001, 10 if key == 'settle' else MAX_RAMP_RATE)
             if key != 'settle':
                 box.setSingleStep(0.1)  # the default step of 1 V/s per arrow click is too coarse
-            box.setValue(default)
+            # The last session's value, unless it is outside the box's range: then the default.
+            value = remembered.get(key, default)
+            box.setValue(value if box.minimum() <= value <= box.maximum() else default)
             self.scan_inputs[key] = box
             layout.addWidget(QtWidgets.QLabel(title), row, 0, 1, 2)
             layout.addWidget(box, row, 2, 1, 2)
-        self.scan_inputs['settle'].setToolTip('Wait after reaching each scanner position, before starting its complete dual-gate sweep. Gate settling is set separately below.')
+        self.scan_inputs['settle'].setToolTip('Wait after reaching each scanner position, before starting its complete dual-gate sweep. Gate settling is set separately below. Remembered for the next start.')
         for key in ('move_rate', 'return_rate'):
-            self.scan_inputs[key].setToolTip('Also capped by the scanner safety rate saved in the Dashboard.')
+            self.scan_inputs[key].setToolTip('Also capped by the scanner safety rate saved in the Dashboard. Remembered for the next start.')
         self.serpentine_box.setToolTip('Applies to the gate sweep within each scanner pixel. Scanner lines always run forward in X, return X slowly, then step Y.')
         # The Dual-Gate end ramp is not offered here: per-pixel sweeps keep their gates.
         with QtCore.QSignalBlocker(self.ramp_zero_box):
@@ -134,8 +164,30 @@ class PositionDGSWindow(MainWindow):
         self.lbl_expected_end.setWordWrap(True)
 
     def save_storage(self):
-        # This independent panel must not overwrite the ordinary DGS settings.
-        pass
+        """Remember the scanner motion settings, in this tab's own section of value_storage.
+
+        This independent panel must not overwrite the ordinary DGS settings: it writes nothing
+        else. A value_storage that cannot be read is left as it is."""
+        if getattr(self, 'plotter_mode', False):
+            return
+        if not all(key in getattr(self, 'scan_inputs', {}) for key in REMEMBERED_KEYS):
+            return  # called by the Dual-Gate window while this one is still being built
+        path = storage_path()
+        try:
+            data = {}
+            if path.exists():
+                with open(path, encoding='utf-8') as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    raise ValueError('it holds no settings')
+            section = data.get(STORAGE_SECTION)
+            section = dict(section) if isinstance(section, dict) else {}
+            section.update({key: self.scan_inputs[key].value() for key in REMEMBERED_KEYS})
+            data[STORAGE_SECTION] = section
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=4)
+        except (OSError, ValueError) as exc:
+            print(f'Position DGS settings not saved in {path}: {exc}')
 
     def reload_gui_from_storage(self):
         if getattr(self, "plotter_mode", False):
@@ -217,6 +269,7 @@ class PositionDGSWindow(MainWindow):
             transform_c_to_v(0, 0, self.coeff_a.value(), self.coeff_b.value(), self.coeff_c.value(), self.coeff_d.value())
             self.require_voltage_mode()
             self._pending_scan = scan
+            self.save_storage()  # a scan's settings are remembered even if the GUI never closes normally
             super().begin_sweep()
         except Exception as exc:
             self.is_running = False

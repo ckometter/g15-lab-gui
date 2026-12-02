@@ -60,6 +60,13 @@ no larger than the Dashboard's maximum increment (see
 [position_motion.md](position_motion.md)). Both rates (up to 5 V/s, and never
 faster than the Dashboard's maximum ramp rate) and the position settling time
 are editable.
+The tab remembers these three values for the next start (since 2 Dec 2026;
+before, every start began at the defaults). It saves them in `value_storage`,
+in a section of its own (`position_dgs`), when a scan starts, when you leave the
+tab and when the dashboard closes; the Dual-Gate settings are never saved from
+here. A saved value outside its box's range is ignored, and that box starts at
+its default. Start, size and step are not remembered: Start is read from the
+scanner each time.
 The return rate cannot exceed the forward rate. Initial positioning also ramps
 from freshly read offsets, rather than assuming the scanner is at zero.
 

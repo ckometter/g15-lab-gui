@@ -1177,6 +1177,79 @@ class DashboardWorkflowTests(unittest.TestCase):
             self.type_and_enter(box, '5')
             self.assertEqual(box.value(), 5)
 
+    def position_dgs_motion(self):
+        window = self.dashboard.position_dgs_window
+        return [window.scan_inputs[key].value() for key in ('move_rate', 'return_rate', 'settle')]
+
+    def test_position_dgs_saves_its_rates_and_settling_in_its_own_section(self):
+        # Until 2 Dec 2026 this tab saved nothing: every start began at 0.5 V/s forward,
+        # a 0.2 V/s return and 0.2 s settling.
+        window = self.dashboard.position_dgs_window
+        storage = self.directory / 'value_storage'
+        others = {'dual_gate': {'c1_start': -1.0}, 'shared': {'exposure_time': 0.3}}
+        storage.write_text(json.dumps(others))
+        self.type_and_enter(window.scan_inputs['return_rate'], '0.6')
+        window.scan_inputs['move_rate'].setValue(0.8)
+        window.scan_inputs['settle'].setValue(0.5)
+        window.save_storage()
+        saved = json.loads(storage.read_text())
+        self.assertEqual(saved.pop('position_dgs'), {'move_rate': 0.8, 'return_rate': 0.6, 'settle': 0.5})
+        self.assertEqual(saved, others)  # the Dual-Gate settings it inherits are not its to save
+        # Leaving the tab saves them too.
+        self.dashboard.tab_widget.setCurrentIndex(7)
+        window.scan_inputs['return_rate'].setValue(0.7)
+        self.dashboard.tab_widget.setCurrentIndex(5)
+        self.assertEqual(json.loads(storage.read_text())['position_dgs']['return_rate'], 0.7)
+        # A value_storage it cannot read is left as it is.
+        storage.write_text('{not json')
+        window.save_storage()
+        self.assertEqual(storage.read_text(), '{not json')
+
+    def test_position_dgs_restores_its_rates_and_settling_after_a_restart(self):
+        storage = self.directory / 'value_storage'
+        window = self.dashboard.position_dgs_window
+        for key, value in (('move_rate', 0.8), ('return_rate', 0.6), ('settle', 0.5)):
+            window.scan_inputs[key].setValue(value)
+        self.close_dashboard()  # closing the GUI saves them
+
+        def restart():
+            self.station = Station()
+            self.dashboard = LabMainWindow(self.station)
+            return self.position_dgs_motion()
+        self.assertEqual(restart(), [0.8, 0.6, 0.5])
+        self.close_dashboard()
+        # A value outside its box's range gives the default, never the nearest allowed value.
+        data = json.loads(storage.read_text())
+        data['position_dgs'] = {'move_rate': -1, 'return_rate': MAX_RAMP_RATE + 1, 'settle': 11}
+        storage.write_text(json.dumps(data))
+        self.assertEqual(restart(), [0.5, 0.2, 0.2])
+
+    def test_position_dgs_ignores_saved_motion_settings_it_cannot_use(self):
+        from measurements import position_dgs_gui
+        storage = self.directory / 'value_storage'
+        for content in ({'position_dgs': {'move_rate': 'fast', 'return_rate': True, 'settle': float('nan')}},
+                        {'position_dgs': ['not', 'a', 'section']}, ['not', 'settings']):
+            storage.write_text(json.dumps(content))
+            self.assertEqual(position_dgs_gui.remembered_motion(), {})
+        storage.write_text('{not json')
+        self.assertEqual(position_dgs_gui.remembered_motion(), {})
+        storage.unlink()
+        self.assertEqual(position_dgs_gui.remembered_motion(), {})
+
+    def test_position_dgs_remembers_the_settings_a_scan_starts_with(self):
+        from measurements.Dual_gate_sweep_gui import MainWindow
+        window = self.dashboard.position_dgs_window
+        self.station.piezo300._write_voltage_step(1, 9.)
+        self.station.piezo300._write_voltage_step(2, 32.)
+        window.read_origin_btn.click()
+        window.scan_inputs['return_rate'].setValue(0.4)
+        with patch.object(MainWindow, 'begin_sweep') as begin:  # the scan passes its checks, then stops here
+            window.begin_sweep()
+        begin.assert_called_once()
+        saved = json.loads((self.directory / 'value_storage').read_text())['position_dgs']
+        self.assertEqual(saved['return_rate'], 0.4)
+        self.errors.assert_not_called()
+
     def test_position_dgs_offset_button_reads_fresh_values_without_movement_or_mode_query(self):
         window = self.dashboard.position_dgs_window
         scanner = self.station.piezo300

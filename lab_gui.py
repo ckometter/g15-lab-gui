@@ -596,6 +596,12 @@ class LabMainWindow(QtWidgets.QMainWindow):
                     self.pol_window.save_storage()
                 except Exception as e:
                     print(f"Error saving polarization settings: {e}")
+        elif prev_idx == 7:
+            try:
+                # Only its scanner rates and settling time; the Dual-Gate settings are not its own.
+                self.position_dgs_window.save_storage()
+            except Exception as e:
+                print(f"Error saving position DGS settings: {e}")
         elif prev_idx in self.gate_map_tabs:
             window = self.gate_map_tabs[prev_idx]
             try:
@@ -950,6 +956,10 @@ class LabMainWindow(QtWidgets.QMainWindow):
             pass
         try:
             self.scalar_map_window.save_storage()
+        except Exception:
+            pass
+        try:
+            self.position_dgs_window.save_storage()
         except Exception:
             pass
         try:
