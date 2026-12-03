@@ -31,6 +31,10 @@ until it is restarted.
   100 nA; see the note in
   [GATE_CURRENT_PROTECTION.md](GATE_CURRENT_PROTECTION.md). Check both limits in the
   Measurement setup; one above 100 nA is shown in amber.
+- **B/V Sweep's field ramp** changed on 3 Dec 2026 and was tried with the simulated magnet
+  only. Resume after an Interrupt during a ramp now ramps on to the target; before, the next
+  point was measured where Interrupt had held the field. Each ramp to a new field takes at
+  least 1 s, and a magnet that stops more than 2 mT short ends the sweep with an error.
 - **The Gates panel has only been used with simulated instruments.** Start with small
   steps on real ones, and check the preview line before you press Enter.
 - **B as an axis has only been used with the simulated magnet.** After the update the

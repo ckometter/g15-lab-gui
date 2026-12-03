@@ -2,6 +2,7 @@
 
 Until 27 Nov 2026 B/V swept "Control = a*CH1 + b*CH2" with the perpendicular combination at 0,
 and Dual-Gate had a matrix of its own. Both now take their variables from the Measurement setup.
+FieldRampTests: the B/V field ramp on the simulated magnet, interrupted, then resumed or reset.
 """
 import json
 import unittest
@@ -9,7 +10,7 @@ from unittest.mock import Mock, patch
 
 import h5py
 import numpy as np
-from PyQt6 import QtWidgets
+from PyQt6 import QtTest, QtWidgets
 
 import sweep_variables as sv
 import test_dashboard_workflow as dashboard_checks
@@ -265,6 +266,91 @@ class SweepVariableTabTests(unittest.TestCase):
             self.assertTrue(data['measured_mask'][:].all())
             self.assertEqual(data['raw_intensities'].shape[:3], (1, 2, 2))
             self.assertNotIn('control_coeff_ch1', data.attrs)
+
+
+class FieldRampTests(unittest.TestCase):
+    """The B/V tab's field ramp on the simulated magnet: Interrupt, Resume and Reset (Stop).
+
+    Until 3 Dec 2026 Resume ended a ramp where Interrupt had held it: the magnet no longer
+    reported sweeping, so the next point was measured at that field and recorded as the target.
+    """
+    setUpClass = classmethod(dashboard_checks.DashboardWorkflowTests.setUpClass.__func__)
+    setUp = dashboard_checks.DashboardWorkflowTests.setUp
+    close_dashboard = dashboard_checks.DashboardWorkflowTests.close_dashboard
+    wait_for = dashboard_checks.DashboardWorkflowTests.wait_for
+    rebuild_dashboard = SweepVariableTabTests.rebuild_dashboard
+    choose = staticmethod(SweepVariableTabTests.choose)
+
+    TARGET = .02  # T: about 1.1 s from 0 T at 1.05 T/min
+
+    def start_field_sweep(self):
+        """n0 at one point (p0 held at 0) at 0 T, then at TARGET; the magnet ramps at 1.05 T/min."""
+        self.rebuild_dashboard({'position': {'magnet_ramp_rate': 1.05 / 60}}, variables=(N0, P0))
+        window = self.dashboard.bv_window
+        # The B/V tab open, as when it is started by hand: a run locks the other tabs, Interrupt included.
+        tabs = self.dashboard.tab_widget
+        tabs.setCurrentIndex(next(i for i in range(tabs.count()) if tabs.widget(i).isAncestorOf(window.btn_pause)))
+        self.choose(window.sweep_variable_combo, 'n0')
+        for name, value in (('v_start', 0), ('v_end', 0), ('v_pts', 1), ('b_start', 0), ('b_end', self.TARGET),
+                            ('b_pts', 2), ('settling_box', 0), ('exposure_box', .01)):
+            getattr(window, name).setValue(value)
+        window.variable_order.setCurrentText('Hold B, scan Control')
+        window.end_ramp_ground.setChecked(False)
+        window.end_ramp_zero.setChecked(False)
+        self.assertEqual(self.station.magnet.output_field(), 0.0)
+        window.begin_sweep()
+        self.assertTrue(window.is_running)
+        return window
+
+    @staticmethod
+    def field_shown(window):
+        """The field the tab shows ("B = 0.0123 T"), from the worker's last reading."""
+        try:
+            return float(window.lbl_current_b.text().split('=')[1].split()[0])
+        except (IndexError, ValueError):
+            return 0.0
+
+    def interrupt_mid_ramp(self, window):
+        """Press Interrupt while the field ramps to TARGET; returns the field it holds at."""
+        self.wait_for(lambda: self.field_shown(window) > .001)
+        window.btn_pause.click()
+        self.wait_for(lambda: 'Paused during magnet ramp' in window.lbl_status.text())
+        QtTest.QTest.qWait(300)  # the worker holds the field and waits for Resume
+        magnet = self.station.magnet
+        held = magnet.output_field()
+        self.assertLess(held, self.TARGET - .002, 'Interrupt came after the ramp had ended')
+        self.assertFalse(magnet.is_sweeping())
+        QtTest.QTest.qWait(300)
+        self.assertEqual(magnet.output_field(), held)  # it holds while interrupted
+        self.assertEqual(window.data_measured_mask[:, 0].tolist(), [True, False])
+        return held
+
+    def test_resume_ramps_on_to_the_field_before_the_next_point(self):
+        window = self.start_field_sweep()
+        held = self.interrupt_mid_ramp(window)
+        self.assertEqual(self.station.magnet.field_sweep_rate(), 1.05)
+        window.btn_pause.click()  # Resume
+        self.wait_for(lambda: not window.is_running, timeout=10)
+        self.assertTrue(window.data_measured_mask.all())
+        measured = window.data_measured_b[:, 0]
+        self.assertAlmostEqual(measured[1], self.TARGET, places=6,
+                               msg=f'the point recorded at {window.b_coords[1]} T was measured at {measured[1]} T '
+                                   f'(Interrupt held the field at {held} T)')
+        self.assertEqual(self.station.magnet.output_field(), self.TARGET)
+        self.errors.assert_not_called()
+
+    def test_reset_during_an_interrupted_ramp_holds_the_field_and_keeps_the_data(self):
+        window = self.start_field_sweep()
+        held = self.interrupt_mid_ramp(window)
+        window.btn_reset.click()  # Stop
+        self.wait_for(lambda: not window.is_running, timeout=10)
+        magnet = self.station.magnet
+        self.assertEqual(magnet.output_field(), held)  # it did not ramp on
+        self.assertFalse(magnet.is_sweeping())
+        self.assertEqual(window.data_measured_mask[:, 0].tolist(), [True, False])
+        with h5py.File(window.last_autosave_path) as data:
+            self.assertEqual(data['measured_mask'][:, 0].tolist(), [True, False])
+        self.errors.assert_not_called()
 
 
 if __name__ == '__main__':
