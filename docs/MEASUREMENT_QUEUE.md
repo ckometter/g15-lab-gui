@@ -48,7 +48,7 @@ and protected stays as set, for every entry of the queue:
 | Position DGS | the Dual-Gate entry, plus the scanner raster: X/Y start, size and step, forward and return rates, position settling. The entry's start is the scan origin: the scanner ramps there from where it is | as Dual-Gate |
 | B/V Sweep | the swept variable, its start, end and points; the held variables and their values; field start, end and points; variable order, serpentine; exposure, settling; Faraday compensation and rotation; **End ramp to zero field** and **End ramp to ground** | the sweep variables' definitions, ramp rates, current limits, frames per point, the magnet's rate |
 | Vector Map, Scalar Map | X and Y parameter; start, end and points of each; the held variables and their values | the sweep variables' definitions, exposure and settling (shared settings), scanner and magnet settings |
-| Capacitance, Transport | the tab's settings as its Save records them: X and Y axes, ranges and points, the held variables, the voltage of an electrode held externally, settling, **Ramp to 0 V when complete**, the lock-in and AWG settings, comment | the electrode wiring (Electrodes and limits), the sweep variables' definitions |
+| Capacitance, Transport | the tab's settings as its Save records them: X and Y axes (B included), ranges and points, the held variables, the voltage of an electrode held externally, settling, the field settle, **Ramp to 0 V when complete**, **Ramp the field to 0 T when complete**, the lock-in and AWG settings, comment. An entry made before B could be an axis (2 Dec 2026) has no field settings and runs as before | the electrode wiring (Electrodes and limits), the sweep variables' definitions, the magnet's field window and ramp rate ([FIELD_AXIS.md](FIELD_AXIS.md)) |
 | Single Spectra | exposure, acquisitions, accumulation: one **Acquire** of the signal | grating, centre wavelength, background and reference. After the run the tab's own exposure and acquisitions come back, so the sweeps after it keep their frames per point |
 
 For every tab the channel limits are the Measurement setup's
@@ -81,7 +81,8 @@ Press **Run queue**:
      gates); every gate target within the channel limits (refused, not skipped,
      as on the tab), the scanner targets of the maps;
    - Capacitance and Transport: the tab's own preview checks (every electrode
-     target, the lock-ins and the AWG) with the tab's wiring;
+     target, the lock-ins and the AWG) with the tab's wiring; with B as an axis,
+     every field within the magnet's window, and a connected magnet;
    - for every tab: that the limits of the instruments it drives are confirmed,
      and that every value fits its field exactly. A spin box would silently turn
      a 20 s exposure into 10 s, or 0.00125 V into 0.0013 V.

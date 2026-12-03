@@ -22,6 +22,7 @@ until it is restarted.
 
 | What | Document |
 |---|---|
+| **B as an axis** of Capacitance and Transport: the magnet ramps to each field and waits, then the gates move. The Measurement setup holds the field window and ramp rate. Every file records the field | [FIELD_AXIS.md](FIELD_AXIS.md) |
 | **Live Keysight current** in the Gates panel: about every second while it is open, also during a move | [GATES_PANEL.md](GATES_PANEL.md#the-keysights-current) |
 
 ## Check before the next measurement
@@ -32,6 +33,9 @@ until it is restarted.
   Measurement setup; one above 100 nA is shown in amber.
 - **The Gates panel has only been used with simulated instruments.** Start with small
   steps on real ones, and check the preview line before you press Enter.
+- **B as an axis has only been used with the simulated magnet.** After the update the
+  Measurement setup opens with a note: set the field window and rate there (±1 T at
+  0.5 T/min to start with). Watch the first ramps on the magnet's own display.
 
 ## Running on the lab PC
 

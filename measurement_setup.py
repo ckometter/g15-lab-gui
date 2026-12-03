@@ -1,5 +1,5 @@
 """The Measurement setup: the sample name, the data folder, the channel limits, how each output
-ramps and the sweep variables.
+ramps, the sweep variables and how far and fast a sweep may take the magnet's field.
 
 These belong to the sample and the cooldown, not to a tab, so they are set in one place:
 the dashboard asks for them when it opens from the Device Manager (filled in with the last
@@ -18,6 +18,8 @@ import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+import numpy as np
+
 import channel_limits as cl
 import measurement_data_paths
 import sweep_variables as sv
@@ -26,9 +28,55 @@ from gate_safety import (DEFAULT_GATE_RAMP_RATE_V_PER_S, GATE_CURRENT_COMPLIANCE
 
 SETUP_FILENAME = "measurement_setup.json"
 CODE_DIR = Path(__file__).resolve().parent
-VERSION = 3  # 2: with the sweep variables, 3: with the ramp rates and current limits (27 Nov 2026)
+# 2: with the sweep variables, 3: with the ramp rates and current limits (27 Nov 2026), 4: with the
+# magnet's field window and ramp rate (2 Dec 2026)
+VERSION = 4
 RAMP_RATE_RANGE_V_PER_S = (1e-4, 10.0)
 KEYSIGHT_OUTPUTS = ("smu:1", "smu:2")
+# The magnet (drivers/oxford_magnet.py): ±15 T, at most 1.05 T/min (OxfordMagnet.MAX_SWEEP_RATE_LOW_B).
+MAGNET_RANGE_T = 15.0
+FIELD_RATE_RANGE_T_PER_MIN = (1e-3, 1.05)
+# Until the setup says otherwise: B within ±1 T, at 0.5 T/min (the B/V Sweep tab's default rate).
+DEFAULT_MAX_FIELD_T = 1.0
+DEFAULT_FIELD_RATE_T_PER_MIN = 0.5
+
+
+@dataclass(frozen=True)
+class MagnetSettings:
+    """How far and how fast a tab may take the magnet's field when B is one of its axes
+    (Capacitance and Transport, since 2 Dec 2026): |B| at most ``max_field`` (T), ramped at
+    ``ramp_rate`` (T/min). Every field of a sweep is checked against it before anything moves."""
+    max_field: float = DEFAULT_MAX_FIELD_T
+    ramp_rate: float = DEFAULT_FIELD_RATE_T_PER_MIN
+
+    def __post_init__(self):
+        for name, value in (("field window", self.max_field), ("field ramp rate", self.ramp_rate)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"the magnet's {name} must be a number")
+        if not 0.0 <= float(self.max_field) <= MAGNET_RANGE_T:
+            raise ValueError(f"the magnet's field window must be 0 to {MAGNET_RANGE_T:g} T")
+        low, high = FIELD_RATE_RANGE_T_PER_MIN
+        if not low <= float(self.ramp_rate) <= high:
+            raise ValueError(f"the magnet's ramp rate must be {low:g} to {high:g} T/min")
+        object.__setattr__(self, "max_field", float(self.max_field))
+        object.__setattr__(self, "ramp_rate", float(self.ramp_rate))
+
+    def check(self, fields, context="Sweep"):
+        """Raise ValueError if a field is not finite or outside ±max_field; nothing is clipped."""
+        for value in np.asarray(fields, dtype=float).ravel():
+            if not math.isfinite(value) or abs(value) > self.max_field + 1e-9:
+                raise ValueError(f"{context}: B would reach {value:g} T, outside the magnet's ±{self.max_field:g} T "
+                                 "window of the Measurement setup. Nothing was moved.")
+
+    def to_dict(self):
+        return {"max_field_T": self.max_field, "ramp_rate_T_per_min": self.ramp_rate}
+
+    @classmethod
+    def from_dict(cls, data):
+        if not isinstance(data, dict):
+            raise ValueError("the magnet settings are not a table")
+        return cls(data.get("max_field_T", DEFAULT_MAX_FIELD_T),
+                   data.get("ramp_rate_T_per_min", DEFAULT_FIELD_RATE_T_PER_MIN))
 
 
 @dataclass(frozen=True)
@@ -90,6 +138,7 @@ class MeasurementSetup:
     limits: cl.ChannelLimits = field(default_factory=cl.ChannelLimits)
     variables: sv.Variables = field(default_factory=sv.Variables)
     outputs: OutputSettings = field(default_factory=OutputSettings)
+    magnet: MagnetSettings = field(default_factory=MagnetSettings)
 
     def __post_init__(self):
         object.__setattr__(self, "sample_name", " ".join(str(self.sample_name or "").split()))
@@ -101,7 +150,7 @@ class MeasurementSetup:
     def to_dict(self):
         return {"version": VERSION, "sample_name": self.sample_name, "data_folder": self.data_folder,
                 "channel_limits": self.limits.to_dict(), "sweep_variables": self.variables.to_list(),
-                "output_settings": self.outputs.to_dict()}
+                "output_settings": self.outputs.to_dict(), "magnet": self.magnet.to_dict()}
 
     @classmethod
     def from_dict(cls, data):
@@ -112,14 +161,16 @@ class MeasurementSetup:
             raise ValueError("the sample name or the data folder is not text")
         return cls(name, folder, cl.ChannelLimits.from_dict(data.get("channel_limits", {})),
                    sv.Variables.from_list(data.get("sweep_variables", [])),
-                   OutputSettings.from_dict(data.get("output_settings", {})))
+                   OutputSettings.from_dict(data.get("output_settings", {})),
+                   MagnetSettings.from_dict(data.get("magnet", {})))
 
     def file_attributes(self):
         """What every data file records about the setup it ran with."""
         return {"sample_name": self.sample_name,
                 "channel_limits_json": json.dumps(self.limits.to_dict(), sort_keys=True),
                 "sweep_variables_json": json.dumps(self.variables.to_list()),
-                "output_settings_json": json.dumps(self.outputs.to_dict(), sort_keys=True)}
+                "output_settings_json": json.dumps(self.outputs.to_dict(), sort_keys=True),
+                "magnet_settings_json": json.dumps(self.magnet.to_dict(), sort_keys=True)}
 
 
 def code_folder(code_dir=None):
@@ -270,6 +321,11 @@ def load_setup(code_dir=None):
                          + (": " + "; ".join(output_notes) if output_notes else "")
                          + ", and the current limits of Keysight CH1 and CH2, which start at "
                          f"{GATE_CURRENT_COMPLIANCE_A * 1e9:g} nA.")
+        if "magnet" not in data:
+            # Saved before B could be an axis of Capacitance and Transport: the safe defaults.
+            notes.append("The Measurement setup now also holds how far and how fast Capacitance and Transport "
+                         f"may take the magnet's field when B is an axis: ±{DEFAULT_MAX_FIELD_T:g} T at "
+                         f"{DEFAULT_FIELD_RATE_T_PER_MIN:g} T/min to start with.")
         if not notes:
             return setup, ""
         return setup, " ".join(notes) + " Check them before you measure."
@@ -338,6 +394,11 @@ def ramp_rates():
 def current_limit(output):
     """The current limit (A) of a Keysight channel: the setup's, or the gate default."""
     return _current.outputs.current_limit(output) if _current is not None else GATE_CURRENT_COMPLIANCE_A
+
+
+def magnet():
+    """The magnet's field window and ramp rate: the setup's, or the defaults without one."""
+    return _current.magnet if _current is not None else MagnetSettings()
 
 
 def apply_output_settings(station):

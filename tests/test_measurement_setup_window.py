@@ -3,6 +3,7 @@ line each tab shows."""
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -68,6 +69,17 @@ class SetupWindowTests(unittest.TestCase):
         self.assertEqual(result.limits.window("smu:2"), (-1.0, 2.5))
         self.assertEqual(result.limits.label("smu:2"), "bottom gate")
         self.assertEqual([limit.text() for limit in result.limits.differences], ["|CH1 − CH2| ≤ 6 V"])
+
+    def test_the_magnet_group_holds_the_field_window_and_ramp_rate(self):
+        self.setup = replace(self.setup, magnet=ms.MagnetSettings(2.0, 0.25))
+        dialog = self.dialog()
+        self.assertEqual((dialog.max_field_box.value(), dialog.field_rate_box.value()), (2.0, 0.25))
+        self.assertEqual(dialog.field_rate_note.text(), "= 4.17 mT/s; 1 T takes 4 min")
+        self.assertEqual(dialog.build_setup(), self.setup)
+        dialog.max_field_box.setValue(6.5)
+        dialog.field_rate_box.setValue(2.0)  # beyond the magnet's own 1.05 T/min
+        self.assertEqual(dialog.build_setup().magnet, ms.MagnetSettings(6.5, 1.05))
+        self.assertEqual(dialog.field_rate_note.text(), "= 17.5 mT/s; 1 T takes 0.952 min")
 
     def test_a_relative_data_folder_is_refused(self):
         dialog = self.dialog()

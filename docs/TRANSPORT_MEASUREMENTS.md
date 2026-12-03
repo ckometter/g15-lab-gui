@@ -53,6 +53,8 @@ The other lock-in reads the voltage, so the two can be swapped in the GUI.
   Any sweep variables of the Measurement setup over the wired outputs can be
   the axes instead, such as the scripts' n0/p0 (`RotatedBasis`), with others held
   at a value ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md#sweep-variables)).
+  Since 2 Dec 2026 one axis can also be **B**, the magnet's field, for R4 against B
+  or a Landau fan (n0 × B); see [FIELD_AXIS.md](FIELD_AXIS.md).
 - **Time constant**: *Keep front-panel value* (default), or a value applied to
   both lock-ins at Begin.
 - **Point settle**: N × the longer time constant (default 3, the script's
@@ -81,10 +83,13 @@ The other lock-in reads the voltage, so the two can be swapped in the GUI.
      voltage lock-in not on External reference, frequencies more than 1 %
      apart, or different time constants.
 3. Optionally set the excitation and τ, then compute the settle and V_exc.
-4. Ramp to the first point and wait for the filters (5/7/9/10 τ for
+4. With B as an axis, ramp the field to the first point's field and wait the field
+   settle. Ramp to the first point and wait for the filters (5/7/9/10 τ for
    6/12/18/24 dB/oct), like the script's `before_run`. All electrodes move
    together in steps of at most 0.05 V.
-5. For every line, wait the line settle. Then, for every point:
+5. For every line: with B as an axis, ramp the field to the line's field and wait
+   the field settle (with B as the fast axis, also before every point). Then wait
+   the line settle. Then, for every point:
    - ramp to the point, clear both status bytes and settle;
    - autorange if it is enabled;
    - read both lock-ins, back to back with one `SNAP` each, and their status
@@ -130,6 +135,7 @@ sending anything to the instruments.
 | `sensitivity_current`, `sensitivity_voltage` | per point |
 | `status_current`, `status_voltage` | SR830 `LIAS?` bits |
 | `v_top`, `v_bottom`, `v_sample`, `leakage_*`, `aux_adc`, `timestamp` | readbacks, as in capacitance files |
+| `field`, `target_field` | the magnet's field (T) at every point and, with B as an axis, the requested one ([FIELD_AXIS.md](FIELD_AXIS.md#files)) |
 | `measured_mask`, `acquisition_order`, `/metadata/*` | as in capacitance files |
 
 The file attributes record:

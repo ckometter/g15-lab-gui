@@ -20,7 +20,7 @@ from PyQt6 import QtCore, QtWidgets
 import channel_limits as cl
 import measurement_queue as mq
 import measurement_setup
-from electrode_sweep import ELECTRODE_LABELS, estimate_duration
+from electrode_sweep import ELECTRODE_LABELS
 from gate_safety import map_gate_targets, validate_gate_targets, validate_map_gate_targets
 from measurement_data_paths import dated_measurement_filename, measurement_data_dir, measurement_device_modes
 from dgs_gate_outputs import is_dac_output, validate_gate_output_targets
@@ -501,11 +501,21 @@ class GateMapQueueAdapter(FieldQueueAdapter):
     def capture(self):
         return json.loads(json.dumps(self.window.collect_settings()))
 
+    @staticmethod
+    def completed(settings):
+        """An entry with the settings added since it could have been made (the field settings,
+        2 Dec 2026), as it stands for them; anything else as it is."""
+        from measurements.gate_map_gui import ADDED_SETTINGS
+        if not isinstance(settings, dict):
+            return settings
+        return {**{key: value for key, value in ADDED_SETTINGS.items() if key not in settings}, **settings}
+
     def field_problems(self, settings):
-        return keys_problems(settings, self.window.collect_settings())
+        return keys_problems(self.completed(settings), self.window.collect_settings())
 
     def tab_problems(self, settings):
         w = self.window
+        settings = self.completed(settings)
         wiring = self.tab_wiring()
         problems = []
         if settings.get("wiring") != wiring:
@@ -515,7 +525,7 @@ class GateMapQueueAdapter(FieldQueueAdapter):
         try:
             _plan, electrodes, _extra = w.validate_run({**settings, "wiring": wiring})
             measurement_setup.require_confirmed(electrodes.driven_outputs().values())
-            for name, label in w.REQUIRED_DEVICES:
+            for name, label in w.required_devices(settings):
                 if w.station.components.get(name) is None:
                     raise RuntimeError(f"The {label} is not initialized.")
         except (ValueError, RuntimeError, KeyError, TypeError) as exc:
@@ -524,14 +534,14 @@ class GateMapQueueAdapter(FieldQueueAdapter):
 
     def show(self, settings):
         w = self.window
-        w.apply_settings({**settings, "wiring": self.tab_wiring()})
+        w.apply_settings({**self.completed(settings), "wiring": self.tab_wiring()})
         w.refresh_preview()
         w.save_storage()
 
     def shown_problem(self, settings):
         """The tab's fields clamp or round silently: check that they hold the entry."""
         shown = self.window.collect_settings()
-        for key, value in settings.items():
+        for key, value in self.completed(settings).items():
             if key == "wiring":
                 continue
             held = shown.get(key)
@@ -543,13 +553,16 @@ class GateMapQueueAdapter(FieldQueueAdapter):
         return None
 
     def summary(self, s):
+        from electrode_sweep import axis_unit
         try:
-            parts = [f"{range_text(s['x_axis'], s['x_start'], s['x_end'], s['x_points'])} × "
-                     f"{range_text(s['y_axis'], s['y_start'], s['y_end'], s['y_points'])}"]
+            parts = [f"{range_text(s['x_axis'], s['x_start'], s['x_end'], s['x_points'], axis_unit(s['x_axis']))} × "
+                     f"{range_text(s['y_axis'], s['y_start'], s['y_end'], s['y_points'], axis_unit(s['y_axis']))}"]
             if s["held"]:
                 parts.append("hold " + ", ".join(f"{name} at {float(value):g} V" for name, value in s["held"]))
-            if s.get("ramp_to_zero"):
-                parts.append("then 0 V")
+            ends = [text for key, text in (("ramp_to_zero", "0 V"), ("field_to_zero", "0 T")) if s.get(key)
+                    and (key != "field_to_zero" or "B" in (s["x_axis"], s["y_axis"]))]
+            if ends:
+                parts.append("then " + " and ".join(ends))
             return " · ".join(parts)
         except (KeyError, TypeError, ValueError):
             return "(these settings cannot be read)"
@@ -557,11 +570,9 @@ class GateMapQueueAdapter(FieldQueueAdapter):
     def estimate(self, settings, start, end_ramp=False):
         w = self.window
         try:
-            s = {**settings, "wiring": self.tab_wiring()}
+            s = {**self.completed(settings), "wiring": self.tab_wiring()}
             plan, electrodes = w.build_plan(s), w.make_electrodes(s)
-            seconds = estimate_duration(plan, point_settle=w.point_wait_estimate(s), line_settle=s["line_settle"],
-                                        ramp_rate=w.ramp_rates(s, electrodes))
-            return float(seconds), start
+            return float(w.estimate_seconds(s, plan, electrodes)), start
         except Exception:
             return None, start
 
