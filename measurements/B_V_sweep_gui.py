@@ -45,6 +45,11 @@ from measurement_data_paths import measurement_data_dir, measurement_start_text,
 pg.setConfigOption('background', '#ffffff')
 pg.setConfigOption('foreground', '#1e293b')
 
+# The worker's field ramp, as magnet_field.FieldRamp ramps the field of Capacitance and Transport.
+FIELD_TOLERANCE_T = 2e-3   # once the magnet stops sweeping, its field must be this close to the target
+FIELD_START_WAIT_S = 1.0   # after goto_set, before its sweep status counts: the controller reports it late
+FIELD_STALL_S = 3.0        # not sweeping and short of the target this long: the magnet stopped there
+
 class ScientificPointSpinBox(QtWidgets.QSpinBox):
     """A spin box that accepts integers in scientific notation like 1e3."""
     def valueFromText(self, text):
@@ -436,10 +441,16 @@ class BVSweepWorker(QtCore.QThread):
                 sweep_rate = 1.05 / 60.0
 
             # --- Helper functions -------------------------------------------------
+            reached = None  # the target of the last ramp that ended there; the magnet holds at it
+
             def _ramp_magnet(target, allow_abort=True):
-                """Ramp the magnet to `target` Tesla, checking for pause/stop.
-                Returns when the ramp finishes or the sweep is aborted.
+                """Ramp the magnet to `target` Tesla and wait until it holds there, checking for
+                pause/stop. Returns True at the target and False on Stop (the field holds where it
+                is). Interrupt holds the field; Resume ramps on to the same target. A magnet that
+                stops short of it is held and raises RuntimeError, which ends the sweep.
+                Until 3 Dec 2026 Resume ended the ramp where Interrupt had held it.
                 """
+                nonlocal reached
                 # Check switch heater state and match leads if fitted and heater is off
                 if getattr(magnet, "SWITCH_HEATER_FITTED", False):
                     try:
@@ -469,25 +480,60 @@ class BVSweepWorker(QtCore.QThread):
                     except Exception as e:
                         print(f"BVSweepWorker: Error managing switch heater: {e}")
 
-                self.status_updated.emit(f"Status: Ramping magnet to {target:.4f} T...")
-                magnet.target_field_param(target)
-                magnet.goto_set()
-                while magnet.is_sweeping():
-                    # Allow pause/stop during magnet ramp
+                # Still where the last ramp ended: the magnet reads its field to 0.1 mT (0.888889 T
+                # reads 0.8888 T), so the callers' exact comparison asks again at every point.
+                if target == reached and abs(magnet.output_field() - target) <= FIELD_TOLERANCE_T:
+                    return True
+                while True:
+                    self.status_updated.emit(f"Status: Ramping magnet to {target:.4f} T...")
+                    magnet.target_field_param(target)
+                    magnet.goto_set()
+                    result = _wait_for_field(target, allow_abort)
+                    if result is not None:
+                        if result:
+                            reached = target
+                        return result
+                    # Interrupted and resumed: ramp on to the same target.
+
+            def _wait_for_field(target, allow_abort):
+                """True once the magnet has stopped sweeping at `target`; False on Stop; None after
+                Interrupt and Resume. Its sweep status counts only FIELD_START_WAIT_S after goto_set."""
+                started = time.monotonic()
+                stalled = None
+                while True:
                     if allow_abort:
                         self.mutex.lock()
-                        if not self._is_running:
-                            magnet.hold()
-                            self.mutex.unlock()
-                            return False
-                        if self._is_paused:
-                            self.status_updated.emit("Status: Paused during magnet ramp")
-                            magnet.hold()
-                            self.pause_cond.wait(self.mutex)
+                        running, paused = self._is_running, self._is_paused
                         self.mutex.unlock()
+                        if not running:
+                            magnet.hold()
+                            return False
+                        if paused:
+                            magnet.hold()
+                            self.status_updated.emit(
+                                f"Status: Paused during magnet ramp; B holds at {magnet.output_field():.4f} T")
+                            return None if self.check_pause_and_stop() else False
                     self.msleep(100)
-                    self.field_updated.emit(magnet.output_field())
-                return True
+                    field = magnet.output_field()
+                    self.field_updated.emit(field)
+                    now = time.monotonic()
+                    if now - started < FIELD_START_WAIT_S:
+                        continue
+                    if magnet.is_sweeping():
+                        stalled = None
+                    elif abs(field - target) <= FIELD_TOLERANCE_T:
+                        return True
+                    else:
+                        stalled = now if stalled is None else stalled
+                        if now - stalled >= FIELD_STALL_S:
+                            magnet.hold()
+                            try:
+                                activity = magnet.activity()
+                            except Exception:
+                                activity = "unknown"
+                            raise RuntimeError(
+                                f"The magnet stopped at {field:+.4f} T, short of {target:+.4f} T (activity: "
+                                f"{activity}). It holds there; the gates hold their voltages.")
 
             def _cleanup_on_abort():
                 """Hold gate setpoints on Stop; keep existing magnet cleanup."""

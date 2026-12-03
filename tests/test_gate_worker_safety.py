@@ -48,6 +48,47 @@ class FakeChannel:
         self.events.append(('compliance', self.channel_num))
 
 
+class FakeMagnet:
+    """Reaches its target at goto_set, unless ``stuck``; it never reports sweeping."""
+    simulated = True
+    _sim_sweep_rate = 60.0
+    SWITCH_HEATER_FITTED = False
+
+    def __init__(self, events):
+        self.events = events
+        self.value = self.target = 0.0
+        self.stuck = False
+
+    def field_sweep_rate(self, *args):
+        if not args:
+            return 60
+        self.events.append(('magnet_rate', args))
+
+    def output_field(self):
+        return self.value
+
+    def is_sweeping(self):
+        return False
+
+    def activity(self):
+        return 'hold'
+
+    def field(self, value):
+        self.events.append(('magnet', value))
+
+    def target_field_param(self, value):
+        self.events.append(('magnet_target', value))
+        self.target = value
+
+    def goto_set(self):
+        self.events.append(('magnet_go',))
+        if not self.stuck:
+            self.value = self.target
+
+    def hold(self):
+        self.events.append(('magnet_hold',))
+
+
 class GateWorkerSafetyTests(unittest.TestCase):
     def setUp(self):
         guard = patch('pyvisa.ResourceManager', side_effect=AssertionError('Physical hardware forbidden'))
@@ -60,17 +101,12 @@ class GateWorkerSafetyTests(unittest.TestCase):
             simulated=True, return_to_local=lambda: None,
             enforce_current_compliance=lambda: self.events.append(('compliance',)),
         )
-        magnet = types.SimpleNamespace(
-            simulated=True, _sim_sweep_rate=60.0, SWITCH_HEATER_FITTED=False,
-            field_sweep_rate=lambda *args: self.events.append(('magnet_rate', args)) if args else 60,
-            output_field=lambda: 0.0, is_sweeping=lambda: False,
-            field=lambda value: self.events.append(('magnet', value)),
-            target_field_param=lambda value: self.events.append(('magnet_target', value)),
-            goto_set=lambda: self.events.append(('magnet_go',)),
-            hold=lambda: self.events.append(('magnet_hold',)),
-        )
+        # The fake magnet is at its field once goto_set returns: B/V need not wait for its sweep status.
+        start_wait = patch.object(bv_module, 'FIELD_START_WAIT_S', 0)
+        start_wait.start()
+        self.addCleanup(start_wait.stop)
         self.station = types.SimpleNamespace(
-            smu=smu, magnet=magnet,
+            smu=smu, magnet=FakeMagnet(self.events),
             camera=types.SimpleNamespace(
                 num_frames=lambda value: self.events.append(('camera_frames', value)),
                 exposure_time=lambda value: self.events.append(('camera_exposure', value))),
@@ -315,6 +351,20 @@ class GateWorkerSafetyTests(unittest.TestCase):
                 self.assertFalse(any(e[0] == 'output' and e[2] is False for e in self.events))
                 expected_ramps = 0 if stop_stage == 'magnet' else (1 if stop_stage == 'ramp' else 2)
                 self.assertEqual(sum(e[0] == 'ramp' for e in self.events), expected_ramps)
+
+    def test_bv_ends_with_an_error_when_the_magnet_stops_short_of_the_field(self):
+        # Until 3 Dec 2026 a ramp ended once the magnet no longer reported sweeping, and the points
+        # were measured wherever it had stopped, recorded at the target field.
+        self.station.magnet.stuck = True
+        with patch.object(bv_module, 'FIELD_STALL_S', .2):
+            self.bv_worker(b_start=0, b_end=.1, b_pts=2).run()
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn('The magnet stopped at +0.0000 T, short of +0.1000 T (activity: hold). It holds there',
+                      self.errors[0])
+        acquired = [i for i, event in enumerate(self.events) if event == ('acquire',)]
+        self.assertEqual(len(acquired), 2)  # both points at 0 T, none at 0.1 T
+        self.assertLess(acquired[-1], self.events.index(('magnet_target', .1)))
+        self.assertEqual(self.events[-1], ('magnet_hold',))
 
     def test_bv_successful_completion_still_ramps_to_ground_before_output_off(self):
         self.bv_worker(end_ramp_ground=True).run()
