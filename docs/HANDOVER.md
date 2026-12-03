@@ -18,6 +18,12 @@ until it is restarted.
 | **Dark theme** switch in the top bar | [DASHBOARD_STRUCTURE.md](DASHBOARD_STRUCTURE.md#light-and-dark-theme-top-bar) |
 | **Bronkhorst pressure controller**: background recording and live chart | [BRONKHORST.md](BRONKHORST.md) |
 
+## New after the handover
+
+| What | Document |
+|---|---|
+| **Live Keysight current** in the Gates panel: about every second while it is open, also during a move | [GATES_PANEL.md](GATES_PANEL.md#the-keysights-current) |
+
 ## Check before the next measurement
 
 - **Current limits.** Until 30 Nov 2026, 15:37, CH2 could run at 5 mA instead of

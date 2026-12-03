@@ -11,7 +11,13 @@ Reads and moves run in a background thread (GateWorker). ``locked()``, from the 
 why nothing may move now (a sweep or the queue runs; Single Spectra may run, so a spectrum can
 be watched while the gates move). While the panel works, ``busy()`` is True: the dashboard then
 counts it as a measurement, and no sweep begins (manual_moves.panel_moving).
+
+The Keysight's current is read about every second (LIVE_S): by LiveWorker while the panel is open
+and idle, and between the steps of a move (since 2 Dec 2026; before, only Read and the end of an
+action read it). A channel that is off is never measured, as the Keysight can switch an output on
+to measure it (read_live).
 """
+import contextlib
 import time
 
 from PyQt6 import QtCore, QtWidgets
@@ -26,6 +32,7 @@ from measurements.setup_window import ERROR_COLOR, hub
 from sweep_variables import VALUE_LIMIT
 
 REFRESH_MS = 500
+LIVE_S = 1.0          # the Keysight's current is read about this often: idle, and during moves
 SETTLE_S = 0.1        # lets a status query that is under way finish before the first command
 CHANGED_V = 1e-3      # an output this far from where the panel showed it was changed elsewhere
 DEFAULT_STEP_V = 0.01
@@ -82,6 +89,33 @@ def read_outputs(station, outputs):
     return readings
 
 
+def keysight_lock(station):
+    """The Keysight's own command lock, or none (no Keysight)."""
+    return getattr(getattr(station, "smu", None), "_lock", None) or contextlib.nullcontext()
+
+
+def read_live(station, outputs, halted=lambda: False):
+    """{output: {"on", "measured_v", "measured_i"} or {"error"}} of the Keysight ``outputs`` now, for
+    the live readout; it stops early once ``halted()``. A channel that is off is not measured: the
+    Keysight can switch an output on to measure it. Its own lock is held from reading the switch to
+    the measurement, so that Off cannot come in between."""
+    readings = {}
+    for output in outputs:
+        if halted():
+            break
+        try:
+            channel = output_channel(station, output)
+            with keysight_lock(station):
+                reading = {"on": bool(channel.output())}
+                if reading["on"]:
+                    reading["measured_v"] = float(channel.measure_volt())
+                    reading["measured_i"] = float(channel.measure_curr())
+        except Exception as exc:
+            reading = {"error": error_text(exc)}
+        readings[output] = reading
+    return readings
+
+
 def move_outputs(worker, station, start, moves):
     """Run a planned move, once every output is where the plan took it from, in voltage mode."""
     for output, expected in start.items():
@@ -95,20 +129,31 @@ def move_outputs(worker, station, start, moves):
                                "changed elsewhere. Nothing was moved. Check the values and try again.")
     for output, value in moves:
         worker.check_stopped()
-        worker.channels[output].set_r.volt(value)
+        # The driver calls step_done after each of its small steps (a ramp of one output is one move).
+        worker.channels[output].set_r.volt(value, callback=worker.step_done)
 
 
 class GateWorker(QtCore.QThread):
     """Runs one action in the background and keeps how it ended. ``channels`` ({output: channel})
-    are the outputs it may ramp; Stop stops their ramps at the last step."""
+    are the outputs it may ramp; Stop stops their ramps at the last step. ``live()``, if given,
+    reads the Keysight's current between the steps of a move, about every LIVE_S (live_read)."""
+    live_read = QtCore.pyqtSignal(object, float)
 
-    def __init__(self, action, channels, readback, parent=None):
+    def __init__(self, action, channels, readback, live=None, parent=None):
         super().__init__(parent)
-        self.action, self.channels, self.readback = action, dict(channels), readback
+        self.action, self.channels, self.readback, self.live = action, dict(channels), readback, live
         self.stopped = False
         self.outcome, self.message, self.readings = "", "", {}
+        self._last_live = time.monotonic()
         for channel in self.channels.values():
             channel.ramp_stop_requested = False
+
+    def step_done(self, _value=None):
+        """After each step of a move: the Keysight's current, if the last reading is LIVE_S old."""
+        if self.live is None or time.monotonic() - self._last_live < LIVE_S:
+            return
+        self._last_live = started = time.monotonic()
+        self.live_read.emit(self.live(), started)
 
     def stop(self):
         self.stopped = True
@@ -131,6 +176,56 @@ class GateWorker(QtCore.QThread):
             self.outcome, self.message = "error", error_text(exc)
         # What the outputs do now, also after a stop or an error; read_outputs never raises.
         self.readings = self.readback()
+
+
+class LiveWorker(QtCore.QThread):
+    """Reads the Keysight channels in ``outputs`` about every LIVE_S (read_live), while the panel
+    lets it: open, and nothing moves or measures (``resume``). Like the tabs' status pollers it
+    skips reads while a ramp or a measurement pauses them (``station.live_status_paused``), and the
+    dashboard stops it while instruments are connected, then starts it again."""
+    updated = QtCore.pyqtSignal(object, float)
+
+    def __init__(self, station, parent=None):
+        super().__init__(parent)
+        self.station = station
+        self.outputs = ()
+        self._stop_requested = False
+        self._is_paused = True  # the panel resumes it
+        self._actively_polling = False
+
+    def stop(self):
+        self._stop_requested = True
+
+    def pause(self, wait=True):
+        """No more reads. With ``wait``, a read under way ends first (at most about a second)."""
+        self._is_paused = True
+        deadline = time.monotonic() + 1.0
+        while wait and self._actively_polling and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def resume(self):
+        self._is_paused = False
+
+    def halted(self):
+        return self._stop_requested or self._is_paused or bool(getattr(self.station, "live_status_paused", False))
+
+    def run(self):
+        while not self._stop_requested:
+            # Flagged before the check: pause() then either sees it or the read sees the pause.
+            self._actively_polling = True
+            try:
+                outputs = self.outputs
+                if outputs and not self.halted():
+                    started = time.monotonic()
+                    readings = read_live(self.station, outputs, self.halted)
+                    if not self.halted():
+                        self.updated.emit(readings, started)
+            finally:
+                self._actively_polling = False
+            for _ in range(max(1, round(LIVE_S / 0.05))):
+                if self._stop_requested:
+                    break
+                self.msleep(50)
 
 
 class TypedBox(ScientificDoubleSpinBox):
@@ -258,6 +353,9 @@ class KeysightRow(QtWidgets.QWidget):
         layout.addWidget(self.mode, 0, 2)
         self.measured = QtWidgets.QLabel("")
         self.measured.setWordWrap(True)
+        self.measured.setToolTip("Measured voltage and current while the output is on: read about every "
+                                 "second while this panel is open and nothing else uses the Keysight, "
+                                 "also during a move.")
         layout.addWidget(self.measured, 0, 3)
         layout.setColumnStretch(3, 1)
         self.current_row = QtWidgets.QWidget()
@@ -303,6 +401,10 @@ class GatesPanel(QtWidgets.QWidget):
         super().__init__(parent)
         self.station, self.locked = station, locked
         self.worker = None
+        self.live_worker = None  # started when the panel is first shown
+        self._live_since = 0.0   # live readings taken before this time.monotonic() are out of date
+        self._shut_down = False
+        self._read_done = False  # Read ran since the start or since instruments changed
         self.last_outcome = ""
         self.readings = {}
         self._lock_text = ""
@@ -437,6 +539,8 @@ class GatesPanel(QtWidgets.QWidget):
     def on_devices_changed(self):
         """After instruments were connected or replaced: what was read before no longer counts."""
         self.readings = {}
+        self._live_since = time.monotonic()
+        self._read_done = False
         self.rebuild()
 
     # -- state -----------------------------------------------------------------
@@ -459,16 +563,61 @@ class GatesPanel(QtWidgets.QWidget):
     def _on_timer(self):
         if self.isVisible():
             self.refresh()
+        else:
+            self._update_live()
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self.live_worker is None and not self._shut_down:
+            self.live_worker = LiveWorker(self.station, parent=self)
+            self.live_worker.updated.connect(self.show_live)
+            self.live_worker.start()
         self.refresh()
-        if not self.busy() and not self.locked() and not self.readings:
+        if not self.busy() and not self.locked() and not self._read_done:
             # Where the outputs are, and the Keysight's switches, once the panel is first opened.
             QtCore.QTimer.singleShot(0, self._first_read)
 
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._update_live()
+
+    def _update_live(self):
+        """The live readout runs while the panel is open and idle, and nothing else may move."""
+        worker = self.live_worker
+        if worker is None:
+            return
+        worker.outputs = tuple(self.keysight_rows)
+        if self.isVisible() and not self.busy() and not self.locked():
+            worker.resume()
+        else:
+            worker.pause(wait=False)
+
+    def show_live(self, readings, started=None):
+        """Show what a live read found (switch, measured voltage and current); the rest of what was
+        read stays. A read that began before a switch, a move or new instruments is out of date."""
+        if started is not None and started < self._live_since:
+            return
+        switched = False
+        for output, live in readings.items():
+            row = self.keysight_rows.get(output)
+            if row is None:
+                continue
+            reading = dict(self.readings.get(output, {}))
+            reading.pop("measured_v", None), reading.pop("measured_i", None)
+            if live.get("error"):
+                reading["error"] = live["error"]
+            else:
+                reading.pop("error", None)
+                switched |= reading.get("on") != live["on"]
+                reading.update(live)
+            self.readings[output] = reading
+            row.show_reading(reading)
+        if switched:
+            self.refresh()
+
     def _first_read(self):
-        if not self.readings and not self.busy() and not self.locked():
+        # Not "nothing read yet": the live readout may already have read the Keysight's switches.
+        if not self._read_done and not self.busy() and not self.locked():
             self.read()
 
     def refresh(self):
@@ -497,6 +646,7 @@ class GatesPanel(QtWidgets.QWidget):
                 self.say("")
             self._lock_text = reason
         self.update_preview()
+        self._update_live()
 
     def say(self, text, error=False):
         self.status.setText(text)
@@ -547,15 +697,20 @@ class GatesPanel(QtWidgets.QWidget):
             return False
         if read is None:
             read = [output for output in outputs if not is_dac_output(output)]
-        read, station = tuple(read), self.station
+        read, station, keysight = tuple(read), self.station, tuple(self.keysight_rows)
         self._move_rows, self._text = tuple(rows), text
         self.say(f"{text} …")
-        self.worker = worker = GateWorker(action, channels, lambda: read_outputs(station, read), parent=self)
+        self.worker = worker = GateWorker(action, channels, lambda: read_outputs(station, read),
+                                          live=lambda: read_live(station, keysight), parent=self)
+        worker.live_read.connect(self.show_live)
         worker.finished.connect(self._on_finished)
         # As for every ramp: no status query runs next to it. busy() is True already, so the
         # dashboard pauses its pollers now; the worker first lets a query under way finish.
         self._was_paused = bool(getattr(station, "live_status_paused", False))
         station.live_status_paused = True
+        if self.live_worker is not None:
+            self.live_worker.pause()  # its read under way ends first
+        self._live_since = time.monotonic()
         self.activity_changed.emit()
         worker.start()
         self.refresh()
@@ -598,7 +753,9 @@ class GatesPanel(QtWidgets.QWidget):
 
     def read(self):
         outputs = self.outputs()
-        return self._start("Read", lambda worker: None, read=outputs)
+        started = self._start("Read", lambda worker: None, read=outputs)
+        self._read_done = self._read_done or started
+        return started
 
     def move(self, requests, rows=()):
         """Set ``requests`` ({variable or output: value}) together; True when the move started."""
@@ -671,6 +828,7 @@ class GatesPanel(QtWidgets.QWidget):
                 output_channel(self.station, output).output(False)
             except Exception as exc:
                 return self.say(f"{name} could not be switched off: {exc}", error=True)
+            self._live_since = time.monotonic()  # a live read from before would show it on again
             reading = {**keysight.reading, "on": False}
             reading.pop("measured_v", None), reading.pop("measured_i", None)
             self.readings[output] = reading
@@ -716,18 +874,22 @@ class GatesPanel(QtWidgets.QWidget):
             channel = worker.channels[output]
             if channel.source_mode() != "CURR":
                 raise RuntimeError(f"{cl.OUTPUT_NAMES[output]} sources a voltage. Nothing was changed.")
-            channel.set_r.curr(value)
+            channel.set_r.curr(value, callback=worker.step_done)
 
         return self._start(f"{cl.SHORT_NAMES[output]} to {value * 1e9:g} nA", ramp, outputs=[output])
 
     # -- closing ---------------------------------------------------------------
     def shutdown(self):
-        """Stop refreshing; the dashboard has already waited for a running move."""
+        """Stop refreshing and reading; the dashboard has already waited for a running move."""
+        self._shut_down = True
         self.timer.stop()
         try:
             hub().changed.disconnect(self.rebuild)
         except TypeError:
             pass  # already disconnected
+        if self.live_worker is not None:
+            self.live_worker.stop()
+            self.live_worker.wait(3000)
         if self.worker is not None:
             self.worker.stop()
             self.worker.wait(5000)

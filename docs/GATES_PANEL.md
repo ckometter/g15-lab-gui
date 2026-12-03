@@ -41,6 +41,24 @@ A row shows its value until you type in it; an edited row keeps its text until t
 move is done, or **Clear**. A value is "—" while an output's voltage is not known:
 press **Read**. Opening the panel the first time reads everything.
 
+## The Keysight's current
+
+Next to each Keysight channel that is on, the panel shows its measured voltage and
+current. Since 2 Dec 2026 they are live:
+
+- **While the panel is open and idle**, they are read about every second.
+- **During a move**, about once a second, between the steps of the ramp. You see
+  the leakage while the gates move, not only at the end.
+- **They pause** while a sweep, the queue or a tab's ramp uses the Keysight, and
+  while instruments connect, as the tabs' status readouts do. They go on by
+  themselves afterwards. A value older than the last change of instruments is
+  not shown.
+- **A channel that is off is not measured**: the Keysight can switch an output on
+  to measure it. Its measured values stay empty.
+
+**Read** still reads every output and the current at once, for example after a
+change at the front panel.
+
 ## What protects the sample
 
 - Every move is checked before anything moves, against every channel and difference
@@ -75,7 +93,10 @@ press **Read**. Opening the panel the first time reads everything.
 
 - [`manual_moves.py`](../manual_moves.py): what moves, the checks and the steps (no Qt).
 - [`measurements/gates_panel.py`](../measurements/gates_panel.py): the panel. Moves
-  and reads run in a `GateWorker` thread. A sweep tab's Begin asks
+  and reads run in a `GateWorker` thread; its `step_done` reads the current between
+  the steps of a move. The idle reads run in a `LiveWorker` thread (`read_live`,
+  every `LIVE_S`), which holds the Keysight's own lock from reading the output
+  switch to the measurement. A sweep tab's Begin asks
   `manual_moves.panel_moving(self)`; a new tab needs that check and its
   `dashboard` set in `lab_gui.py`, and belongs in `LabMainWindow.gates_locked()`.
 - In the dashboard, Dual-Gate and Position DGS hide their old channel controls

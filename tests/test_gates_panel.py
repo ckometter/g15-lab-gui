@@ -2,6 +2,7 @@
 with the sweeps. Simulated instruments and temporary files only."""
 import os
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ import test_dashboard_workflow as dashboard_checks
 from dgs_gate_outputs import DacGateChannel
 from gate_safety import GateRampCancelled
 from limits_helpers import use_setup
+from measurements import gates_panel
 
 N0 = sv.Variable.define("n0", {"dac:0": 0.7111, "dac:1": 1.2889})
 P0 = sv.Variable.define("p0", {"dac:0": 0.7111, "dac:1": -1.2889})
@@ -35,8 +37,8 @@ class GatesPanelTests(unittest.TestCase):
         self.panel.rebuild()
         self.dashboard.show()
         self.dashboard.show_gates_panel()
-        # Opening the panel reads where the outputs are.
-        self.wait_for(lambda: self.panel.readings and not self.panel.busy())
+        # Opening the panel reads where the outputs are (the live readout reads only the Keysight).
+        self.wait_for(lambda: self.panel.last_outcome == "done" and not self.panel.busy())
 
     def row(self, name):
         return next(row for row in self.panel.rows if row.name == name)
@@ -330,6 +332,94 @@ class GatesPanelTests(unittest.TestCase):
         self.assertFalse(self.panel.busy())
         self.assertEqual(self.panel.last_outcome, "stopped")
         self.assertFalse(self.panel.timer.isActive())
+        self.assertFalse(self.panel.live_worker.isRunning())
+
+    def switch_on_leaking(self, output, volts):
+        """Switch a Keysight channel on at ``volts``; its simulated current is then volts / 100 Ω."""
+        channel, row = getattr(self.station.smu, f"ch{output[-1]}"), self.panel.keysight_rows[output]
+        self.type_value(cl.SHORT_NAMES[output], str(volts))
+        self.finish()
+        row.power.click()
+        self.finish()
+        self.assertEqual(row.power.text(), "ON")
+        channel._curr_limit = 1.0  # the simulation clips the current at the compliance
+        return channel, row
+
+    def test_the_keysight_current_is_read_live_while_the_panel_is_open(self):
+        # Until 2 Dec 2026 only Read, and the end of a move or a switch, read it.
+        channel, row = self.switch_on_leaking("smu:1", 0.5)
+        self.wait_for(lambda: "5e+06 nA" in row.measured.text())  # 5 mA, without Read
+        # Not while a sweep runs: the shown value then stays as it was.
+        self.dashboard.transport_window.is_running = True
+        try:
+            self.panel.refresh()
+            channel._volt = 0.3
+            QtTest.QTest.qWait(int(2.5 * gates_panel.LIVE_S * 1000))
+            self.assertIn("5e+06 nA", row.measured.text())
+        finally:
+            self.dashboard.transport_window.is_running = False
+        self.panel.refresh()
+        self.wait_for(lambda: "3e+06 nA" in row.measured.text())
+        # Not while the panel is closed.
+        self.dashboard.gates_dock.hide()
+        self.assertTrue(self.panel.live_worker.halted())
+        self.dashboard.show_gates_panel()
+        self.assertFalse(self.panel.live_worker.halted())
+        # A switch at the front panel shows too.
+        channel._output = 0
+        self.wait_for(lambda: row.power.text() == "OFF")
+        self.assertEqual(row.measured.text(), "")
+        self.warnings.assert_not_called()
+
+    def test_a_channel_that_is_off_is_not_measured(self):
+        # The Keysight can switch an output on to measure it.
+        class Off:
+            def output(self):
+                return 0
+
+            def measure_volt(self):
+                raise AssertionError("measured while off")
+            measure_curr = measure_volt
+
+        with patch.object(gates_panel, "output_channel", return_value=Off()):
+            self.assertEqual(gates_panel.read_live(self.station, ("smu:1", "smu:2")),
+                             {"smu:1": {"on": False}, "smu:2": {"on": False}})
+
+    def test_the_current_is_read_during_a_move(self):
+        channel, row = self.switch_on_leaking("smu:1", 0.5)
+        # Every ramp confirms the 100 nA compliance first, which would clip the simulated leak.
+        self.context.enter_context(patch.object(type(channel), "enforce_current_compliance"))
+        self.context.enter_context(patch.object(gates_panel, "LIVE_S", 0.0))  # at every step
+        shown = []
+        self.context.enter_context(patch.object(row.measured, "setText", side_effect=shown.append))
+        self.type_value("CH1", "0.2")
+        self.finish()
+        self.assertEqual(self.panel.last_outcome, "done", self.panel.status.text())
+        # 0.5 V to 0.2 V in steps of at most 0.05 V: the steps between read their currents too
+        # (5 mA before the move and 2 mA after it; the live readout outside moves shows only those).
+        currents = [float(text.split(", ")[1].split()[0]) for text in shown if text.endswith(" nA")]
+        between = {round(value / 1e6, 2) for value in currents if 2.1e6 < value < 4.9e6}
+        self.assertGreaterEqual(len(between), 4, shown)
+
+    def test_a_live_reading_from_before_off_does_not_show_it_on_again(self):
+        row = self.panel.keysight_rows["smu:2"]
+        row.power.click()
+        self.finish()
+        before = time.monotonic()
+        row.power.click()  # off at once
+        self.panel.show_live({"smu:2": {"on": True, "measured_v": 0.0, "measured_i": 1e-9}}, before)
+        self.assertEqual((row.power.text(), row.measured.text()), ("OFF", ""))
+        self.panel.show_live({"smu:2": {"on": False}}, time.monotonic())
+        self.assertEqual(row.power.text(), "OFF")
+
+    def test_connecting_instruments_stops_the_live_readout_until_done(self):
+        worker = self.panel.live_worker
+        self.assertTrue(worker.isRunning())
+        self.assertTrue(self.dashboard.prepare_device_change())
+        self.assertFalse(worker.isRunning())  # nothing reads while instruments are replaced
+        self.dashboard.finish_device_change()
+        self.assertTrue(worker.isRunning())
+        self.wait_for(lambda: not worker.halted())
 
 
 if __name__ == "__main__":

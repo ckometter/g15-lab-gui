@@ -481,6 +481,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
                              (self.pl_map_window, "live_status_worker"),
                              (self.scalar_map_window, "live_status_worker"),
                              *[(window, "live_status_worker") for window in self.gate_map_tabs.values()],
+                             (self.gates_panel, "live_worker"),
                              (self.pol_window, "worker")):
             worker = getattr(window, attr, None)
             if worker is not None and worker.isRunning():
