@@ -94,8 +94,9 @@ its saved settings become axes and held outputs, and its n0/p0 must be added to
 the setup. The **Electrode targets** plot tab and the preview show the complete
 physical trajectory and the run-time estimate before Start.
 
-Since 2 Dec 2026 either axis can also be **B**, the magnet's field
-([FIELD_AXIS.md](FIELD_AXIS.md)), for example n0 × B. The bridge is then balanced at
+Since 2 Dec 2026 either axis can also be **B**, the magnet's field: set **Ramp the
+field** in the **Magnetic field** group ([FIELD_AXIS.md](FIELD_AXIS.md)), for example
+for n0 × B. The bridge is then balanced at
 the balance point's field. With **Rebalance** at every line, it rebalances after
 the field has ramped to that line's field.
 

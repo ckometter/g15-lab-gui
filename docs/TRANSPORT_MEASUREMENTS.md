@@ -54,7 +54,8 @@ The other lock-in reads the voltage, so the two can be swapped in the GUI.
   the axes instead, such as the scripts' n0/p0 (`RotatedBasis`), with others held
   at a value ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md#sweep-variables)).
   Since 2 Dec 2026 one axis can also be **B**, the magnet's field, for R4 against B
-  or a Landau fan (n0 × B); see [FIELD_AXIS.md](FIELD_AXIS.md).
+  or a Landau fan (n0 × B): set **Ramp the field** in the **Magnetic field** group;
+  see [FIELD_AXIS.md](FIELD_AXIS.md).
 - **Time constant**: *Keep front-panel value* (default), or a value applied to
   both lock-ins at Begin.
 - **Point settle**: N × the longer time constant (default 3, the script's

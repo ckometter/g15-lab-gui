@@ -497,6 +497,9 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.pause_start_time = None
         self._idle_buttons = []         # enabled only when nothing runs
         self._display_controls = []     # stay usable while measuring
+        self._axis_shown = {}           # {"x"/"y": axis name}: what each axis was, to see it change
+        self._gate_axis = {}            # {"x"/"y": axis name}: its last gate axis, for when B stops
+        self._axis_ranges = {}          # {("x"/"y", unit): (start, end)}: its last range in that unit
         self.init_detector_state()
         self.setWindowTitle(self.WINDOW_TITLE)
         self._init_ui()
@@ -747,6 +750,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         left_layout.addStretch(1)
 
         column_a.addWidget(self._build_measurement_group())
+        column_a.addWidget(self._build_field_group())
         column_a.addWidget(self._build_sweep_group())
         column_a.addWidget(self._build_run_group())
         column_a.addStretch(1)
@@ -831,7 +835,24 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.ramp_zero_check.setToolTip("Ramps every driven electrode to 0 V together, only after a complete "
                                         "run; Stop and errors hold the voltages.")
         form.addRow(self.ramp_zero_check)
-        # Shown only with B as an axis.
+        layout.addLayout(form)
+        self.preview_label = QtWidgets.QLabel()
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.preview_label.setStyleSheet("font-family: Consolas, monospace; font-size: 11px;")
+        layout.addWidget(self.preview_label)
+        return group
+
+    def _build_field_group(self):
+        """The magnet's field: whether the run ramps it, as the X or the Y axis (B), and how."""
+        group = QtWidgets.QGroupBox("Magnetic field")
+        form = self._form(group)
+        self.field_choice_combo = self._combo(
+            [("No: the field stays where it is", ""), ("Yes, as the X axis", "x"), ("Yes, as the Y axis", "y")],
+            "Ramps the Oxford magnet to each field of that axis, B, and waits there before the electrodes "
+            "move. The same as choosing B as the X or Y axis.")
+        form.addRow("Ramp the field", self.field_choice_combo)
+        # Usable only while the field is ramped.
         self.field_settle_spin = self._spin(5.0, 0, 3600, "s", "Wait after each field ramp, before the "
                                             "electrodes move and the point is read.")
         form.addRow("Field settle", self.field_settle_spin)
@@ -839,13 +860,8 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.field_zero_check.setToolTip("After a complete run (and its ramp to 0 V); Stop and errors hold "
                                          "the field where it is.")
         form.addRow(self.field_zero_check)
-        self.sweep_form = form
-        layout.addLayout(form)
-        self.preview_label = QtWidgets.QLabel()
-        self.preview_label.setWordWrap(True)
-        self.preview_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.preview_label.setStyleSheet("font-family: Consolas, monospace; font-size: 11px;")
-        layout.addWidget(self.preview_label)
+        self.field_note = self._note()
+        form.addRow(self.field_note)
         return group
 
     def _build_run_group(self):
@@ -1026,6 +1042,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             combo.currentIndexChanged.connect(lambda: self.on_wiring_changed())
         for combo in (self.x_axis_combo, self.y_axis_combo):
             combo.currentTextChanged.connect(lambda _text: self.on_axis_changed())
+        self.field_choice_combo.activated.connect(lambda _index: self.on_field_choice())
         self.hold_panel.changed.connect(self.schedule_preview)
         self.hold_panel.changed.connect(lambda: self._update_live_electrodes())
         self.v_fixed_spin.valueChanged.connect(lambda: self._update_live_electrodes())
@@ -1048,8 +1065,48 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self._update_live_electrodes()
 
     def on_axis_changed(self):
+        self._keep_axis_ranges()
         self.hold_panel.refresh()  # drops a hold of an axis, adds what the axes need
         self._update_labels()
+
+    def on_field_choice(self):
+        """Ramp the field (Magnetic field group): B becomes that axis, and an axis that was B gets
+        back the gate axis it had before."""
+        choice = self.field_choice_combo.currentData()
+        combos = {"x": self.x_axis_combo, "y": self.y_axis_combo}
+        for axis, combo in combos.items():
+            if axis != choice and combo.name() == FIELD_AXIS:
+                combo.set_name(self._gate_axis_for(axis))
+        if choice in combos and combos[choice].name() != FIELD_AXIS:
+            combos[choice].set_name(FIELD_AXIS)
+        self.on_axis_changed()
+        self.schedule_preview()
+
+    def _gate_axis_for(self, axis):
+        """The gate axis this axis ("x" or "y") had before it became B, or else the first choice
+        the other axis does not use."""
+        combo, other = ((self.x_axis_combo, self.y_axis_combo.name()) if axis == "x"
+                        else (self.y_axis_combo, self.x_axis_combo.name()))
+        choices = [name for name in combo.choices() if name != FIELD_AXIS]
+        last = self._gate_axis.get(axis)
+        if last in choices and last != other:
+            return last
+        return next((name for name in choices if name != other), choices[0] if choices else "")
+
+    def _keep_axis_ranges(self):
+        """An axis that changes between B (T) and a gate axis (V) gets back the range it last had in
+        that unit, 0 to 0 at first: a range in volts never becomes one in tesla."""
+        for axis, combo, start, end in (("x", self.x_axis_combo, self.x_start_spin, self.x_end_spin),
+                                        ("y", self.y_axis_combo, self.y_start_spin, self.y_end_spin)):
+            name, before = combo.name(), self._axis_shown.get(axis)
+            if name != FIELD_AXIS:
+                self._gate_axis[axis] = name
+            if before is not None and axis_unit(before) != axis_unit(name):
+                self._axis_ranges[(axis, axis_unit(before))] = (start.value(), end.value())
+                low, high = self._axis_ranges.get((axis, axis_unit(name)), (0.0, 0.0))
+                start.setValue(low)
+                end.setValue(high)
+            self._axis_shown[axis] = name
 
     # -- settings --------------------------------------------------------------
     def collect_settings(self):
@@ -1120,6 +1177,9 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self._set_combo(self.aux_combo, s["aux_adc"])
         self.comment_edit.setText(str(s["comment"]))
         self.limits_line.refresh()
+        # The axes and ranges as applied: a later change of axis starts from these.
+        self._axis_shown = dict(zip("xy", self.axis_names()))
+        self._gate_axis.update({axis: name for axis, name in self._axis_shown.items() if name != FIELD_AXIS})
 
     def load_storage(self):
         storage_path = os.path.join(self.data_root(), "value_storage")
@@ -1258,9 +1318,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             for spin in spins:
                 if spin.suffix() != " " + unit:
                     spin.setSuffix(" " + unit)
-        field = FIELD_AXIS in (x_name, y_name)
-        for widget in (self.field_settle_spin, self.field_zero_check):
-            self.sweep_form.setRowVisible(widget, field)
+        self._update_field_group()
         cut_name = x_name if self.cut_combo.currentData() == "x" else y_name
         self.update_detector_labels(x_name, y_name, cut_name)
         for plot in [item[0] for item in self.map_items.values()] + [self.vt_map_plot, self.vb_map_plot,
@@ -1273,6 +1331,22 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
                 axis.setLabel(text="", units="V")
         for plot in self._plot_widgets():
             configure_plot_axes(plot)
+
+    def _update_field_group(self):
+        """The Magnetic field group follows the axes: which one is B, and its settings usable only
+        then (greyed, not hidden, so that they can be found)."""
+        x_name, y_name = self.axis_names()
+        field_axis = "x" if x_name == FIELD_AXIS else "y" if y_name == FIELD_AXIS else ""
+        with QtCore.QSignalBlocker(self.field_choice_combo):
+            self._set_combo(self.field_choice_combo, field_axis)
+        inputs_enabled = self.field_choice_combo.isEnabledTo(self)  # False while a run locks the inputs
+        for widget in (self.field_settle_spin, self.field_zero_check):
+            widget.setEnabled(bool(field_axis) and inputs_enabled)
+        self.field_note.setText(
+            f"B is the {field_axis.upper()} axis: set its fields under Sweep, in T. Each ramp keeps to the "
+            "field window and the ramp rate of the Measurement setup." if field_axis else
+            "The run leaves the magnet as it is. To measure at several fields, ramp it: B then becomes the "
+            "X or Y axis.")
 
     def transform_text(self, settings):
         """What the axes and held variables are, from the Measurement setup."""
@@ -1431,6 +1505,8 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             if isinstance(widget, (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox, QtWidgets.QCheckBox,
                                    QtWidgets.QLineEdit)) and widget not in self._display_controls:
                 widget.setEnabled(enabled)
+        if enabled:
+            self._update_field_group()  # the field settings only with B as an axis
 
     def _show_blocked(self, title, exc):
         message = str(exc)

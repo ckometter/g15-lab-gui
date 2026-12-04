@@ -8,17 +8,21 @@ gates. Every run also records the field, with or without B as an axis.
 
 ## Setting up a sweep
 
-- **Choose B** as the X or the Y axis: it is the last entry of the axis list. The
-  other axis is a sweep variable or an output, as usual
+- **Ramp the field**, in the tab's **Magnetic field** group: *Yes, as the X axis* or
+  *Yes, as the Y axis* makes B that axis. Choosing B, the last entry of the X or Y
+  axis list, does the same. *No* gives the axis back the gate axis it had.
+- **The other axis** is a sweep variable or an output, as usual
   ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md#sweep-variables)). The tab adds the
   **Hold … at …** rows that fix the remaining outputs. The gates follow the other
   axis and the held values only, so they are the same at every field.
-- **Start and end are in tesla.** Type `0.02` or `20 mT`. Fields are rounded to
-  0.1 mT, the resolution the magnet takes.
-- **Field settle** (Sweep group, shown only with B as an axis): seconds to wait after
-  each field ramp, before the gates move. Default 5 s.
-- **Ramp the field to 0 T when complete**: after a complete run, and after its ramp
-  to 0 V. Off by default. Stop and errors leave the field where it is.
+- **Start and end are in tesla**, under Sweep. Type `0.02` or `20 mT`. Fields are
+  rounded to 0.1 mT, the resolution the magnet takes. An axis that becomes B starts
+  at 0 to 0 T, or at the fields it had last. Its range in volts comes back when it is
+  a gate axis again, so a range in volts is never taken as one in tesla.
+- **Field settle** (Magnetic field group, usable while the field is ramped): seconds
+  to wait after each field ramp, before the gates move. Default 5 s.
+- **Ramp the field to 0 T when complete** (also there): after a complete run, and after
+  its ramp to 0 V. Off by default. Stop and errors leave the field where it is.
 - **Fast axis**:
   - With B as the slow axis, the field steps once per line. This is the usual
     choice: a field ramp takes far longer than a gate ramp.

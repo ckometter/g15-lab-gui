@@ -293,7 +293,8 @@ class FieldAxisDashboardTests(unittest.TestCase):
         from PyQt6 import QtCore, QtTest
         window = self.transport(field_settle=0.1)
         self.assertEqual((window.x_start_spin.suffix(), window.y_start_spin.suffix()), (" T", " V"))
-        self.assertTrue(window.sweep_form.isRowVisible(window.field_settle_spin))
+        self.assertTrue(window.field_settle_spin.isEnabled())
+        self.assertEqual(window.field_choice_combo.currentData(), "x")
         # A field typed with its unit: 20 mT is 0.02 T.
         window.x_end_spin.setValue(1.0)
         window.x_end_spin.selectAll()
@@ -401,6 +402,55 @@ class FieldAxisDashboardTests(unittest.TestCase):
         self.assertEqual(self.station.magnet.activity(), "hold")
         self.assertEqual(self.errors.call_count, 1)
 
+    def test_the_magnetic_field_group_makes_b_an_axis_and_gives_the_gate_axis_back(self):
+        from lab_gui import TRANSPORT_TAB
+
+        def choose(data):  # as the user picks an entry
+            choice.setCurrentIndex(choice.findData(data))
+            choice.activated.emit(choice.currentIndex())
+
+        self.dashboard.tab_widget.setCurrentIndex(TRANSPORT_TAB)
+        window = self.dashboard.transport_window
+        choice = window.field_choice_combo
+        x_name, y_name = window.axis_names()
+        self.assertNotIn("B", (x_name, y_name))
+        self.assertEqual(choice.currentText(), "No: the field stays where it is")
+        # Its settings are greyed, not hidden, until the field is ramped.
+        self.assertTrue(window.field_settle_spin.isVisibleTo(window))
+        self.assertFalse(window.field_settle_spin.isEnabled())
+        self.assertFalse(window.field_zero_check.isEnabled())
+        self.assertIn("To measure at several fields, ramp it", window.field_note.text())
+        y_volts = (window.y_start_spin.value(), window.y_end_spin.value())
+        self.assertNotEqual(y_volts, (0.0, 0.0))
+        # As the Y axis: B takes the Y axis, from 0 to 0 T, never the range in volts.
+        choose("y")
+        self.assertEqual(window.axis_names(), [x_name, "B"])
+        self.assertEqual((window.y_start_spin.value(), window.y_end_spin.value()), (0.0, 0.0))
+        self.assertEqual(window.y_start_spin.suffix(), " T")
+        self.assertTrue(window.field_settle_spin.isEnabled())
+        self.assertTrue(window.field_zero_check.isEnabled())
+        self.assertIn("B is the Y axis", window.field_note.text())
+        window.y_end_spin.setValue(0.02)
+        # No: the Y axis is the gate axis again, with its range in volts.
+        choose("")
+        self.assertEqual(window.axis_names(), [x_name, y_name])
+        self.assertEqual((window.y_start_spin.value(), window.y_end_spin.value()), y_volts)
+        self.assertFalse(window.field_settle_spin.isEnabled())
+        # B chosen in the axis list sets the group too, and the field range comes back.
+        window.y_axis_combo.setCurrentIndex(window.y_axis_combo.findText("B"))
+        self.assertEqual(choice.currentData(), "y")
+        self.assertEqual((window.y_start_spin.value(), window.y_end_spin.value()), (0.0, 0.02))
+        # As the X axis instead: Y gets its gate axis back.
+        choose("x")
+        self.assertEqual(window.axis_names(), ["B", y_name])
+        self.assertEqual((window.y_start_spin.value(), window.y_end_spin.value()), y_volts)
+        self.assertIn("B is the X axis", window.field_note.text())
+        window.refresh_preview()
+        self.assertEqual(window.collect_settings()["x_axis"], "B")
+        # The Capacitance tab has the same group.
+        self.assertEqual(self.dashboard.capacitance_window.field_choice_combo.count(), 3)
+        self.errors.assert_not_called()
+
     def test_a_run_without_b_records_the_field_at_the_start_of_each_line(self):
         from lab_gui import TRANSPORT_TAB
         self.dashboard.tab_widget.setCurrentIndex(TRANSPORT_TAB)
@@ -409,12 +459,15 @@ class FieldAxisDashboardTests(unittest.TestCase):
                             (window.line_settle_spin, 0.0)):
             spin.setValue(value)
         window.refresh_preview()
-        self.assertFalse(window.sweep_form.isRowVisible(window.field_settle_spin))
+        self.assertFalse(window.field_settle_spin.isEnabled())
         self.station.magnet._sim_current_field = 0.125  # left there by the Dashboard tab
         # The idle readout shows the field too.
         self.wait_for(lambda: "B +0.1250 T" in window.live_electrode_label.text(), timeout=10)
         self.run_to_end(window)
         self.assertEqual(window.run_outcome, "complete", window.run_message)
+        # The end of the run unlocks the inputs, but not the field settings without B.
+        self.assertTrue(window.field_choice_combo.isEnabled())
+        self.assertFalse(window.field_settle_spin.isEnabled())
         path = self.files()[0]
         with h5py.File(path) as data:
             np.testing.assert_allclose(data["field"][()], 0.125)
