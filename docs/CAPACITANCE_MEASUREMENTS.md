@@ -94,6 +94,12 @@ its saved settings become axes and held outputs, and its n0/p0 must be added to
 the setup. The **Electrode targets** plot tab and the preview show the complete
 physical trajectory and the run-time estimate before Start.
 
+Since 2 Dec 2026 either axis can also be **B**, the magnet's field: set **Ramp the
+field** in the **Magnetic field** group ([FIELD_AXIS.md](FIELD_AXIS.md)), for example
+for n0 × B. The bridge is then balanced at
+the balance point's field. With **Rebalance** at every line, it rebalances after
+the field has ramped to that line's field.
+
 ## What Begin does
 
 1. Validate all targets, the wiring, the probe vectors and the instruments.
@@ -103,13 +109,15 @@ physical trajectory and the run-time estimate before Start.
 3. Optionally configure the AWG (`init_awg`: sine, frequency, amplitudes,
    zero phases, outputs on) and verify its readback.
 4. Ramp to the balance point: the first sweep point (the script balanced at
-   `n = p = -1`, its first point) or a custom (x, y).
+   `n = p = -1`, its first point) or a custom (x, y). With B as an axis, the
+   field ramps to the balance point's field first.
 5. Balance: set the balance time constant, autorange, excite the probe vectors
    `s1`, `s2`, build the response matrix, iterate `vb = -M^-1 c` until
    `|X + iY| < tolerance` or the iteration limit. Each read waits 5/7/9/10
    time constants (6/12/18/24 dB/oct) and autoranges, as in the original.
 6. Apply the measurement time constant and sensitivity and let the filter settle.
-7. For every line: optionally rebalance (reusing the response matrix), wait the
+7. For every line: with B as an axis, ramp the field to the line's field; optionally
+   rebalance (reusing the response matrix), wait the
    line settle time; for every point: ramp, clear the lock-in status, wait the
    point settle time, read X and Y in one `SNAP`, read the status and
    `C = c' X + d' Y + C_s`, `D = d' X - c' Y + D_s`.
@@ -154,7 +162,7 @@ without sending anything to the instruments.
 
 | Dataset | Shape / meaning |
 |---|---|
-| `x_coords`, `y_coords` | sweep coordinates (V); `name` attribute is the axis' sweep variable or output |
+| `x_coords`, `y_coords` | sweep coordinates (V, or T for B); `name` attribute is the axis' sweep variable or output, or B |
 | `target_v_top`, `target_v_bottom`, `target_v_sample` | `[y, x]` requested voltages |
 | `x_values`, `y_values` | `[y, x]` the axes' values at every target (until 27 Nov 2026 `n0`, `p0`) |
 | `lockin_x`, `lockin_y` | `[y, x]` off-balance lock-in signal (V) |
@@ -162,6 +170,8 @@ without sending anything to the instruments.
 | `v_top`, `v_bottom`, `v_sample` | readbacks (Keysight measured voltage, DAC setpoint; NaN if not driven) |
 | `leakage_top`, `leakage_bottom`, `leakage_sample` | Keysight currents (A); NaN otherwise |
 | `lockin_sensitivity`, `lockin_status`, `aux_adc`, `timestamp` | per point |
+| `field` | `[y, x]` the magnet's field (T): at the point with B as an axis, else at the start of its line; NaN without a magnet (since 2 Dec 2026) |
+| `target_field` | `[y, x]` with B as an axis: the requested field (T) |
 | `balance_index` | which `/balance` entry calibrated the point |
 | `measured_mask`, `acquisition_order` | saved points and the `(iy, ix)` order |
 | `/balance/*` | `matrix`, `offset`, `balance_vector`, `capacitance_ratio`, `c_coefficient`, `d_coefficient`, `converged`, … per balance |
@@ -171,7 +181,9 @@ File attributes record the type, the axes (`x_name`, `y_name`), the held variabl
 (`held_variables`), the sweep variables' definitions (`sweep_variables_json`), the
 voltage of an electrode held externally (`v_fixed_V`), wiring,
 electrode and device simulation modes, AWG readback, lock-in configuration,
-channel mapping, `ac_scale`, start/finish time and the completion status.
+channel mapping, `ac_scale`, start/finish time and the completion status. The
+field's attributes (`field_axis`, `field_readout` and, with B as an axis, its settle,
+rate and window) are in [FIELD_AXIS.md](FIELD_AXIS.md#files).
 
 ```python
 import h5py, matplotlib.pyplot as plt

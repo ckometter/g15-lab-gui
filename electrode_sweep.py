@@ -16,7 +16,9 @@ built and checked before anything moves; nothing is clipped.
 Since 27 Nov 2026 the tabs sweep the Measurement setup's sweep variables instead
 (build_variable_plan, sweep_variables.py): any two of them or of the wired outputs as
 axes, the others held at a value, solved for the outputs wired to the electrodes. The
-(n0, p0, delta) coordinates above remain for the files saved before.
+(n0, p0, delta) coordinates above remain for the files saved before. Since 2 Dec 2026 one
+axis may be the magnet's field B (FIELD_AXIS): the electrodes then follow the other axis
+and the held values only, and the plan holds the field of every point as well.
 """
 from dataclasses import dataclass, field
 import math
@@ -31,6 +33,19 @@ ELECTRODE_LABELS = {"top": "Top gate", "bottom": "Bottom gate", "sample": "Sampl
 ELECTRODE_SYMBOLS = {"top": "V_top", "bottom": "V_bottom", "sample": "V_sample"}
 
 COORDINATE_MODES = ("density", "direct")  # files saved before 27 Nov 2026; since then "variables"
+FIELD_AXIS = "B"  # the magnet's field, in tesla (one of sweep_variables.OTHER_AXES)
+# Field targets are rounded to 0.1 mT, as the magnet driver's goto_field does; fields closer than
+# FIELD_STEP_T count as one (no ramp, no settle).
+FIELD_DECIMALS = 4
+FIELD_STEP_T = 5e-5
+# Each field ramp adds about this much to its travel: the wait for the controller to start, and
+# the polling once it holds (magnet_field.FieldRamp).
+FIELD_RAMP_OVERHEAD_S = 2.0
+
+
+def axis_unit(name):
+    """'T' for the field axis, 'V' for a sweep variable or output."""
+    return "T" if name == FIELD_AXIS else "V"
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +169,9 @@ class SweepPlan:
     x_name: str = ""
     y_name: str = ""
     held: tuple = ()
+    # With B as an axis (field_axis "x" or "y"): the field of every point, in tesla; else None.
+    field: np.ndarray = None
+    field_axis: str = ""
 
     @property
     def shape(self):
@@ -165,9 +183,24 @@ class SweepPlan:
             return self.x_name, self.y_name
         return coordinate_names(self.mode, self.fixed)
 
+    @property
+    def units(self):
+        """('V' or 'T', 'V' or 'T'): the units of the x and y axes."""
+        return tuple("T" if self.field_axis == axis else "V" for axis in ("x", "y"))
+
     def targets(self, iy, ix):
         return {"top": float(self.vt[iy, ix]), "bottom": float(self.vb[iy, ix]),
                 "sample": float(self.vs[iy, ix])}
+
+    def field_at(self, iy, ix):
+        """The field (T) at this point, or None when B is not an axis."""
+        return None if self.field is None else float(self.field[iy, ix])
+
+    def ordered_fields(self):
+        """The field of every point in acquisition order, or None when B is not an axis."""
+        if self.field is None:
+            return None
+        return self.field[self.order[:, 0], self.order[:, 1]]
 
     def ordered_targets(self):
         """(N, 3) array of (V_top, V_bottom, V_sample) in acquisition order."""
@@ -242,37 +275,51 @@ def build_variable_plan(*, variables, wiring, x_axis, y_axis, held=(), v_externa
 
     The variables are solved together for the outputs wired to the electrodes
     (sweep_variables.solve); together they must fix every wired output. An electrode wired to
-    no output ("none") is held externally at ``v_external``.
+    no output ("none") is held externally at ``v_external``. One axis may be the field B
+    (FIELD_AXIS, in tesla): the outputs then follow the other axis and the held values, and
+    ``plan.field`` holds the field of every point, rounded to 0.1 mT.
     """
     if fast_axis not in ("x", "y"):
         raise ValueError("Fast axis must be 'x' or 'y'.")
     v_external = float(v_external)
     if not math.isfinite(v_external):
         raise ValueError("The voltage of an electrode held externally must be finite.")
+    if x_axis == FIELD_AXIS and y_axis == FIELD_AXIS:
+        raise ValueError(f"Only one axis can be the field {FIELD_AXIS}.")
+    for name, label in ((x_axis, "X"), (y_axis, "Y")):
+        if not name or (name in sv.OTHER_AXES and name != FIELD_AXIS):
+            raise ValueError(f"The {label} axis must be a sweep variable of the Measurement setup, a wired output "
+                             f"or the field {FIELD_AXIS}.")
+    if x_axis == FIELD_AXIS:
+        x_start, x_end = round(float(x_start), FIELD_DECIMALS), round(float(x_end), FIELD_DECIMALS)
+    if y_axis == FIELD_AXIS:
+        y_start, y_end = round(float(y_start), FIELD_DECIMALS), round(float(y_end), FIELD_DECIMALS)
     x = axis_values(x_start, x_end, x_points)
     y = axis_values(y_start, y_end, y_points)
     if x.size * y.size > 1_000_000:
         raise ValueError("A gate map is limited to 1,000,000 points.")
-    for name, label in ((x_axis, "X"), (y_axis, "Y")):
-        if not name or name in sv.OTHER_AXES:
-            raise ValueError(f"The {label} axis must be a sweep variable of the Measurement setup or a wired output.")
     driven = {role: wiring.get(role) for role in ELECTRODES if wiring.get(role) not in (None, "none")}
     outputs = tuple(output for output in cl.OUTPUTS if output in set(driven.values()))
     xx, yy = np.meshgrid(x, y)
     held = tuple((str(name), float(value)) for name, value in held)
-    settings = [(x_axis, xx), (y_axis, yy)] + list(held)
+    field_axis = "x" if x_axis == FIELD_AXIS else "y" if y_axis == FIELD_AXIS else ""
+    settings = [(name, grid) for name, grid in ((x_axis, xx), (y_axis, yy)) if name != FIELD_AXIS] + list(held)
     for name, _values in settings:
         variable = variables.require(name)
         stray = [output for output in variable.outputs if output not in outputs]
         if stray:
             raise ValueError(f"{variable.name} uses {sv.output_list(stray)}, which no electrode is wired to here.")
     volts = sv.solve(variables, settings, required=outputs)
-    grids = {role: (np.array(volts[driven[role]], dtype=float) if role in driven
-                    else np.full(xx.shape, v_external)) for role in ELECTRODES}
+    # With a field axis, a held value is the same at every point: broadcast it to the grid.
+    grids = {role: (np.broadcast_to(np.asarray(volts[driven[role]], dtype=float), xx.shape).copy()
+                    if role in driven else np.full(xx.shape, v_external)) for role in ELECTRODES}
     order = acquisition_order(len(x), len(y), fast_axis, serpentine)
+    field = None
+    if field_axis:
+        field = np.round(xx if field_axis == "x" else yy, FIELD_DECIMALS)
     return SweepPlan("variables", None, None, v_external, x, y, grids["top"], grids["bottom"], grids["sample"],
                      xx.copy(), yy.copy(), fast_axis, bool(serpentine), order,
-                     x_name=str(x_axis), y_name=str(y_axis), held=held)
+                     x_name=str(x_axis), y_name=str(y_axis), held=held, field=field, field_axis=field_axis)
 
 
 # ---------------------------------------------------------------------------
@@ -322,15 +369,21 @@ class ElectrodeLimits:
 
 
 def plan_summary(plan):
-    """Extremes over the whole sweep, for the pre-start preview."""
+    """Extremes over the whole sweep, for the pre-start preview; with B as an axis also the
+    field's span ("field") and how many field ramps the sweep makes ("field_ramps")."""
     def span(array):
         return float(np.nanmin(array)), float(np.nanmax(array))
-    return {
+    summary = {
         "top": span(plan.vt), "bottom": span(plan.vb), "sample": span(plan.vs),
         "top_sample": float(np.nanmax(np.abs(plan.vt - plan.vs))),
         "bottom_sample": float(np.nanmax(np.abs(plan.vb - plan.vs))),
         "points": int(plan.vt.size),
     }
+    fields = plan.ordered_fields()
+    if fields is not None:
+        summary["field"] = span(plan.field)
+        summary["field_ramps"] = int(np.count_nonzero(np.abs(np.diff(fields)) > FIELD_STEP_T))
+    return summary
 
 
 def interpolate_path(start, target, max_step):
@@ -345,11 +398,14 @@ def interpolate_path(start, target, max_step):
              for name in target} for index in range(1, count + 1)]
 
 
-def estimate_duration(plan, *, point_settle, line_settle, ramp_rate, point_overhead=0.15):
+def estimate_duration(plan, *, point_settle, line_settle, ramp_rate, point_overhead=0.15, field_rate=None,
+                      field_settle=0.0):
     """Rough run time in seconds: settling, read overhead and ramp travel.
 
     ``ramp_rate`` is one rate (V/s) or a dict role -> rate. Coordinated moves
     ramp the electrodes in turn within each small step, so travel times add.
+    With B as an axis, ``field_rate`` (T/s) and ``field_settle`` (s) add every field ramp
+    between points; the ramp to the first point's field is not known before Begin.
     """
     rates = ramp_rate if isinstance(ramp_rate, dict) else {role: ramp_rate for role in ELECTRODES}
     rates = np.array([max(float(rates.get(role, math.inf)), 1e-6) for role in ELECTRODES])
@@ -359,4 +415,10 @@ def estimate_duration(plan, *, point_settle, line_settle, ramp_rate, point_overh
         total += (1 + np.count_nonzero(np.diff(slow))) * float(line_settle)
         travel = np.abs(np.diff(plan.ordered_targets(), axis=0)).sum(axis=0)
         total += float(np.sum(travel / rates))
+    fields = plan.ordered_fields()
+    if fields is not None and field_rate:
+        steps = np.abs(np.diff(fields))
+        steps = steps[steps > FIELD_STEP_T]
+        total += float(steps.sum()) / max(float(field_rate), 1e-9)
+        total += len(steps) * (FIELD_RAMP_OVERHEAD_S + float(field_settle))
     return total

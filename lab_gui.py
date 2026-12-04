@@ -451,7 +451,8 @@ class LabMainWindow(QtWidgets.QMainWindow):
         self.simulation_label.setText("SIMULATION: " + ", ".join(simulated) if simulated else "Physical devices selected")
         self.simulation_label.setToolTip("\n".join(DEVICE_LABELS.get(name, name) for name in simulated))
         self.tab_widget.setTabToolTip(7, self.simulation_label.text())
-        for name, tabs in {"smu": (1, 2, CAPACITANCE_TAB, TRANSPORT_TAB), "camera": (0, 1, 2, 3), "magnet": (2,),
+        for name, tabs in {"smu": (1, 2, CAPACITANCE_TAB, TRANSPORT_TAB), "camera": (0, 1, 2, 3),
+                           "magnet": (2, CAPACITANCE_TAB, TRANSPORT_TAB),
                            "piezo300": (3, 4, 5), "piezo150": (5,), "rotator1": (6,),
                            "rotator2": (6,), "rotator3": (6,), "lockin": (CAPACITANCE_TAB, TRANSPORT_TAB),
                            "lockin2": (TRANSPORT_TAB,), "awg": (CAPACITANCE_TAB,),
@@ -481,6 +482,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
                              (self.pl_map_window, "live_status_worker"),
                              (self.scalar_map_window, "live_status_worker"),
                              *[(window, "live_status_worker") for window in self.gate_map_tabs.values()],
+                             (self.gates_panel, "live_worker"),
                              (self.pol_window, "worker")):
             worker = getattr(window, attr, None)
             if worker is not None and worker.isRunning():

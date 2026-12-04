@@ -29,12 +29,13 @@ from capacitance_bridge import (BalanceCancelled, MEASUREMENT_TYPES, LinearBridg
                                 SimulatedSample, ac_scale_factor, vector_phase_deg)
 from drivers.stanford_sr830 import TIME_CONSTANTS, VOLTAGE_SENSITIVITIES, describe_status, lockin_wait_time
 from electrode_outputs import DEFAULT_WIRING, MeasurementStopped
-from electrode_sweep import ELECTRODE_LABELS
+from electrode_sweep import ELECTRODE_LABELS, axis_unit
+from magnet_field import field_target
 from measurement_filenames import axis_token
 from measurements.gate_map_gui import (COMMON_DEFAULTS, GateMapLiveWorker, GateMapTask, GateMapWindow,  # noqa: F401
-                                       finite_levels, format_si, grid_writer, held_text, image_extent,
-                                       read_plan_datasets, run_plan, write_file_attributes,
-                                       write_metadata, write_plan_datasets)
+                                       field_ramp_for, finite_levels, format_si, grid_writer, held_text,
+                                       image_extent, read_plan_datasets, read_point_dataset, run_plan,
+                                       write_file_attributes, write_metadata, write_plan_datasets)
 
 STORAGE_KEY = "capacitance"
 FILE_SCHEMA = "g15/capacitance_bridge/1"
@@ -67,7 +68,7 @@ DEFAULTS = dict(COMMON_DEFAULTS, **{
 })
 
 POINT_FIELDS = ("lockin_x", "lockin_y", "capacitance", "dissipation", "v_top", "v_bottom", "v_sample",
-                "leakage_top", "leakage_bottom", "leakage_sample", "sensitivity", "aux_adc", "timestamp")
+                "leakage_top", "leakage_bottom", "leakage_sample", "sensitivity", "aux_adc", "field", "timestamp")
 INT_FIELDS = {"lockin_status": 0, "balance_index": -1}
 
 
@@ -231,6 +232,10 @@ def run_sweep(worker, station, settings, plan, electrodes):
         emit("awg", states=session.read_awg())
     session.warn_reference(info)
     balance_targets = settings["balance_targets"]
+    # With B as an axis, the bridge is balanced at the balance point's field.
+    field = field_ramp_for(worker, station, settings, plan)
+    if field is not None:
+        field.go_to(settings["balance_field"], lambda: emit("status", text="Status: Paused"))
     emit("status", text="Status: Ramping to the balance point...")
     electrodes.move_to(balance_targets, control, moved)
     emit("status", text="Status: Balancing bridge...")
@@ -263,7 +268,7 @@ def run_sweep(worker, station, settings, plan, electrodes):
                 "dissipation": float(dissipation), "sensitivity": state["sensitivity"],
                 "lockin_status": int(status), "balance_index": state["index"]}
 
-    run_plan(worker, station, settings, plan, electrodes, measure=measure, before_line=before_line)
+    run_plan(worker, station, settings, plan, electrodes, measure=measure, before_line=before_line, field=field)
     return "Capacitance measurement complete."
 
 
@@ -343,13 +348,15 @@ def write_capacitance_file(path, *, plan, data, mask, balances, attrs, settings,
         units = {"lockin_x": "V", "lockin_y": "V", "capacitance": "", "dissipation": "",
                  "v_top": "V", "v_bottom": "V", "v_sample": "V", "leakage_top": "A",
                  "leakage_bottom": "A", "leakage_sample": "A", "sensitivity": "V", "aux_adc": "V",
-                 "timestamp": "s"}
+                 "field": "T", "timestamp": "s"}
         names = {"capacitance": "capacitance_ratio", "dissipation": "dissipation_ratio",
                  "sensitivity": "lockin_sensitivity"}
         for key in POINT_FIELDS:
             grid(names.get(key, key), data[key], units[key])
         f["capacitance_ratio"].attrs["description"] = "C_sample / C_ref from the off-balance calibration"
         f["dissipation_ratio"].attrs["description"] = "D_sample / C_ref from the off-balance calibration"
+        f["field"].attrs["description"] = ("Magnet field read at the point (B as an axis), else at the start of "
+                                           "its line")
         c_ref = float(settings.get("c_ref", 0.0))
         if c_ref > 0:
             grid("capacitance_F", data["capacitance"] * c_ref, "F")
@@ -384,7 +391,8 @@ def parse_capacitance_file(f):
     settings = json.loads(f["metadata/settings"][()])
     names = {"capacitance": "capacitance_ratio", "dissipation": "dissipation_ratio",
              "sensitivity": "lockin_sensitivity"}
-    data = {key: np.array(f[names.get(key, key)]) for key in POINT_FIELDS}
+    shape = f["measured_mask"].shape
+    data = {key: read_point_dataset(f, names.get(key, key), shape) for key in POINT_FIELDS}
     for key in INT_FIELDS:
         data[key] = np.array(f[key])
     return {
@@ -411,7 +419,7 @@ class CapacitanceWindow(GateMapWindow):
     MEASUREMENT_NAME = "Capacitance measurement"
     TAB_NAME = "Capacitance"
     DATA_NOUN = "capacitance"
-    DEVICE_LABELS = (("lockin", "Lock-in"), ("awg", "AWG"), ("dac", "DAC"), ("smu", "Keysight"))
+    DEVICE_LABELS = (("lockin", "Lock-in"), ("awg", "AWG"), ("dac", "DAC"), ("smu", "Keysight"), ("magnet", "Magnet"))
     REQUIRED_DEVICES = (("lockin", "SR830 lock-in"), ("awg", "Siglent AWG"))
     TASK_CLASS = CapacitanceTask
     LIVE_WORKER_CLASS = CapacitanceLiveWorker
@@ -629,7 +637,18 @@ class CapacitanceWindow(GateMapWindow):
         balance_targets = self.coordinate_targets(settings, *location)
         electrodes.check(balance_targets["top"], balance_targets["bottom"], balance_targets["sample"],
                          context="Balance point")
+        if plan.field_axis:
+            # The bridge is balanced at the balance point's field, which the window must allow too.
+            self.magnet_settings(settings).check([location[0 if plan.field_axis == "x" else 1]],
+                                                 context="Balance point")
         return location, balance_targets
+
+    @staticmethod
+    def balance_field(plan, location):
+        """The field (T) of the balance point with B as an axis, else None."""
+        if not plan.field_axis:
+            return None
+        return field_target(location[0 if plan.field_axis == "x" else 1])
 
     def validate_detector(self, settings):
         LinearBridge(lambda s: None, lambda: (0, 0), s1=settings["s1"], s2=settings["s2"],
@@ -643,6 +662,9 @@ class CapacitanceWindow(GateMapWindow):
         self.schedule_preview()
 
     def update_detector_labels(self, x_name, y_name, cut_name):
+        for spin, name in ((self.balance_x_spin, x_name), (self.balance_y_spin, y_name)):
+            if spin.suffix() != " " + axis_unit(name):
+                spin.setSuffix(" " + axis_unit(name))
         spec = MEASUREMENT_TYPES[self.type_combo.currentData()]
         self.wiring_note.setText(f"Wiring for this type: AC on {spec['excited']}, bridge on {spec['measured']}. "
                                  f"Lock-in referenced to AWG CH{SAMPLE_CHANNEL}.")
@@ -654,7 +676,7 @@ class CapacitanceWindow(GateMapWindow):
         # Lock-in cuts are plotted in uV: the dashboard keeps "V" axes prefix-free for gate voltages.
         for plot, label, units in ((self.c_cut_plot, c_name, unit), (self.d_cut_plot, d_name, unit),
                                    (self.x_cut_plot, "X", "µV"), (self.y_cut_plot, "Y", "µV")):
-            plot.setLabel("bottom", cut_name, units="V")
+            plot.setLabel("bottom", cut_name, units=axis_unit(cut_name))
             plot.setLabel("left", label, units=units)
             if units == "µV":
                 plot.getAxis("left").enableAutoSIPrefix(False)
@@ -667,8 +689,10 @@ class CapacitanceWindow(GateMapWindow):
 
     def preview_lines(self, settings, plan, electrodes, extra):
         location, balance_targets = extra
-        return [f"Balance at ({location[0]:+.4g}, {location[1]:+.4g}): Vt {balance_targets['top']:+.4f}, "
-                f"Vb {balance_targets['bottom']:+.4f}, Vs {balance_targets['sample']:+.4f} V"]
+        x_unit, y_unit = plan.units
+        return [f"Balance at ({location[0]:+.4g} {x_unit}, {location[1]:+.4g} {y_unit}): "
+                f"Vt {balance_targets['top']:+.4f}, Vb {balance_targets['bottom']:+.4f}, "
+                f"Vs {balance_targets['sample']:+.4f} V"]
 
     # -- simulation ------------------------------------------------------------
     def bind_simulation(self, settings, electrodes):
@@ -696,6 +720,7 @@ class CapacitanceWindow(GateMapWindow):
         self.bind_simulation(settings, electrodes)
         settings["balance_location"] = list(location)
         settings["balance_targets"] = balance_targets
+        settings["balance_field"] = self.balance_field(plan, location)
 
     def reset_run_state(self):
         self.balances = []
@@ -724,6 +749,10 @@ class CapacitanceWindow(GateMapWindow):
         if record["index"] >= 0 and self.is_running:
             self.balances.append(record)
         c_ref = self.current_c_ref() if record["index"] >= 0 else self.c_ref_spin.value() * 1e-12
+        # A run's balance is at its axes' values; "Balance now" at the panel's.
+        axes = self.run_settings if record["index"] >= 0 and self.run_settings else {}
+        x_unit, y_unit = (axis_unit(axes.get(key) or name) for key, name in zip(("x_axis", "y_axis"),
+                                                                              self.axis_names()))
         lines = [
             f"{'Converged' if record['converged'] else 'NOT converged'} after {record['iterations']} "
             f"iteration(s); residual {format_si(record['residual_V'], 'V')}",
@@ -736,7 +765,7 @@ class CapacitanceWindow(GateMapWindow):
             f"c' = {record['c_coefficient']:.5g} /V   d' = {record['d_coefficient']:.5g} /V",
             f"|M| = {record['magnitude']:.4g}, arg M = {record['phase_deg']:.2f} deg",
             f"Reference {record['reference_amplitude']:.4g} Vpp, phase {record['reference_phase']:.2f} deg",
-            f"Balanced at x = {record['x']:.4g} V, y = {record['y']:.4g} V",
+            f"Balanced at x = {record['x']:.4g} {x_unit}, y = {record['y']:.4g} {y_unit}",
         ]
         self.balance_label.setText("\n".join(lines))
         self.balance_label.setStyleSheet("font-family: Consolas, monospace; font-size: 11px; color: "

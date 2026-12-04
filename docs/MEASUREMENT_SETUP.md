@@ -49,6 +49,8 @@ so in amber.
   cannot interrupt a run. A folder that does not exist is created on OK.
 - **Channel limits**, below.
 - **Ramp rates and current limits** of the outputs, [below](#ramp-rates-and-current-limits).
+- **Magnet**: how far and how fast Capacitance and Transport may take the field
+  when B is one of their axes, [below](#magnet).
 - **Sweep variables**: what every tab sweeps and holds, [below](#sweep-variables).
 
 The setup is saved in `measurement_setup.json` next to the code (ignored by git),
@@ -135,6 +137,22 @@ Until 27 Nov 2026, Dual-Gate kept the ramp rate of each gate, and Capacitance an
 Transport a DAC ramp rate. The first start takes these over (Dual-Gate's first) and
 the note says which. It never takes over a stored current limit: those start at
 100 nA.
+
+## Magnet
+
+Since 2 Dec 2026, B, the magnet's field, can be an axis of Capacitance and Transport
+([FIELD_AXIS.md](FIELD_AXIS.md)). The **Magnet** group sets how far and how fast
+those sweeps may take it:
+
+- **|B| at most**: 0 to 15 T, 1 T by default. A sweep with a field beyond ±this,
+  or a Capacitance balance point beyond it, is refused before anything moves.
+- **ramped at**: 0.001 to 1.05 T/min (the magnet's own limit), 0.5 T/min by default.
+  The note next to it gives the rate in mT/s and the time per tesla.
+
+Files record both in `magnet_settings_json`. The Dashboard tab's magnet controls
+and the B/V Sweep tab do not use them; they keep their own settings. A setup saved
+before 2 Dec 2026 (version 3) starts at the defaults, and the window says so when it
+opens.
 
 ## Sweep variables
 

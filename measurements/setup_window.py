@@ -76,7 +76,8 @@ def _same_folder(first, second):
 
 
 class MeasurementSetupDialog(QtWidgets.QDialog):
-    """Sample name, data folder, channel limits and sweep variables, filled in with ``setup``.
+    """Sample name, data folder, channel limits, the magnet's field window and ramp rate, and the
+    sweep variables, filled in with ``setup``.
 
     ``focus``: 'smu' or 'dac' marks that instrument's rows (it just connected). ``setpoints``:
     {output: V} shown in the Now column, red when outside the limits being entered.
@@ -177,6 +178,38 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
             self.ramp_boxes[output] = ramp_box
         grid.setColumnStretch(1, 1)
         layout.addWidget(group)
+
+        # How far and how fast Capacitance and Transport may take the field when B is an axis.
+        self.magnet_group = QtWidgets.QGroupBox("Magnet (B as an axis of Capacitance and Transport)")
+        row = QtWidgets.QHBoxLayout(self.magnet_group)
+        self.max_field_box = QtWidgets.QDoubleSpinBox()
+        self.max_field_box.setRange(0.0, ms.MAGNET_RANGE_T)
+        self.max_field_box.setDecimals(3)
+        self.max_field_box.setSingleStep(0.1)
+        self.max_field_box.setSuffix(" T")
+        self.max_field_box.setKeyboardTracking(False)
+        self.max_field_box.setValue(setup.magnet.max_field)
+        self.max_field_box.setToolTip("No sweep takes the field beyond ±this; a sweep that would is refused before "
+                                      f"anything moves (the magnet itself allows ±{ms.MAGNET_RANGE_T:g} T).")
+        low, high = ms.FIELD_RATE_RANGE_T_PER_MIN
+        self.field_rate_box = QtWidgets.QDoubleSpinBox()
+        self.field_rate_box.setRange(low, high)
+        self.field_rate_box.setDecimals(3)
+        self.field_rate_box.setSingleStep(0.05)
+        self.field_rate_box.setSuffix(" T/min")
+        self.field_rate_box.setKeyboardTracking(False)
+        self.field_rate_box.setValue(setup.magnet.ramp_rate)
+        self.field_rate_box.setToolTip(f"How fast a sweep ramps the field ({low:g} to {high:g} T/min, the "
+                                       "magnet's own limit).")
+        for widget in (QtWidgets.QLabel("|B| at most"), self.max_field_box, QtWidgets.QLabel("ramped at"),
+                       self.field_rate_box):
+            row.addWidget(widget)
+        self.field_rate_note = QtWidgets.QLabel()
+        row.addWidget(self.field_rate_note)
+        row.addStretch(1)
+        self.field_rate_box.valueChanged.connect(self.refresh)
+        self.max_field_box.valueChanged.connect(self.refresh)
+        layout.addWidget(self.magnet_group)
 
         self.difference_group = QtWidgets.QGroupBox("Difference limits (optional)")
         column = QtWidgets.QVBoxLayout(self.difference_group)
@@ -373,7 +406,9 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
                                   for _widget, name, boxes in self.variable_rows])
         outputs = ms.OutputSettings(tuple((output, box.value()) for output, box in self.ramp_boxes.items()),
                                     tuple((output, box.value() / 1e9) for output, box in self.current_boxes.items()))
-        return ms.MeasurementSetup(self.sample_edit.text(), self.data_folder_value(), limits, variables, outputs)
+        magnet = ms.MagnetSettings(self.max_field_box.value(), self.field_rate_box.value())
+        return ms.MeasurementSetup(self.sample_edit.text(), self.data_folder_value(), limits, variables, outputs,
+                                   magnet)
 
     def refresh(self, *args):
         if not hasattr(self, "error_label"):
@@ -398,6 +433,8 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
         if not folder.exists():
             text += " The folder will be created."
         self.folder_note.setText(text)
+        rate = self.field_rate_box.value()
+        self.field_rate_note.setText(f"= {rate / 60 * 1e3:.3g} mT/s; 1 T takes {1 / rate:.3g} min")
         for output, label in self.now_labels.items():
             value = self.setpoints.get(output)
             if value is None:

@@ -41,11 +41,12 @@ import manual_moves
 import measurement_setup
 from drivers.stanford_sr830 import OVERLOAD_MASK, UNLOCK_MASK
 from electrode_outputs import DEFAULT_WIRING, OUTPUT_CHOICES, ElectrodeSet, MeasurementStopped, RunControl
-from electrode_sweep import (ELECTRODES, ELECTRODE_LABELS, ELECTRODE_SYMBOLS, build_sweep_plan,
-                             build_variable_plan, direct_voltages, electrode_voltages,
+from electrode_sweep import (ELECTRODES, ELECTRODE_LABELS, ELECTRODE_SYMBOLS, FIELD_AXIS, axis_unit,
+                             build_sweep_plan, build_variable_plan, direct_voltages, electrode_voltages,
                              estimate_duration, plan_summary, swept_electrodes)
 import sweep_variables as sv
 from gate_safety import GateRampCancelled
+from magnet_field import FieldRamp, read_field
 from measurement_data_paths import (dated_measurement_filename, dated_measurement_path, measurement_data_dir,
                                     measurement_device_modes, measurement_start_text, new_measurement_start)
 from measurement_filenames import axis_token, number_token
@@ -75,13 +76,27 @@ COMMON_DEFAULTS = {
     "point_settle": 0.5,
     "line_settle": 3.0,
     "ramp_to_zero": True,
+    # With B as an axis (since 2 Dec 2026): the wait after each field ramp, and whether a complete
+    # run ends with the field at 0 T.
+    "field_settle": 5.0,
+    "field_to_zero": False,
     "wiring": dict(DEFAULT_WIRING),
     "aux_adc": "none",
     "comment": "",
 }
-# Per-point readbacks recorded by every gate-map tab (filled in by ``run_plan``).
+# Settings added after queue entries could be made, with the value an older entry stands for
+# (measurements/tab_queues.py): an entry from before B could be an axis has no field settings.
+ADDED_SETTINGS = {"field_settle": COMMON_DEFAULTS["field_settle"], "field_to_zero": False}
+# Per-point readbacks recorded by every gate-map tab (filled in by ``run_plan``). "field": the
+# magnet's field (T), since 2 Dec 2026.
 ELECTRODE_POINT_FIELDS = ("v_top", "v_bottom", "v_sample", "leakage_top", "leakage_bottom", "leakage_sample",
-                          "aux_adc", "timestamp")
+                          "aux_adc", "field", "timestamp")
+MAGNET_LABEL = "Oxford magnet"
+
+
+def has_field_axis(settings):
+    """True when B (the magnet's field) is one of the axes of these settings."""
+    return FIELD_AXIS in (settings.get("x_axis"), settings.get("y_axis"))
 
 
 def finite_levels(values):
@@ -115,14 +130,36 @@ def format_si(value, unit, precision=4):
 # Worker-side operations (no GUI access; everything needed is passed in)
 # ---------------------------------------------------------------------------
 
-def run_plan(worker, station, settings, plan, electrodes, *, measure, before_line=None):
+def field_ramp_for(worker, station, settings, plan):
+    """The FieldRamp of a sweep with B as an axis, at the rate the run recorded at Begin
+    (settings["magnet"]); None when B is not an axis."""
+    if plan.field is None:
+        return None
+    magnet = station.components.get("magnet")
+    if magnet is None:
+        raise RuntimeError(f"The {MAGNET_LABEL} is not initialized. Connect it in the Device Manager.")
+    recorded = settings.get("magnet")
+    magnet_settings = (measurement_setup.MagnetSettings.from_dict(recorded) if isinstance(recorded, dict)
+                       else measurement_setup.magnet())
+    return FieldRamp(magnet, magnet_settings.ramp_rate, settings.get("field_settle", 0.0), worker.control,
+                     lambda text: worker.emit("status", text=text))
+
+
+def run_plan(worker, station, settings, plan, electrodes, *, measure, before_line=None, field=None):
     """Visit every point of ``plan`` in acquisition order with coordinated moves.
 
     ``measure(iy, ix, on_pause)`` settles and reads the instruments at one point
-    and returns a dict of values; the electrode readbacks, the optional ADC and
-    a timestamp are added here. ``before_line(line_number, points, first)``
-    runs before each line's first move (e.g. to rebalance). After a complete
-    run the driven electrodes optionally ramp to 0 V together.
+    and returns a dict of values; the electrode readbacks, the optional ADC, the
+    magnet's field and a timestamp are added here. ``before_line(line_number,
+    points, first)`` runs before each line's first move (e.g. to rebalance).
+    After a complete run the driven electrodes optionally ramp to 0 V together.
+
+    With B as an axis (``plan.field``), the field ramps to each point's value
+    before its electrodes move, and before ``before_line``, through ``field``
+    (the sweep's FieldRamp, made here unless the tab made it before); every point
+    records the field read there, and a complete run may end with the field at
+    0 T (settings["field_to_zero"]). Otherwise every point records the field read
+    at the start of its line, or NaN without a magnet.
     """
     control = worker.control
     emit = worker.emit
@@ -130,10 +167,18 @@ def run_plan(worker, station, settings, plan, electrodes, *, measure, before_lin
     paused = lambda: emit("status", text="Status: Paused")
     aux = settings.get("aux_adc", "none")
     dac = station.components.get("dac") if aux != "none" else None
+    if field is None:
+        field = field_ramp_for(worker, station, settings, plan)
+    magnet = station.components.get("magnet")
     total, done = len(plan.order), 0
     for line_number, (_, points) in enumerate(plan.lines()):
         control.wait_if_paused(paused)
         first = plan.targets(*points[0])
+        line_field = math.nan
+        if field is not None:
+            field.go_to(plan.field_at(*points[0]), paused)
+        elif magnet is not None:
+            line_field = read_field(magnet)
         if before_line is not None:
             before_line(line_number, points, first)
         electrodes.move_to(first, control, moved)
@@ -142,6 +187,8 @@ def run_plan(worker, station, settings, plan, electrodes, *, measure, before_lin
             control.sleep(settings["line_settle"], paused)
         for iy, ix in points:
             control.wait_if_paused(paused)
+            if field is not None and field.go_to(plan.field_at(iy, ix), paused):
+                emit("status", text=f"Status: Sweeping... ({done}/{total})")
             electrodes.move_to(plan.targets(iy, ix), control, moved)
             values = measure(iy, ix, paused)
             readbacks = electrodes.readbacks()
@@ -150,6 +197,7 @@ def run_plan(worker, station, settings, plan, electrodes, *, measure, before_lin
                 "v_sample": readbacks["sample"][0], "leakage_top": readbacks["top"][1],
                 "leakage_bottom": readbacks["bottom"][1], "leakage_sample": readbacks["sample"][1]})
             values["aux_adc"] = float(dac.adc(int(aux[-1])).voltage()) if dac is not None else math.nan
+            values["field"] = read_field(field.magnet) if field is not None else line_field
             values["timestamp"] = time.time()
             done += 1
             emit("point", iy=iy, ix=ix, values=values)
@@ -161,6 +209,9 @@ def run_plan(worker, station, settings, plan, electrodes, *, measure, before_lin
         zero = {role: (0.0 if electrodes.outputs[role].driven else electrodes.outputs[role].setpoint())
                 for role in ELECTRODES}
         electrodes.move_to(zero, control, moved)
+    if field is not None and settings.get("field_to_zero"):
+        emit("status", text="Status: Ramping the field to 0 T...")
+        field.go_to(0.0, paused, settle=False)
 
 
 class GateMapTask(QtCore.QThread):
@@ -219,6 +270,7 @@ class GateMapLiveWorker(QtCore.QThread):
         self._actively_polling = False
         self._electrodes = None
         self._last_leakage = 0.0
+        self._last_field = 0.0
 
     def set_electrodes(self, electrodes):
         self._electrodes = electrodes
@@ -253,6 +305,11 @@ class GateMapLiveWorker(QtCore.QThread):
         report = {}
         now = time.monotonic()
         self.poll_instruments(report, now)
+        magnet = self.station.components.get("magnet")
+        if magnet is not None and now - self._last_field > 2.0:
+            # The magnet's field, every 2 s (B can be an axis since 2 Dec 2026).
+            self._last_field = now
+            report["field"] = read_field(magnet)
         electrodes = self._electrodes
         if electrodes is not None:
             values = {}
@@ -301,16 +358,21 @@ def write_file_attributes(f, attrs, schema):
 
 def write_plan_datasets(f, plan, grid):
     """Sweep coordinates, requested electrode voltages and the axes' values at every target:
-    the sweep variables x and y (since 27 Nov 2026), or (n0, p0) before."""
+    the sweep variables x and y (since 27 Nov 2026), or (n0, p0) before. With B as an axis
+    (since 2 Dec 2026) its coordinates are in tesla and target_field holds the requested field."""
     x_name, y_name = plan.names
-    f.create_dataset("x_coords", data=plan.x).attrs.update(units="V", name=x_name)
-    f.create_dataset("y_coords", data=plan.y).attrs.update(units="V", name=y_name)
+    x_unit, y_unit = plan.units
+    f.create_dataset("x_coords", data=plan.x).attrs.update(units=x_unit, name=x_name)
+    f.create_dataset("y_coords", data=plan.y).attrs.update(units=y_unit, name=y_name)
     grid("target_v_top", plan.vt, "V", "Requested top-gate voltage")
     grid("target_v_bottom", plan.vb, "V", "Requested bottom-gate voltage")
     grid("target_v_sample", plan.vs, "V", "Requested sample voltage")
+    if plan.field is not None:
+        grid("target_field", plan.field, "T", "Requested magnet field")
     if plan.mode == "variables":
-        grid("x_values", plan.n0, "V", f"{x_name}, a sweep variable of the Measurement setup, at every point")
-        grid("y_values", plan.p0, "V", f"{y_name}, a sweep variable of the Measurement setup, at every point")
+        for key, name, unit, values in (("x_values", x_name, x_unit, plan.n0), ("y_values", y_name, y_unit, plan.p0)):
+            what = ("the magnet's field" if name == FIELD_AXIS else "a sweep variable of the Measurement setup")
+            grid(key, values, unit, f"{name}, {what}, at every point")
         return
     grid("n0", plan.n0, "V", "Normalized density (1+delta)(Vt-Vs)+(1-delta)(Vb-Vs)")
     grid("p0", plan.p0, "V", "Normalized field (1+delta)(Vt-Vs)-(1-delta)(Vb-Vs)")
@@ -330,7 +392,20 @@ def read_plan_datasets(f):
             # The axes' values at every point: x_values/y_values since 27 Nov 2026, n0/p0 before.
             "n0": np.array(f["x_values"] if "x_values" in f else f["n0"]),
             "p0": np.array(f["y_values"] if "y_values" in f else f["p0"]),
+            # With B as an axis (since 2 Dec 2026): the requested field of every point.
+            "field": np.array(f["target_field"]) if "target_field" in f else None,
             "order": np.array(f["acquisition_order"])}
+
+
+# Per-point datasets a file saved before they existed lacks: "field" since 2 Dec 2026.
+LATER_POINT_DATASETS = ("field",)
+
+
+def read_point_dataset(f, name, shape):
+    """A per-point dataset; NaN everywhere for one of LATER_POINT_DATASETS that the file lacks."""
+    if name not in f and name in LATER_POINT_DATASETS:
+        return np.full(shape, np.nan)
+    return np.array(f[name])
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +485,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.measurement_device_modes = {}
         self.electrode_modes = {}
         self.loaded_path = None
+        self.last_field = math.nan      # the magnet's field last read (T), NaN before the first
         self._plots_dirty = False
         self._overloads = 0
         self._unlocks = 0
@@ -421,6 +497,9 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.pause_start_time = None
         self._idle_buttons = []         # enabled only when nothing runs
         self._display_controls = []     # stay usable while measuring
+        self._axis_shown = {}           # {"x"/"y": axis name}: what each axis was, to see it change
+        self._gate_axis = {}            # {"x"/"y": axis name}: its last gate axis, for when B stops
+        self._axis_ranges = {}          # {("x"/"y", unit): (start, end)}: its last range in that unit
         self.init_detector_state()
         self.setWindowTitle(self.WINDOW_TITLE)
         self._init_ui()
@@ -671,6 +750,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         left_layout.addStretch(1)
 
         column_a.addWidget(self._build_measurement_group())
+        column_a.addWidget(self._build_field_group())
         column_a.addWidget(self._build_sweep_group())
         column_a.addWidget(self._build_run_group())
         column_a.addStretch(1)
@@ -690,11 +770,14 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.add_measurement_rows(form)
         # The axes and held values: sweep variables of the Measurement setup over the outputs wired
         # to the electrodes, or those outputs (sweep_variables.py). Every wired output must be fixed.
-        self.x_axis_combo = VariableCombo(self.wired_outputs)
-        self.x_axis_combo.setToolTip("A sweep variable of the Measurement setup, or a wired output.")
+        # One axis may be the magnet's field B (since 2 Dec 2026).
+        axis_tooltip = ("A sweep variable of the Measurement setup, a wired output, or B: the magnet's field, "
+                        "within the window and at the rate of the Measurement setup.")
+        self.x_axis_combo = VariableCombo(self.wired_outputs, after=(FIELD_AXIS,))
+        self.x_axis_combo.setToolTip(axis_tooltip)
         form.addRow("X axis", self.x_axis_combo)
-        self.y_axis_combo = VariableCombo(self.wired_outputs)
-        self.y_axis_combo.setToolTip("A sweep variable of the Measurement setup, or a wired output.")
+        self.y_axis_combo = VariableCombo(self.wired_outputs, after=(FIELD_AXIS,))
+        self.y_axis_combo.setToolTip(axis_tooltip)
         form.addRow("Y axis", self.y_axis_combo)
         self.hold_panel = HoldPanel(self.axis_names, self.wired_outputs, required=self.wired_outputs)
         form.addRow(self.hold_panel)
@@ -758,6 +841,27 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.preview_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         self.preview_label.setStyleSheet("font-family: Consolas, monospace; font-size: 11px;")
         layout.addWidget(self.preview_label)
+        return group
+
+    def _build_field_group(self):
+        """The magnet's field: whether the run ramps it, as the X or the Y axis (B), and how."""
+        group = QtWidgets.QGroupBox("Magnetic field")
+        form = self._form(group)
+        self.field_choice_combo = self._combo(
+            [("No: the field stays where it is", ""), ("Yes, as the X axis", "x"), ("Yes, as the Y axis", "y")],
+            "Ramps the Oxford magnet to each field of that axis, B, and waits there before the electrodes "
+            "move. The same as choosing B as the X or Y axis.")
+        form.addRow("Ramp the field", self.field_choice_combo)
+        # Usable only while the field is ramped.
+        self.field_settle_spin = self._spin(5.0, 0, 3600, "s", "Wait after each field ramp, before the "
+                                            "electrodes move and the point is read.")
+        form.addRow("Field settle", self.field_settle_spin)
+        self.field_zero_check = QtWidgets.QCheckBox("Ramp the field to 0 T when complete")
+        self.field_zero_check.setToolTip("After a complete run (and its ramp to 0 V); Stop and errors hold "
+                                         "the field where it is.")
+        form.addRow(self.field_zero_check)
+        self.field_note = self._note()
+        form.addRow(self.field_note)
         return group
 
     def _build_run_group(self):
@@ -930,13 +1034,15 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
                    self.y_end_spin, self.point_settle_spin, self.line_settle_spin,
                    self.x_points_spin, self.y_points_spin,
                    self.x_axis_combo, self.y_axis_combo, self.fast_combo, *self.wiring_combos.values(),
-                   self.serpentine_check, self.ramp_zero_check, *self.detector_preview_widgets())
+                   self.serpentine_check, self.ramp_zero_check, self.field_settle_spin, self.field_zero_check,
+                   *self.detector_preview_widgets())
         for widget in widgets:
             self._connect_preview(widget)
         for combo in self.wiring_combos.values():
             combo.currentIndexChanged.connect(lambda: self.on_wiring_changed())
         for combo in (self.x_axis_combo, self.y_axis_combo):
             combo.currentTextChanged.connect(lambda _text: self.on_axis_changed())
+        self.field_choice_combo.activated.connect(lambda _index: self.on_field_choice())
         self.hold_panel.changed.connect(self.schedule_preview)
         self.hold_panel.changed.connect(lambda: self._update_live_electrodes())
         self.v_fixed_spin.valueChanged.connect(lambda: self._update_live_electrodes())
@@ -959,8 +1065,48 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self._update_live_electrodes()
 
     def on_axis_changed(self):
+        self._keep_axis_ranges()
         self.hold_panel.refresh()  # drops a hold of an axis, adds what the axes need
         self._update_labels()
+
+    def on_field_choice(self):
+        """Ramp the field (Magnetic field group): B becomes that axis, and an axis that was B gets
+        back the gate axis it had before."""
+        choice = self.field_choice_combo.currentData()
+        combos = {"x": self.x_axis_combo, "y": self.y_axis_combo}
+        for axis, combo in combos.items():
+            if axis != choice and combo.name() == FIELD_AXIS:
+                combo.set_name(self._gate_axis_for(axis))
+        if choice in combos and combos[choice].name() != FIELD_AXIS:
+            combos[choice].set_name(FIELD_AXIS)
+        self.on_axis_changed()
+        self.schedule_preview()
+
+    def _gate_axis_for(self, axis):
+        """The gate axis this axis ("x" or "y") had before it became B, or else the first choice
+        the other axis does not use."""
+        combo, other = ((self.x_axis_combo, self.y_axis_combo.name()) if axis == "x"
+                        else (self.y_axis_combo, self.x_axis_combo.name()))
+        choices = [name for name in combo.choices() if name != FIELD_AXIS]
+        last = self._gate_axis.get(axis)
+        if last in choices and last != other:
+            return last
+        return next((name for name in choices if name != other), choices[0] if choices else "")
+
+    def _keep_axis_ranges(self):
+        """An axis that changes between B (T) and a gate axis (V) gets back the range it last had in
+        that unit, 0 to 0 at first: a range in volts never becomes one in tesla."""
+        for axis, combo, start, end in (("x", self.x_axis_combo, self.x_start_spin, self.x_end_spin),
+                                        ("y", self.y_axis_combo, self.y_start_spin, self.y_end_spin)):
+            name, before = combo.name(), self._axis_shown.get(axis)
+            if name != FIELD_AXIS:
+                self._gate_axis[axis] = name
+            if before is not None and axis_unit(before) != axis_unit(name):
+                self._axis_ranges[(axis, axis_unit(before))] = (start.value(), end.value())
+                low, high = self._axis_ranges.get((axis, axis_unit(name)), (0.0, 0.0))
+                start.setValue(low)
+                end.setValue(high)
+            self._axis_shown[axis] = name
 
     # -- settings --------------------------------------------------------------
     def collect_settings(self):
@@ -978,6 +1124,8 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             "point_settle": self.point_settle_spin.value(),
             "line_settle": self.line_settle_spin.value(),
             "ramp_to_zero": self.ramp_zero_check.isChecked(),
+            "field_settle": self.field_settle_spin.value(),
+            "field_to_zero": self.field_zero_check.isChecked(),
             "wiring": {role: combo.currentData() for role, combo in self.wiring_combos.items()},
             "aux_adc": self.aux_combo.currentData(),
             "comment": self.comment_edit.text().strip(),
@@ -1018,6 +1166,8 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.point_settle_spin.setValue(float(s["point_settle"]))
         self.line_settle_spin.setValue(float(s["line_settle"]))
         self.ramp_zero_check.setChecked(bool(s["ramp_to_zero"]))
+        self.field_settle_spin.setValue(float(s["field_settle"]))
+        self.field_zero_check.setChecked(bool(s["field_to_zero"]))
         for role, combo in self.wiring_combos.items():
             self._set_combo(combo, wiring[role])
         # The axes and held values after the wiring: the axes may be wired outputs.
@@ -1027,6 +1177,9 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self._set_combo(self.aux_combo, s["aux_adc"])
         self.comment_edit.setText(str(s["comment"]))
         self.limits_line.refresh()
+        # The axes and ranges as applied: a later change of axis starts from these.
+        self._axis_shown = dict(zip("xy", self.axis_names()))
+        self._gate_axis.update({axis: name for axis, name in self._axis_shown.items() if name != FIELD_AXIS})
 
     def load_storage(self):
         storage_path = os.path.join(self.data_root(), "value_storage")
@@ -1109,12 +1262,23 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
     def zero_targets(self, electrodes):
         return {role: (0.0 if output.driven else output.setpoint()) for role, output in electrodes.outputs.items()}
 
+    @staticmethod
+    def magnet_settings(settings):
+        """The field window and ramp rate of a run: as it recorded them at Begin, else the setup's."""
+        recorded = settings.get("magnet")
+        if isinstance(recorded, dict):
+            return measurement_setup.MagnetSettings.from_dict(recorded)
+        return measurement_setup.magnet()
+
     def validate_run(self, settings, read_setpoints=False):
         """Everything checkable without hardware; raises ValueError/RuntimeError. Begin reads
-        the other outputs' voltages (read_setpoints) for the difference limits."""
+        the other outputs' voltages (read_setpoints) for the difference limits. With B as an
+        axis, every field must be within the Measurement setup's window."""
         plan = self.build_plan(settings)
         electrodes = self.make_electrodes(settings, read_setpoints=read_setpoints)
         electrodes.check(plan.vt, plan.vb, plan.vs, context="Sweep")
+        if plan.field is not None:
+            self.magnet_settings(settings).check(plan.field, context="Sweep")
         extra = self.validate_targets(settings, plan, electrodes)
         if settings["ramp_to_zero"]:
             zero = self.zero_targets(electrodes)
@@ -1122,23 +1286,67 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.validate_detector(settings)
         return plan, electrodes, extra
 
+    def required_devices(self, settings):
+        """(component, label) that must be connected before Begin: the tab's, and the magnet
+        when B is an axis."""
+        return tuple(self.REQUIRED_DEVICES) + ((("magnet", MAGNET_LABEL),) if has_field_axis(settings) else ())
+
+    def magnet_busy(self):
+        """Why the magnet cannot ramp for this tab now, or ''."""
+        position = getattr(self.dashboard, "position_tab", None)
+        worker = getattr(position, "magnet_worker", None)
+        if worker is not None and worker.isRunning():
+            return "The Dashboard tab is ramping the magnet. Wait until it holds, or stop it there."
+        return ""
+
+    def estimate_seconds(self, settings, plan, electrodes):
+        """The run's rough duration: settling, reads, electrode ramps and, with B as an axis, the
+        field ramps at the setup's rate with their settle."""
+        return estimate_duration(plan, point_settle=self.point_wait_estimate(settings),
+                                 line_settle=settings["line_settle"], ramp_rate=self.ramp_rates(settings, electrodes),
+                                 field_rate=self.magnet_settings(settings).ramp_rate / 60.0,
+                                 field_settle=settings.get("field_settle", 0.0))
+
     # -- labels and preview ------------------------------------------------------
     def _update_labels(self):
         x_name, y_name = self.axis_names()
+        x_unit, y_unit = (axis_unit(name) for name in (x_name, y_name))
         self.x_header.setText(x_name)
         self.y_header.setText(y_name)
+        for spins, unit in (((self.x_start_spin, self.x_end_spin), x_unit), ((self.y_start_spin, self.y_end_spin),
+                                                                              y_unit)):
+            for spin in spins:
+                if spin.suffix() != " " + unit:
+                    spin.setSuffix(" " + unit)
+        self._update_field_group()
         cut_name = x_name if self.cut_combo.currentData() == "x" else y_name
         self.update_detector_labels(x_name, y_name, cut_name)
         for plot in [item[0] for item in self.map_items.values()] + [self.vt_map_plot, self.vb_map_plot,
                                                                       self.vs_map_plot]:
-            plot.setLabel("bottom", x_name, units="V")
-            plot.setLabel("left", y_name, units="V")
+            plot.setLabel("bottom", x_name, units=x_unit)
+            plot.setLabel("left", y_name, units=y_unit)
         for bar in (self.vt_map_bar, self.vb_map_bar, self.vs_map_bar):
             axis = getattr(bar, "axis", None)
             if axis is not None:
                 axis.setLabel(text="", units="V")
         for plot in self._plot_widgets():
             configure_plot_axes(plot)
+
+    def _update_field_group(self):
+        """The Magnetic field group follows the axes: which one is B, and its settings usable only
+        then (greyed, not hidden, so that they can be found)."""
+        x_name, y_name = self.axis_names()
+        field_axis = "x" if x_name == FIELD_AXIS else "y" if y_name == FIELD_AXIS else ""
+        with QtCore.QSignalBlocker(self.field_choice_combo):
+            self._set_combo(self.field_choice_combo, field_axis)
+        inputs_enabled = self.field_choice_combo.isEnabledTo(self)  # False while a run locks the inputs
+        for widget in (self.field_settle_spin, self.field_zero_check):
+            widget.setEnabled(bool(field_axis) and inputs_enabled)
+        self.field_note.setText(
+            f"B is the {field_axis.upper()} axis: set its fields under Sweep, in T. Each ramp keeps to the "
+            "field window and the ramp rate of the Measurement setup." if field_axis else
+            "The run leaves the magnet as it is. To measure at several fields, ramp it: B then becomes the "
+            "X or Y axis.")
 
     def transform_text(self, settings):
         """What the axes and held variables are, from the Measurement setup."""
@@ -1150,12 +1358,14 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         return " · ".join(parts) if parts else "The axes are wired outputs."
 
     def axis_values_at(self, voltages, settings):
-        """(x, y): the axes' values at these electrode voltages ({role: V})."""
+        """(x, y): the axes' values at these electrode voltages ({role: V}); B is the field last
+        read (NaN before the first reading)."""
         variables = (sv.Variables.from_list(settings["variables"]) if "variables" in settings
                      else measurement_setup.variables())
         by_output = {settings["wiring"][role]: value for role, value in voltages.items()
                      if settings["wiring"].get(role) in cl.OUTPUTS}
-        return tuple(float(variables.require(name).value(by_output)) for name in (settings["x_axis"], settings["y_axis"]))
+        return tuple(self.last_field if name == FIELD_AXIS else float(variables.require(name).value(by_output))
+                     for name in (settings["x_axis"], settings["y_axis"]))
 
     def schedule_preview(self, *args):
         self._preview_timer.start()
@@ -1176,18 +1386,24 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             self._update_buttons()
             return
         self._preview_ok = True
-        for label, coords in ((self.x_step_label, plan.x), (self.y_step_label, plan.y)):
-            label.setText(format_si(abs(coords[1] - coords[0]), "V", 4) if coords.size > 1 else "single point")
+        for label, coords, unit in ((self.x_step_label, plan.x, plan.units[0]),
+                                    (self.y_step_label, plan.y, plan.units[1])):
+            label.setText(format_si(abs(coords[1] - coords[0]), unit, 4) if coords.size > 1 else "single point")
         summary = plan_summary(plan)
-        seconds = estimate_duration(plan, point_settle=self.point_wait_estimate(settings),
-                                    line_settle=settings["line_settle"],
-                                    ramp_rate=self.ramp_rates(settings, electrodes))
+        seconds = self.estimate_seconds(settings, plan, electrodes)
         lines = [f"{summary['points']} points ({len(plan.x)} x {len(plan.y)}), ~{self._duration_text(seconds)}"]
         for role in ELECTRODES:
             low, high = summary[role]
             lines.append(f"{ELECTRODE_SYMBOLS[role]:>9}: {low:+.4f} .. {high:+.4f} V  "
                          f"[{electrodes.outputs[role].label}]")
         lines.append(f"max |Vt-Vs| {summary['top_sample']:.4f} V, max |Vb-Vs| {summary['bottom_sample']:.4f} V")
+        if "field" in summary:
+            low, high = summary["field"]
+            magnet = self.magnet_settings(settings)
+            lines.append(f"{'B':>9}: {low:+.4f} .. {high:+.4f} T  [magnet, window ±{magnet.max_field:g} T]")
+            lines.append(f"Field ramps at {magnet.ramp_rate:g} T/min: to the first field, then "
+                         f"{summary['field_ramps']} between points, each followed by {settings['field_settle']:g} s "
+                         "settle; " + ("then to 0 T" if settings["field_to_zero"] else "the field holds at the end"))
         lines += self.preview_lines(settings, plan, electrodes, extra)
         text = "\n".join(lines)
         self.preview_label.setText(text)
@@ -1289,6 +1505,8 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             if isinstance(widget, (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox, QtWidgets.QCheckBox,
                                    QtWidgets.QLineEdit)) and widget not in self._display_controls:
                 widget.setEnabled(enabled)
+        if enabled:
+            self._update_field_group()  # the field settings only with B as an axis
 
     def _show_blocked(self, title, exc):
         message = str(exc)
@@ -1325,14 +1543,18 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         if manual_moves.panel_moving(self):
             self.refuse_begin("Gates panel", manual_moves.PANEL_MOVING)
             return
-        # The run keeps the variables' definitions with its settings, so its file is complete.
-        settings = {**self.collect_settings(), "variables": measurement_setup.variables().to_list()}
+        # The run keeps the variables' definitions and the magnet's window and rate with its
+        # settings, so its file is complete.
+        settings = {**self.collect_settings(), "variables": measurement_setup.variables().to_list(),
+                    "magnet": measurement_setup.magnet().to_dict()}
         try:
             plan, electrodes, extra = self.validate_run(settings, read_setpoints=True)
             measurement_setup.require_confirmed(electrodes.driven_outputs().values())
-            for name, label in self.REQUIRED_DEVICES:
+            for name, label in self.required_devices(settings):
                 if self.station.components.get(name) is None:
                     raise RuntimeError(f"The {label} is not initialized.")
+            if plan.field is not None and self.magnet_busy():
+                raise RuntimeError(self.magnet_busy())
         except Exception as exc:
             self._show_blocked(f"{self.MEASUREMENT_NAME} blocked", exc)
             return
@@ -1434,6 +1656,9 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         for key, value in values.items():
             self.data[key][iy, ix] = value
         self.measured_mask[iy, ix] = True
+        field = values.get("field", math.nan)
+        if field is not None and np.isfinite(field):
+            self.last_field = float(field)
         status = int(self.point_status(values))
         if status & OVERLOAD_MASK:
             self._overloads += 1
@@ -1520,6 +1745,8 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         if self.is_running:
             return
         self.on_live_detector(report)
+        if "field" in report:
+            self.last_field = report["field"]
         if "electrodes" in report:
             self._show_electrodes(report["electrodes"])
 
@@ -1536,9 +1763,12 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             leak_text = f"  I {format_si(leak, 'A', 3)}" if leak is not None and np.isfinite(leak) else ""
             lines.append(f"{ELECTRODE_SYMBOLS[role]:>9} {setpoint:+.5f} V{leak_text}")
         self._last_currents = currents
+        if self.station.components.get("magnet") is not None or np.isfinite(self.last_field):
+            lines.append(f"{'B':>9} {self.last_field:+.4f} T" if np.isfinite(self.last_field) else f"{'B':>9} --")
         try:
             here = self.axis_values_at({role: values[role][0] for role in ELECTRODES}, self.collect_settings())
-            lines.append("   ".join(f"{name} {value:+.5f} V" for name, value in zip(self.axis_names(), here)))
+            lines.append("   ".join(f"{name} {value:+.5f} {axis_unit(name)}"
+                                    for name, value in zip(self.axis_names(), here) if name != FIELD_AXIS))
         except Exception:
             pass
         self.live_electrode_label.setText("\n".join(lines))
@@ -1658,9 +1888,9 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         plan = self.plan
         parts = self.filename_tokens(settings)
         if plan is not None:
-            for name, coords in zip(plan.names, (plan.x, plan.y)):
+            for name, coords, unit in zip(plan.names, (plan.x, plan.y), plan.units):
                 if len(coords) > 1:
-                    parts.append(f"{axis_token(name)}_{number_token(coords[0])}-{number_token(coords[-1])}V")
+                    parts.append(f"{axis_token(name)}_{number_token(coords[0])}-{number_token(coords[-1])}{unit}")
             parts.append(f"{len(plan.x)}x{len(plan.y)}")
         started = self.measurement_started_at or new_measurement_start()
         parts.append(started.strftime("%H%M%S"))
@@ -1683,7 +1913,16 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             "status": self.run_outcome or "in progress", "status_message": self.run_message,
             "comment": settings.get("comment", ""),
             "lockin_overload_points": int(self._overloads), "reference_unlock_points": int(self._unlocks),
+            # The magnet (since 2 Dec 2026): B as an axis ("x", "y" or ""), and how /field was read.
+            "field_axis": self.plan.field_axis,
+            "field_readout": ("the magnet's field at every point" if self.plan.field is not None
+                              else "the magnet's field at the start of each line; NaN without a magnet"),
         }
+        if self.plan.field is not None:
+            attrs.update(field_settle_s=float(settings.get("field_settle", math.nan)),
+                         field_to_zero=bool(settings.get("field_to_zero", False)),
+                         field_ramp_rate_T_per_min=float(self.magnet_settings(settings).ramp_rate),
+                         field_window_T=float(self.magnet_settings(settings).max_field))
         # The sample name and every channel limit of the run (Measurement setup).
         attrs.update((getattr(self, "measurement_setup_snapshot", None) or measurement_setup.snapshot()).file_attributes())
         # For a queued run also its record, entry number and note (docs/MEASUREMENT_QUEUE.md).
@@ -1755,6 +1994,8 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             raise ValueError("The saved grid does not match its recorded sweep settings.")
         plan.vt, plan.vb, plan.vs = loaded["vt"], loaded["vb"], loaded["vs"]
         plan.n0, plan.p0, plan.x, plan.y = loaded["n0"], loaded["p0"], loaded["x"], loaded["y"]
+        if loaded.get("field") is not None:
+            plan.field = loaded["field"]
         plan.order = loaded["order"]
         return plan
 

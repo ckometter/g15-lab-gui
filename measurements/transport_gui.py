@@ -27,9 +27,10 @@ if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
 from drivers.stanford_sr830 import TIME_CONSTANTS, describe_status, lockin_wait_time
+from electrode_sweep import axis_unit
 from measurements.gate_map_gui import (COMMON_DEFAULTS, ELECTRODE_POINT_FIELDS, GateMapLiveWorker, GateMapTask,
-                                       GateMapWindow, format_si, grid_writer, read_plan_datasets, run_plan,
-                                       write_file_attributes, write_metadata, write_plan_datasets)
+                                       GateMapWindow, format_si, grid_writer, read_plan_datasets, read_point_dataset,
+                                       run_plan, write_file_attributes, write_metadata, write_plan_datasets)
 from transport_lockin import (CURRENT_MODES, LOCKIN_LABELS, LOCKINS, SimulatedTransportSample,
                               SimulatedTransportSignals, check_lockin_inputs, current_from_reading,
                               four_probe_resistance, lockin_roles, point_wait, sensitivity_for,
@@ -99,6 +100,7 @@ FIELD_INFO = {
     "leakage_bottom": ("leakage_bottom", "A", "Keysight current of the bottom-gate output"),
     "leakage_sample": ("leakage_sample", "A", "Keysight current of the sample output"),
     "aux_adc": ("aux_adc", "V", "Recorded uVoltDAQ ADC"),
+    "field": ("field", "T", "Magnet field read at the point (B as an axis), else at the start of its line"),
     "timestamp": ("timestamp", "s", "Unix time of the read"),
 }
 
@@ -321,7 +323,8 @@ def parse_transport_file(f):
     """The contents of an open transport file; the Data plotter opens it without a lock."""
     if f.attrs.get("schema") != FILE_SCHEMA:
         raise ValueError("This file is not a four-probe transport measurement saved by this dashboard.")
-    data = {key: np.array(f[FIELD_INFO[key][0]]) for key in POINT_FIELDS}
+    shape = f["measured_mask"].shape
+    data = {key: read_point_dataset(f, FIELD_INFO[key][0], shape) for key in POINT_FIELDS}
     for key in INT_FIELDS:
         data[key] = np.array(f[key])
     return {"settings": json.loads(f["metadata/settings"][()]), "data": data,
@@ -345,7 +348,8 @@ class TransportWindow(GateMapWindow):
     MEASUREMENT_NAME = "Transport measurement"
     TAB_NAME = "Transport"
     DATA_NOUN = "transport"
-    DEVICE_LABELS = (("lockin", "Lock-in 1"), ("lockin2", "Lock-in 2"), ("dac", "DAC"), ("smu", "Keysight"))
+    DEVICE_LABELS = (("lockin", "Lock-in 1"), ("lockin2", "Lock-in 2"), ("dac", "DAC"), ("smu", "Keysight"),
+                     ("magnet", "Magnet"))
     REQUIRED_DEVICES = (("lockin", "SR830 lock-in 1"), ("lockin2", "SR830 lock-in 2"))
     TASK_CLASS = GateMapTask
     LIVE_WORKER_CLASS = TransportLiveWorker
@@ -566,7 +570,7 @@ class TransportWindow(GateMapWindow):
         self.r2_map_plot.setTitle("log₁₀ |R2 / Ω|, two-terminal" if log else "Two-terminal R2 = V_exc / Ix − R_series")
         for plot, label, units in ((self.r4_cut_plot, "R4", "Ω"), (self.r2_cut_plot, "R2", "Ω"),
                                    (self.i_cut_plot, "I", "A"), (self.v_cut_plot, "V", "µV")):
-            plot.setLabel("bottom", cut_name, units="V")
+            plot.setLabel("bottom", cut_name, units=axis_unit(cut_name))
             plot.setLabel("left", label, units=units)
             if units == "µV":
                 plot.getAxis("left").enableAutoSIPrefix(False)
