@@ -32,36 +32,64 @@ set the environment variable `G15_LEVELMETER_DIR`.
 
 ## Forecast
 
-The dewar is not a straight tube. In the October 2026 data, for the same
-boil-off, the level fell about **5× faster in the neck** (above ~645 mm) and
-about **3× faster below ~430 mm** than in between. A straight line through the
-last 24 hours of millimetres was therefore wrong in both directions: too
-pessimistic just after a refill, then about 2× too optimistic from roughly
-560 mm down. Tested on the October refills, its median error was 29 h.
+The dewar is not a straight tube. For the same boil-off, the level falls faster
+where the dewar is narrower. Measured as the change in fall rate across each
+section edge within one refill cycle, on every refill from 21 Sep to
+4 Dec 2026:
 
-The forecast instead converts the level into a helium amount using that shape.
-It measures the boil-off from the last 24 hours below the neck (neck readings
-are unreliable just after a refill). Its median error on the same refills was
-5 h. The status bar shows the present mm/h. The 24-hour plot still shows a
-plain straight-line fit of what was measured. The Slack alerts use the same
-model (`levelmeter_slack.py` in the level-meter folder; keep the constants in
-step).
+| Level | Falls this many times faster than at 435-650 mm |
+|---|---|
+| above 700 mm (neck) | 5.3× |
+| 650-700 mm (neck) | 4.4× |
+| 435-650 mm | 1× |
+| 320-435 mm | 3.1× |
+| **295-320 mm (narrow band)** | **~15×** |
+| 200-295 mm | 4.0× |
+| below 200 mm | 4.5× (from the one run to empty) |
 
-Just after a refill, until about 3 hours of readings below the neck exist, the
-forecast uses the rate from before the refill, but **at least the typical
-4 mm/h**. It errs early on purpose, because a late forecast is the costly
-mistake:
+A straight line through the last 24 hours of millimetres is therefore wrong in
+both directions: too pessimistic just after a refill, then too optimistic further
+down. A day ahead it was off by 37 h on average. The forecast instead converts
+the level into a helium amount in middle-section millimetres (`SECTIONS` in
+`levelmeter_monitor.py`) and divides what is left above 230 mm by the boil-off.
+
+**The boil-off** is the median fall of that amount per hour between readings
+1 hour apart, over the last 6 hours since the last refill. A sudden drop (a
+transfer line going in) barely moves the median, where a straight-line fit would
+jump. Neck readings count once the sensor is below its top (~752 mm).
+
+**Just after a refill** the sensor reads full scale for 2-3 hours. The forecast
+starts from the rate at the end of the cycle before the refill, but **at least
+4.5 mm/h** (middle-section millimetres), and blends in the measured rate as
+readings come in: half each after 3 hours, 90 % measured after a day. It errs
+early on purpose, because a late forecast is the costly mistake:
 
 - **Use can rise after a refill.** After the 12 Nov 2026 refill the level fell
   about twice as fast as before it. The refill message said 230 mm in about
   5 days, but the level fell from 751 to 555 mm in 23 h.
 - **The rate from before a refill only uses readings since the refill before
-  that one.** On 13 Nov 2026, two refills a day apart made the fit run across the
-  first refill's jump. It came out far too low: the message forecast Wednesday
-  04:37, but 230 mm is due on Monday evening.
+  that one**, and leaves out its last 2 hours, when setting up the transfer
+  disturbs the level. On 13 Nov 2026 two refills came a day apart, and a fit
+  across the first refill's jump came out far too low.
 
-Backtested on all refills since 3 Oct 2026, this cut the late forecasts made in
-the first day after a refill from 10.5 h to 5.7 h late (90th percentile).
+The status bar shows the present mm/h. The 24-hour plot still shows a plain
+straight-line fit of what was measured. The Slack alerts use the same model
+(`levelmeter_slack.py` in the level-meter folder; keep the two in step).
+
+**Backtest**, on every reading from 21 Sep to 4 Dec 2026 (the study is in
+`Desktop\Python_Script\Levelmeter_forecast_study_2026-12` on the lab PC): a day
+ahead, the forecast was off by 3.2 h on average, and 90 % of its forecasts were
+at most 2.7 h late. The model used until 4 Dec 2026 (three sections, a 24-hour
+fit) was off by 5.0 h, and 6.8 h late at the 90th percentile. Below ~320 mm it
+was several hours late, because it did not know the narrow band. With the Slack
+alerts' margin (6 h, or 15 % of the time until the next check), 230-450 mm was
+reached before the warning 3.2 % of the time, against 7.8 % before.
+
+**Where it is weak:** the boil-off switches between about 2.4 and 4-5 mm/h
+(middle section) without warning, mostly at refills. The level meter has no
+signal for what the cryostat is doing (magnet ramps, pumping). The 6-hour window
+follows a switch within 3-4 hours. For a week ahead, the average boil-off of the
+past 7 days is the better number.
 
 ## Colours
 

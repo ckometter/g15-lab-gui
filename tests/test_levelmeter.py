@@ -36,6 +36,13 @@ def falling(now, hours, start_mm, rate_mm_per_h, step_min=10):
     return times, start_mm + rate_mm_per_h * (times - times[0]) / 3600.0
 
 
+def falling_helium(now, hours, start_mm, helium_per_h, step_min=10):
+    """Readings up to ``now`` of a level losing ``helium_per_h`` middle-section mm an hour, through the dewar's shape."""
+    times = now - np.arange(int(hours * 60 / step_min), -1, -1) * step_min * 60.0
+    start = float(lm.amount(start_mm))
+    return times, np.array([lm.level_from_amount(start - helium_per_h * (t - times[0]) / 3600.0) for t in times])
+
+
 class LevelmeterFileTests(unittest.TestCase):
     def test_reads_a_copy_drops_fill_values_and_sorts(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -53,12 +60,20 @@ class LevelmeterFileTests(unittest.TestCase):
 
 
 class DewarShapeTests(unittest.TestCase):
-    def test_level_falls_faster_in_the_neck_and_near_the_bottom(self):
-        self.assertEqual((lm.speed(700), lm.speed(500), lm.speed(300)), (5.0, 1.0, 3.0))
-        # One middle-section mm of helium is 5 mm of level in the neck and 3 mm near the bottom.
-        self.assertAlmostEqual(float(lm.amount(700) - lm.amount(695)), 1.0)
+    def test_level_falls_faster_in_the_neck_and_where_the_dewar_narrows(self):
+        self.assertEqual([lm.speed(x) for x in (100, 250, 300, 400, 500, 680, 720)],
+                         [4.5, 4.0, 15.0, 3.1, 1.0, 4.4, 5.3])
+        # One middle-section mm of helium is 15 mm of level in the narrow band and 5.3 mm high in the neck.
+        self.assertAlmostEqual(float(lm.amount(320) - lm.amount(305)), 1.0)
         self.assertAlmostEqual(float(lm.amount(500) - lm.amount(499)), 1.0)
-        self.assertAlmostEqual(float(lm.amount(300) - lm.amount(297)), 1.0)
+        self.assertAlmostEqual(float(lm.amount(740) - lm.amount(734.7)), 1.0)
+
+    def test_amount_and_level_convert_both_ways(self):
+        levels = np.linspace(0.0, 760.0, 1521)
+        amounts = lm.amount(levels)
+        self.assertTrue(np.all(np.diff(amounts) > 0))
+        np.testing.assert_allclose([lm.level_from_amount(a) for a in amounts], levels, atol=1e-9)
+        self.assertEqual(lm.level_from_amount(-5.0), 0.0)
 
     def test_after_a_refill_the_rate_from_before_counts_but_at_least_the_typical_rate(self):
         now = time.time()
@@ -69,9 +84,9 @@ class DewarShapeTests(unittest.TestCase):
         self.assertAlmostEqual(rate, 5.0, places=6)
         self.assertIn("before the last refill", source)
         # Slower before the refill: use often rises after one, so the forecast assumes the typical rate.
-        slow_t, slow_l = falling(now - 7200, 30, 400.0, -3.0)       # near the bottom: 1 mm/h of helium
+        slow_t, slow_l = falling(now - 7200, 30, 400.0, -3.0)       # below 435 mm: about 1 mm/h of helium
         self.assertEqual(lm.helium_rate(np.r_[slow_t, after_t], np.r_[slow_l, after_l]),
-                         (lm.TYPICAL_RATE, "typical rate until the new one is measured"))
+                         (lm.TYPICAL_RATE, "the typical rate until the new one is measured"))
         self.assertEqual(lm.helium_rate(after_t, after_l), (lm.TYPICAL_RATE, "typical rate, too few recent readings"))
 
     def test_the_rate_before_a_refill_does_not_reach_across_the_refill_before_it(self):
@@ -83,6 +98,43 @@ class DewarShapeTests(unittest.TestCase):
         rate, source = lm.helium_rate(np.r_[first_t, second_t, after_t], np.r_[first_l, second_l, after_l])
         self.assertAlmostEqual(rate, 5.0, places=6)  # Only the 10 h between the refills.
         self.assertIn("before the last refill", source)
+
+    def test_the_rate_is_the_median_fall_over_the_last_6_hours_through_the_dewars_shape(self):
+        now = time.time()
+        times, levels = falling_helium(now, 12, 360.0, 3.0)             # down through the narrow band
+        self.assertLess(levels[-1], 295.0)
+        rate, source = lm.helium_rate(times, levels)
+        self.assertAlmostEqual(rate, 3.0, places=6)
+        self.assertEqual(source, "measured over the last 6 h")
+
+    def test_a_sudden_drop_barely_moves_the_rate(self):
+        now = time.time()
+        times, levels = falling_helium(now, 12, 600.0, 2.5)
+        levels[times >= now - 3 * 3600] -= 30.0                           # 30 mm lost at once, 3 h ago
+        self.assertLess(abs(lm.helium_rate(times, levels)[0] - 2.5), 0.15)
+
+    def test_after_a_refill_the_measured_rate_takes_over_gradually(self):
+        now = time.time()
+        before_t, before_l = falling_helium(now - 4 * 3600, 30, 600.0, 5.0)
+        after_t, after_l = falling_helium(now, 3, 747.0, 2.0)            # 3 h of readings below full scale
+        rate, source = lm.helium_rate(np.r_[before_t, after_t], np.r_[before_l, after_l])
+        self.assertAlmostEqual(rate, 0.5 * 2.0 + 0.5 * 5.0, places=6)     # half each after 3 h
+        self.assertTrue(source.startswith("measured over 3 h since the refill"), source)
+        after_t, after_l = falling_helium(now + 37 * 3600, 40, 747.0, 2.0)  # 40 h of readings: ~93 % measured
+        rate, source = lm.helium_rate(np.r_[before_t, after_t], np.r_[before_l, after_l])
+        self.assertAlmostEqual(rate, (40 * 2.0 + 3 * 5.0) / 43, places=6)
+        self.assertEqual(source, "measured over the last 6 h")
+
+    def test_the_rate_before_a_refill_leaves_out_the_transfer_set_up(self):
+        now = time.time()
+        before_t, before_l = falling_helium(now - 3600, 3.5, 600.0, 2.0)
+        dip = before_t >= before_t[-1] - 1.5 * 3600
+        before_l[dip] -= np.linspace(0.0, 40.0, np.count_nonzero(dip))   # setting up the transfer
+        after_t = now - np.arange(5, -1, -1) * 600.0
+        after_l = np.full(after_t.size, 751.9)                              # the sensor at full scale
+        rate, source = lm.helium_rate(np.r_[before_t, after_t], np.r_[before_l, after_l])
+        # 2.0 measured before the dip, so the typical rate; with the dip the median would be ~6.4.
+        self.assertEqual((rate, source), (lm.TYPICAL_RATE, "the typical rate until the new one is measured"))
 
 
 class LevelmeterStateTests(unittest.TestCase):
@@ -100,13 +152,22 @@ class LevelmeterStateTests(unittest.TestCase):
         self.assertIn("Levelmeter-Stop.bat", summary.detail)
 
     def test_falling_toward_the_threshold_within_a_day_needs_attention(self):
-        # 570 -> 450 mm at 4 mm/h in the middle section; below 430 mm it will fall 3x faster.
+        # 570 -> 450 mm at 4 mm/h in the middle section; below 435 mm it will fall 3-15x faster.
         summary = self.summary(rate=-4.0, start=570.0)
         self.assertEqual(summary.severity, lm.ATTENTION)
         self.assertIn("230 mm in ~", summary.text)
         self.assertAlmostEqual(summary.hours_to_low, lm.hours_until(summary.latest_level, 230.0, 4.0), places=3)
         self.assertLess(summary.hours_to_low, (summary.latest_level - 230.0) / 4.0 - 20)  # sooner than a straight line
-        self.assertIn("3x faster below 430 mm", summary.detail)
+        self.assertIn("allows for the dewar's shape", summary.detail)
+
+    def test_the_detail_says_when_the_level_is_in_the_narrow_band_or_the_neck(self):
+        times, levels = falling_helium(self.now - 120, 2, 330.0, 2.0)    # from 330 mm into the narrow band
+        summary = lm.summarize(times, levels, now=self.now)
+        self.assertTrue(295.0 <= summary.latest_level < 320.0)
+        self.assertAlmostEqual(summary.falling, 2.0 * 15.0, places=6)
+        self.assertIn("in the narrow band, slower below 295 mm", summary.detail)
+        times, levels = falling_helium(self.now - 120, 2, 720.0, 2.0)
+        self.assertIn("in the neck, slower below 650 mm", lm.summarize(times, levels, now=self.now).detail)
 
     def test_below_the_threshold_is_low(self):
         summary = self.summary(rate=-1.0, start=250.0)

@@ -32,16 +32,25 @@ OFF_BELOW_MM = 5.0         # about 0 V (-1 mm): the level meter is off, or the d
 WARN_WITHIN_H = 24.0       # attention when the trend reaches the threshold within a day
 FILL_LIMIT = 1e30          # NetCDF fill values (9.97e36) mark unwritten entries
 
-# Dewar shape, measured from the October 2026 refills (keep in step with levelmeter_slack.py in
-# the level-meter folder): for the same boil-off the level falls about NECK_SPEED times faster in
-# the neck (above NECK_MM) and BOTTOM_SPEED times faster below BOTTOM_MM than in between. The
-# forecast therefore counts the helium "amount" in middle-section millimetres and ignores neck
-# readings; on the October refills its median error was 5 h, versus 29 h for a straight line.
-NECK_MM = 645.0
-BOTTOM_MM = 430.0
-NECK_SPEED = 5.0
-BOTTOM_SPEED = 3.0
-TYPICAL_RATE = 4.0         # middle-section mm/h when no rate can be measured (October median)
+# Dewar shape, measured from every refill between 21 Sep and 4 Dec 2026 (keep in step with
+# levelmeter_slack.py in the level-meter folder; the study is in
+# Desktop\Python_Script\Levelmeter_forecast_study_2026-12). For the same boil-off the level falls
+# SPEED times faster than in the middle section (435-650 mm); each entry is (upper edge in mm,
+# speed), measured as the change of fall rate across each edge within one refill cycle. The
+# forecast counts the helium "amount" in middle-section millimetres. The narrow band at 295-320 mm
+# passes about 15x faster: the earlier three-section shape (3x everywhere below 430 mm) made
+# forecasts below ~320 mm several hours late.
+SECTIONS = ((200.0, 4.5), (295.0, 4.0), (320.0, 15.0), (435.0, 3.1), (650.0, 1.0), (700.0, 4.4),
+            (math.inf, 5.3))
+NECK_MM = 650.0            # the neck starts here (for the text)
+NARROW_BAND_MM = (295.0, 320.0)  # the narrow band (for the text)
+SATURATED_MM = 748.0       # the sensor tops out at ~752 mm: higher readings are not used for rates
+RATE_WINDOW_H = 6.0        # the boil-off is measured over the last 6 h of readings since the refill,
+RATE_LAG_H = 1.0           # as the median fall per hour between readings 1 h apart
+PRIOR_HOURS = 3.0          # blended with the rate before the refill: weight = hours measured / (hours + 3)
+PRE_REFILL_SKIP_H = 2.0    # the rate before a refill leaves out its last 2 h (transfer set-up disturbs it)
+TYPICAL_RATE = 4.5         # middle-section mm/h when none can be measured, and the least assumed after a
+                           # refill: the first day after a refill in the high-use regime averages ~4.8
 REFILL_STEP_MM = 20.0      # a rise between two readings larger than this is a refill
 
 # Severity of a summary: shown grey, normal, orange or red.
@@ -88,25 +97,59 @@ def trend(times, levels, latest=None):
 
 def speed(level):
     """How many times faster than in the middle section the level falls at ``level``."""
-    return NECK_SPEED if level > NECK_MM else BOTTOM_SPEED if level < BOTTOM_MM else 1.0
+    for upper, factor in SECTIONS:
+        if level < upper:
+            return factor
+    return SECTIONS[-1][1]
 
 
 def amount(level):
     """Helium amount at ``level`` (mm), in middle-section millimetres."""
     level = np.asarray(level, dtype=float)
-    return (np.minimum(level, BOTTOM_MM) / BOTTOM_SPEED + np.clip(level - BOTTOM_MM, 0, NECK_MM - BOTTOM_MM)
-            + np.maximum(level - NECK_MM, 0) / NECK_SPEED)
+    total, lower = np.zeros_like(level), 0.0
+    for upper, factor in SECTIONS:
+        total = total + np.clip(level - lower, 0, upper - lower) / factor
+        lower = upper
+    return total
 
 
-def _amount_rate(times, levels):
-    """Middle-section mm/h over the last 24 h of these readings, without the neck or ~0 mm; None under 3 h."""
-    if not len(times):
-        return None
-    use = (times >= times[-1] - 24 * 3600) & (levels < NECK_MM) & (levels > OFF_BELOW_MM)
-    if np.count_nonzero(use) < 12 or np.ptp(times[use]) < 3 * 3600:
-        return None
-    rate = -float(np.polyfit((times[use] - times[-1]) / 3600.0, amount(levels[use]), 1)[0])
-    return rate if rate > 0.05 else None
+def level_from_amount(value):
+    """The level (mm) that holds ``value`` middle-section millimetres of helium: the inverse of ``amount``."""
+    value, lower = max(0.0, float(value)), 0.0
+    for upper, factor in SECTIONS:
+        if value <= (upper - lower) / factor:
+            return lower + value * factor
+        value -= (upper - lower) / factor
+        lower = upper
+    return lower
+
+
+def _measured_rate(times, levels):
+    """(middle-section mm/h or None, hours of usable readings) for the readings of one refill cycle.
+
+    The median fall per hour between readings RATE_LAG_H apart, over the last RATE_WINDOW_H: a
+    sudden drop (a transfer line going in, a burst of boil-off) moves it far less than a
+    straight-line fit would. Neck readings count once below the sensor's top; ~0 mm never counts.
+    None without an hour of readings in the window.
+    """
+    use = (levels > OFF_BELOW_MM) & (levels < SATURATED_MM)
+    times, levels = times[use], levels[use]
+    if times.size < 3:
+        return None, 0.0
+    hours = (times[-1] - times[0]) / 3600.0
+    recent = times >= times[-1] - RATE_WINDOW_H * 3600
+    t, a = times[recent], amount(levels[recent])
+    if t.size < 3 or np.ptp(t) < 3600:
+        return None, hours
+    partner = np.searchsorted(t, t + RATE_LAG_H * 3600 - 60)
+    first = np.flatnonzero(partner < t.size)
+    second = partner[first]
+    dt = (t[second] - t[first]) / 3600.0
+    good = (dt > 0.5 * RATE_LAG_H) & (dt < 2.0 * RATE_LAG_H)
+    if np.count_nonzero(good) < 3:
+        return None, hours
+    rate = float(np.median((a[first[good]] - a[second[good]]) / dt[good]))
+    return (rate if rate > 0.05 else None), hours
 
 
 def _last_refill_start(levels):
@@ -115,37 +158,65 @@ def _last_refill_start(levels):
     return int(steps[-1]) + 1 if steps.size else 0
 
 
+def _rate_before_refill(times, levels, start):
+    """(rate, where it comes from) at the end of the cycle before the refill at ``start``.
+
+    At least TYPICAL_RATE. Only readings after the refill before that one count (fitted across that
+    jump it came out far too low, 13 Nov 2026), and not the last PRE_REFILL_SKIP_H before the refill.
+    """
+    before = start - 1
+    while before > 0 and levels[before] - levels[before - 1] > REFILL_STEP_MM:
+        before -= 1
+    earlier = _last_refill_start(levels[:before + 1])
+    t, l = times[earlier:before + 1], levels[earlier:before + 1]
+    keep = t < times[before] - PRE_REFILL_SKIP_H * 3600
+    rate, _hours = _measured_rate(t[keep], l[keep])
+    if rate is not None and rate >= TYPICAL_RATE:
+        return rate, "the rate from before the last refill"
+    return TYPICAL_RATE, "the typical rate"
+
+
 def helium_rate(times, levels):
     """(middle-section mm/h, where it comes from).
 
-    Measured over the last 24 h since the last refill. Until that is possible after a refill, the
-    rate from before the refill but at least TYPICAL_RATE: use can rise after a refill (after the
-    12 Nov 2026 refill the level fell about twice as fast as before it), and a forecast that is too
-    late is the costly mistake. The rate before the refill only uses readings after the refill
-    before that one; fitted across that jump it came out far too low (13 Nov 2026). On the October
-    and November refills this cut the late forecasts of the first day after a refill from 10.5 h
-    to 5.7 h late (90th percentile).
+    Measured since the last refill (see _measured_rate) and blended with the rate from before the
+    refill (at least TYPICAL_RATE), weight hours / (hours + PRIOR_HOURS): half each after 3 h of
+    readings, 90 % measured after a day. Use can rise after a refill (after the 12 Nov 2026 refill
+    the level fell about twice as fast as before it), and a forecast that is too late is the costly
+    mistake. Backtested on every reading from 21 Sep to 4 Dec 2026 with the dewar shape above: a day
+    ahead it was off by 3.2 h on average, and 90 % of its forecasts were at most 2.7 h late. The
+    24-hour fit with the three-section shape was off by 5.0 h, and 6.8 h late at the 90th percentile.
+    Keep in step with levelmeter_slack.py in the level-meter folder.
     """
     times, levels = np.asarray(times, dtype=float), np.asarray(levels, dtype=float)
     start = _last_refill_start(levels)
-    rate = _amount_rate(times[start:], levels[start:])
-    if rate is not None:
-        return rate, "measured over the last 24 h"
-    if start:
-        before = start - 1
-        while before > 0 and levels[before] - levels[before - 1] > REFILL_STEP_MM:
-            before -= 1
-        earlier = _last_refill_start(levels[:before + 1])
-        rate = _amount_rate(times[earlier:before + 1], levels[earlier:before + 1])
-        if rate is not None and rate >= TYPICAL_RATE:
-            return rate, "rate from before the last refill"
-        return TYPICAL_RATE, "typical rate until the new one is measured"
-    return TYPICAL_RATE, "typical rate, too few recent readings"
+    measured, hours = _measured_rate(times[start:], levels[start:])
+    if not start:
+        if measured is not None:
+            return measured, f"measured over the last {RATE_WINDOW_H:g} h"
+        return TYPICAL_RATE, "typical rate, too few recent readings"
+    prior, prior_source = _rate_before_refill(times, levels, start)
+    if measured is None:
+        return prior, f"{prior_source} until the new one is measured"
+    weight = hours / (hours + PRIOR_HOURS)
+    rate = weight * measured + (1 - weight) * prior
+    if weight >= 0.9:
+        return rate, f"measured over the last {RATE_WINDOW_H:g} h"
+    return rate, f"measured over {hours:.0f} h since the refill, with {prior_source}"
 
 
 def hours_until(level, target, rate):
     """Hours for the level to fall from ``level`` to ``target`` at ``rate`` (middle-section mm/h)."""
     return max(0.0, float(amount(level) - amount(target))) / rate
+
+
+def falling_note(level):
+    """' in the neck, slower below 650 mm' where the level falls fast for a while; '' elsewhere."""
+    if level >= NECK_MM:
+        return f" in the neck, slower below {NECK_MM:.0f} mm"
+    if NARROW_BAND_MM[0] <= level < NARROW_BAND_MM[1]:
+        return f" in the narrow band, slower below {NARROW_BAND_MM[0]:.0f} mm"
+    return ""
 
 
 def describe_age(seconds):
@@ -195,9 +266,9 @@ def summarize(times, levels, *, now, stopped_since=None, error=None, folder=""):
     when = datetime.fromtimestamp(latest).strftime("%d %b %H:%M")
     rate = f"{-falling:+.1f} mm/h"
     eta = (f"{LOW_LEVEL_MM:.0f} mm in ~{describe_hours(hours_to_low)}" if math.isfinite(hours_to_low) else "")
-    reading = f"Last reading {level:.0f} mm at {when} ({describe_age(age)} ago); falling {falling:.1f} mm/h ({source})"
-    reading += (f"; {eta} at this pace, which allows for the level falling about {BOTTOM_SPEED:g}x faster "
-                f"below {BOTTOM_MM:.0f} mm." if eta else ".")
+    reading = (f"Last reading {level:.0f} mm at {when} ({describe_age(age)} ago); falling {falling:.1f} mm/h"
+               f"{falling_note(level)} ({source})")
+    reading += f"; {eta} at this pace, which allows for the dewar's shape." if eta else "."
     if error:
         reading += f"\nThe newest file could not be read ({error}); showing the previous copy."
     if stopped_since is not None:
