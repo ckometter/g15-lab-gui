@@ -79,8 +79,66 @@ def _state_text(state):
     return f"{float(state['offset']):.4f} V in mode {state['mode']!r}"
 
 
+def _verified_step(scanner, axis, previous, value, check, write, keep_running):
+    """One step of one axis: check its mode and offset, write, read back. Returns the offset read
+    back, or None when stopped before the write."""
+    with getattr(scanner, 'comm_lock', nullcontext()):
+        state = check(axis)
+        if not _ready_at(state, previous):
+            time.sleep(RECHECK_S)
+            again = check(axis)
+            if not _ready_at(again, previous):
+                raise RuntimeError(
+                    f'Scanner axis {axis} changed during ramp: expected {previous:.4f} V in offset '
+                    f"mode 'off', read {_state_text(state)}, then {_state_text(again)}; stopped.")
+            print(f'Scanner axis {axis}: read {_state_text(state)} where {previous:.4f} V was '
+                  f'expected; a second read gave {_state_text(again)}, so the ramp continued.')
+        if not keep_running():
+            return None
+        write(axis, value)
+        actual = float(scanner.get_voltage(axis))
+        if not _offset_close(actual, value):
+            time.sleep(RECHECK_S)
+            again = float(scanner.get_voltage(axis))
+            if not _offset_close(again, value):
+                raise RuntimeError(
+                    f'Scanner axis {axis} readback mismatch: requested {value:.4f} V, read back '
+                    f'{actual:.4f} V, then {again:.4f} V; ramp stopped.')
+            print(f'Scanner axis {axis}: read back {actual:.4f} V after requesting {value:.4f} V; '
+                  f'a second read gave {again:.4f} V, so the ramp continued.')
+            actual = again
+    return actual
+
+
+def _ramp_together(scanner, targets, starts, settings, rate, keep_running, progress, write, wait, check):
+    """Every axis at once, along the straight line from where they are to their targets: each
+    step moves every axis by its share, at most the increment on any of them, after waiting for
+    the largest share at the rate, so no axis moves faster than the rate."""
+    moving = [axis for axis in targets
+              if abs(targets[axis] - starts[axis]) / settings.increment > 1e-9]
+    if not moving:
+        return keep_running()
+    distance = max(abs(targets[axis] - starts[axis]) for axis in moving)
+    count = math.ceil(distance / settings.increment - 1e-9)
+    previous = {axis: starts[axis] for axis in moving}
+    for index in range(1, count + 1):
+        values = {axis: targets[axis] if index == count
+                  else starts[axis] + (targets[axis] - starts[axis]) * index / count for axis in moving}
+        step = max(abs(values[axis] - previous[axis]) for axis in moving)
+        if not keep_running() or not wait(step / rate) or not keep_running():
+            return False
+        for axis in moving:
+            actual = _verified_step(scanner, axis, previous[axis], values[axis], check, write, keep_running)
+            if actual is None:
+                return False
+            previous[axis] = values[axis]
+            if progress:
+                progress(axis, actual)
+    return keep_running()
+
+
 def ramp_offsets(scanner, targets, settings, *, rate=None, keep_running=lambda: True,
-                 progress=None, write=None, wait=None):
+                 progress=None, write=None, wait=None, together=False):
     """Validate every target before motion; never catch up with a larger step.
 
     Move in equal steps no larger than the increment, and wait step / rate BEFORE
@@ -89,6 +147,10 @@ def ramp_offsets(scanner, targets, settings, *, rate=None, keep_running=lambda: 
     read once more before the ramp stops, so one stray reply does not end a scan;
     both readings go into the error. Cancellation leaves the last verified voltage
     in place. No rollback or automatic write retries.
+
+    The axes move one after the other (X completes before Y starts), or with ``together``
+    (since 6 Dec 2026, for moves and scans at an angle) all at once along the straight line
+    between where they are and their targets, in steps of at most the increment on every axis.
     """
     rate = settings.rate if rate is None else float(rate)
     if not math.isfinite(rate) or rate <= 0:
@@ -111,6 +173,8 @@ def ramp_offsets(scanner, targets, settings, *, rate=None, keep_running=lambda: 
     wait = wait or (lambda seconds: wait_for_motion(seconds, keep_running))
     # The ANC300 driver skips the output readback here: 2 commands instead of 3.
     check = getattr(scanner, 'get_offset_and_mode', scanner.get_axis_status)
+    if together and len(targets) > 1:
+        return _ramp_together(scanner, targets, starts, settings, rate, keep_running, progress, write, wait, check)
     for axis, target in targets.items():
         start = starts[axis]
         distance = abs(target - start)
@@ -122,31 +186,9 @@ def ramp_offsets(scanner, targets, settings, *, rate=None, keep_running=lambda: 
             value = target if index == count else start + (target - start) * index / count
             if not keep_running() or not wait(abs(value - previous) / rate) or not keep_running():
                 return False
-            with getattr(scanner, 'comm_lock', nullcontext()):
-                state = check(axis)
-                if not _ready_at(state, previous):
-                    time.sleep(RECHECK_S)
-                    again = check(axis)
-                    if not _ready_at(again, previous):
-                        raise RuntimeError(
-                            f'Scanner axis {axis} changed during ramp: expected {previous:.4f} V in offset '
-                            f"mode 'off', read {_state_text(state)}, then {_state_text(again)}; stopped.")
-                    print(f'Scanner axis {axis}: read {_state_text(state)} where {previous:.4f} V was '
-                          f'expected; a second read gave {_state_text(again)}, so the ramp continued.')
-                if not keep_running():
-                    return False
-                write(axis, value)
-                actual = float(scanner.get_voltage(axis))
-                if not _offset_close(actual, value):
-                    time.sleep(RECHECK_S)
-                    again = float(scanner.get_voltage(axis))
-                    if not _offset_close(again, value):
-                        raise RuntimeError(
-                            f'Scanner axis {axis} readback mismatch: requested {value:.4f} V, read back '
-                            f'{actual:.4f} V, then {again:.4f} V; ramp stopped.')
-                    print(f'Scanner axis {axis}: read back {actual:.4f} V after requesting {value:.4f} V; '
-                          f'a second read gave {again:.4f} V, so the ramp continued.')
-                    actual = again
+            actual = _verified_step(scanner, axis, previous, value, check, write, keep_running)
+            if actual is None:
+                return False
             previous = value
             if progress:
                 progress(axis, actual)
@@ -180,6 +222,8 @@ class SafeScannerMotion:
             self.motion_lock.release()
 
     def ramp_voltages(self, targets, *, relative=False, **kwargs):
+        """Ramp to ``targets`` ({axis: V}, deltas with ``relative``); kwargs: rate, keep_running,
+        progress, wait and together (ramp_offsets)."""
         if not self.motion_lock.acquire(blocking=False):
             raise RuntimeError('Scanner is already moving.')
         try:
@@ -196,24 +240,48 @@ class SafeScannerMotion:
         self.ramp_voltages({axis: val})
 
 
-def move_scanner(scanner, targets, *, keep_running=lambda: True, rate=None, progress=None, relative=False):
+def move_scanner(scanner, targets, *, keep_running=lambda: True, rate=None, progress=None, relative=False,
+                 together=False):
+    """Ramp the scanner to ``targets`` ({axis: V}, or deltas with ``relative``). ``together``:
+    all axes at once along the straight line (moves at an angle); otherwise one after the other."""
     if scanner is None:
         raise RuntimeError('Scanner is not connected.')
     if isinstance(scanner, SafeScannerMotion):
-        return scanner.ramp_voltages(targets, keep_running=keep_running, rate=rate, progress=progress, relative=relative)
+        return scanner.ramp_voltages(targets, keep_running=keep_running, rate=rate, progress=progress,
+                                     relative=relative, together=together)
     if relative:
         targets = {axis: scanner.get_voltage(axis) + delta for axis, delta in targets.items()}
     return ramp_offsets(scanner, targets, ScannerSettings(), keep_running=keep_running,
-                        rate=rate, progress=progress)
+                        rate=rate, progress=progress, together=together)
 
 
-def validate_map_scanner_targets(scanner, params, x_values, y_values):
+def read_offsets(scanner):
+    """The X and Y offsets (V) now; nothing moves."""
+    with getattr(scanner, 'comm_lock', nullcontext()):
+        values = [float(scanner.get_voltage(axis)) for axis in (1, 2)]
+    if not all(math.isfinite(value) for value in values):
+        raise RuntimeError('The scanner returned an offset that is not a number.')
+    return values
+
+
+def validate_map_scanner_targets(scanner, params, x_values, y_values, present=None):
+    """Check where a Vector or Scalar Map takes the scanner, every point, before anything moves.
+
+    The map's position axes may be in µm (the Measurement setup's calibration) and turned by an
+    angle (scanner_frame.MapScannerPlan); every point's X and Y outputs must be within the
+    scanner limits. A turned map with one position axis also moves the other scanner axis: its
+    Start point takes that axis's present offset (read here unless ``present``, (X, Y) in V, is
+    given). Returns the plan, or None when no axis moves the scanner."""
+    from scanner_frame import MapScannerPlan, POSITION_PARAMS
+    if not any(params.get(key) in POSITION_PARAMS for key in ('x_param', 'y_param')):
+        return None
+    if scanner is None:
+        raise RuntimeError('Scanner is not connected.')
+    if isinstance(scanner, SafeScannerMotion) and scanner.scanner_settings_error:
+        raise RuntimeError(scanner.scanner_settings_error)
     settings = scanner.scanner_settings if isinstance(scanner, SafeScannerMotion) else ScannerSettings()
-    for name, values in ((params['x_param'], x_values), (params['y_param'], y_values)):
-        if name.lower().startswith('position '):
-            if scanner is None:
-                raise RuntimeError('Scanner is not connected.')
-            if isinstance(scanner, SafeScannerMotion) and scanner.scanner_settings_error:
-                raise RuntimeError(scanner.scanner_settings_error)
-            for value in values:
-                settings.validate(value)
+    if present is None and MapScannerPlan.needs_present(params):
+        present = read_offsets(scanner)
+    plan = MapScannerPlan(params, present=present)
+    plan.check(x_values, y_values, settings.minimum, settings.maximum)
+    return plan

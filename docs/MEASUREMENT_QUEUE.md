@@ -45,9 +45,9 @@ and protected stays as set, for every entry of the queue:
 | Tab | In the entry | Stays as set |
 |---|---|---|
 | Dual-Gate Sweep | the axes' sweep variables (names), with the matrix a–d and V1/V2 outputs they had when the entry was made; C1/C2 start, end and points; variable order, serpentine; **Ramp gates to 0 V when complete**; exposure, settling time; filename wavelength | the sweep variables' definitions (Measurement setup); current limits, source modes, **Output on**; ramp rates; Single Spectra settings: frames per point, grating, centre wavelength, background and reference |
-| Position DGS | the Dual-Gate entry, plus the scanner raster: X/Y start, size and step, forward and return rates, position settling. The entry's start is the scan origin: the scanner ramps there from where it is | as Dual-Gate |
+| Position DGS | the Dual-Gate entry, plus the scanner raster: X/Y start, size and step, the Angle, forward and return rates, position settling. The entry's start is the scan origin: the scanner ramps there from where it is. Start, size and step keep the scanner's µm per V they were typed with (`scanner_calibration`, `{}` for volts), so a new factor in the Measurement setup leaves the scan where it was on the scanner. An entry made before 6 Dec 2026 is at 0° in volts | as Dual-Gate |
 | B/V Sweep | the swept variable, its start, end and points; the held variables and their values; field start, end and points; variable order, serpentine; exposure, settling; Faraday compensation and rotation; **End ramp to zero field** and **End ramp to ground** | the sweep variables' definitions, ramp rates, current limits, frames per point, the magnet's rate |
-| Vector Map, Scalar Map | X and Y parameter; start, end and points of each; the held variables and their values | the sweep variables' definitions, exposure and settling (shared settings), scanner and magnet settings |
+| Vector Map, Scalar Map | X and Y parameter; start, end and points of each; the Angle; the held variables and their values. Position values keep their µm per V as Position DGS's do | the sweep variables' definitions, exposure and settling (shared settings), scanner and magnet settings |
 | Capacitance, Transport | the tab's settings as its Save records them: X and Y axes (B included), ranges and points, the held variables, the voltage of an electrode held externally, settling, the field settle, **Ramp to 0 V when complete**, **Ramp the field to 0 T when complete**, the lock-in and AWG settings, comment. An entry made before B could be an axis (2 Dec 2026) has no field settings and runs as before | the electrode wiring (Electrodes and limits), the sweep variables' definitions, the magnet's field window and ramp rate ([FIELD_AXIS.md](FIELD_AXIS.md)) |
 | Single Spectra | exposure, acquisitions, accumulation: one **Acquire** of the signal | grating, centre wavelength, background and reference. After the run the tab's own exposure and acquisitions come back, so the sweeps after it keep their frames per point |
 
@@ -75,11 +75,15 @@ Press **Run queue**:
      Begin, points beyond those limits are skipped, and the queue's time
      estimate leaves them out too. Voltage-source mode, a connected uVoltDAQ for
      DAC gates and the V1/V2 outputs the entry was made with. Position DGS also
-     its raster: the scanner limit, the number of positions, the return rate;
+     its raster: every position's X and Y outputs within the scanner limit (after
+     the Angle), the number of positions, the return rate;
    - B/V Sweep and the maps: the swept and held variables, which must fix their
      outputs (at most two, Keysight or uVoltDAQ, with a connected uVoltDAQ for DAC
      gates); every gate target within the channel limits (refused, not skipped,
-     as on the tab), the scanner targets of the maps;
+     as on the tab), the scanner targets of the maps: every point's X and Y
+     outputs after the Angle. A turned map with one position axis takes the other
+     scanner axis's start from where it is when the run begins, so its own Begin
+     checks those points;
    - Capacitance and Transport: the tab's own preview checks (every electrode
      target, the lock-ins and the AWG) with the tab's wiring; with B as an axis,
      every field within the magnet's window, and a connected magnet;
@@ -269,7 +273,8 @@ json.dump(queue, open("data/queues/growing_ranges.json", "w"), indent=2)
 - In a queue with several tabs, each run moves only its own outputs; the others
   stay where the previous runs left them, within the channel limits.
 - A Position DGS entry moves the scanner to its own X/Y start, from wherever the
-  previous runs left it.
+  previous runs left it. A turned map with one position axis starts the other
+  scanner axis where the previous runs left it.
 - Between runs, Begin's ramp moves V1 before V2, so the voltage between the gates
   can briefly exceed both runs'.
 - The queue stops at the first error and holds the gates there, possibly for the

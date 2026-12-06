@@ -3,17 +3,21 @@
 Open **Position DGS** in the dashboard's left tab bar. This panel uses the same
 gate transformation, sweeps, spectra, IV plots, and reference/background options
 as Dual-Gate Sweep. Click **Use current scanner offsets** to read the ANC300
-without moving it, then choose X/Y start, size and voltage step. A zero size
+without moving it, then choose X/Y start, size and step. A zero size
 holds that scanner axis fixed. Sizes must be exact multiples of their steps;
-the endpoints are included. Coordinates are scanner **volts**, not calibrated
-physical distances.
+the endpoints are included. Start, Size and Step are in **µm** when the
+Measurement setup has the scanner's µm per V, and in scanner **volts** without
+one (see [position_motion.md](position_motion.md#microns-and-angles)). A new
+factor converts them through volts, so the scan stays where it was on the
+scanner. An **Angle** turns the scan ([below](#scans-at-an-angle)).
 
-**Size / span** is the total voltage distance from the start to the end.
+**Size / span** is the total distance from the start to the end.
 **Step** is the spacing between measured positions. For example, start 9 V,
 size 0.2 V and step 0.1 V measures 9.0, 9.1 and 9.2 V: three positions.
 The preview below the controls shows both endpoints and the total position count.
 
-The offset button copies fresh controller X/Y offsets into **Start** without
+The offset button copies fresh controller X/Y offsets into **Start** (in µm with a
+calibration, the volts alongside) without
 changing Size, Step or any hardware setting. It only reads offsets; it does not
 require the controller to be ready for movement. Readable offsets above 60 V
 are displayed, but scanning from them remains blocked by the safety check.
@@ -39,6 +43,31 @@ its DGS without moving the scanner; checking **Follow current scan pixel**
 resumes following acquisition. **Open saved position scan** also works offline
 with simulated devices and restores the file's reference/background spectra.
 
+## Scans at an angle
+
+**Angle** (since 6 Dec 2026) turns the scan about its Start point, from scanner +X
+towards +Y: the scan's X runs along the angle and its Y at 90° to it. At 0° the
+scan runs along the scanner's X and Y, as before. The scan keeps its own axes:
+Start is the first position, and the preview, the position plot, the status and
+the file give positions along the scan's axes, e.g. `X along 30° = 1.5 µm`. With a
+calibration the turn is made in µm, so the angle is the real one on the sample
+also when X and Y have different factors; without one it is made in volts.
+
+Every position's X and Y outputs are computed and checked before anything moves
+(the preview gives their ranges), against 0–60 V and the Dashboard's scanner
+limits. The first position outside them is named, for example (0.5 µm/V, Start
+X 5 µm and Y 10 µm, Angle 90°, Dashboard maximum 21.5 V):
+
+```
+Scan blocked: scanner Y would be 22.0000 V at the position X along 90° = 6 µm, Y along 180° = 10 µm (scanner 10.0000 V, 22.0000 V), outside its 0 to 21.5 V limits. Nothing was moved.
+```
+
+A turned scan moves X and Y together along straight lines
+([position_motion.md](position_motion.md#microns-and-angles)): to the first
+position at the return rate, along each line at the forward rate, back along it at
+the return rate, then a step to the next line at the forward rate. Neither output
+moves faster than the rate. A scan at 0° in µm moves as one in volts.
+
 ## Motion and limit
 
 The PSDGS safety constant is **`SCANNER_MAX_VOLTAGE = 60.0` in
@@ -55,13 +84,15 @@ The software does not change the controller mode to force movement.
 
 Each line scans X from low to high. X then ramps back to the line start **before**
 Y advances. The last line also returns X to its start; Y stays at the final line.
+(A turned scan does the same along its own axes, both outputs together.)
 The default forward/Y ramp rate is 0.5 V/s and return rate is 0.2 V/s, in steps
 no larger than the Dashboard's maximum increment (see
 [position_motion.md](position_motion.md)). Both rates (up to 5 V/s, and never
 faster than the Dashboard's maximum ramp rate) and the position settling time
 are editable.
 The tab remembers these three values for the next start (since 2 Dec 2026;
-before, every start began at the defaults). It saves them in `value_storage`,
+before, every start began at the defaults), and the Angle (since 6 Dec 2026). It
+saves them in `value_storage`,
 in a section of its own (`position_dgs`), when a scan starts, when you leave the
 tab and when the dashboard closes; the Dual-Gate settings are never saved from
 here. A saved value outside its box's range is ignored, and that box starts at
@@ -91,13 +122,16 @@ Ordinary DGS manual saves now propose names such as:
 DGS_RC_0T_0p2s_1a_1090nm_Vg_m10-10V_101x1_.h5
 DGS_RC_0T_0p2s_1a_1090nm_Vmu_m10-10V_VE_m2-2V_101x21_.h5
 PSDGS_RC_0T_0p2s_1a_1090nm_Vg_m10-10V_101x1_X9-9p2V_Y32-32p1V_3x2_.h5
+PSDGS_RC_0T_0p2s_1a_1090nm_Vg_m10-10V_101x1_X5-6um_Y10-10p5um_3x2_a30deg_.h5
 ```
 
 `m` means minus, `p` means decimal point. `RC` is the requested default filename
 label; raw spectra remain available regardless of the selected display
 processing. Gate names and voltage ranges are included only for axes containing
 more than one point; both gate point counts remain in the name. PSDGS appends X/Y
-voltage bounds and spatial grid dimensions. Exposure, acquisition count, field
+bounds (`V`, or `um` with a calibration, along the scan's own axes) and spatial
+grid dimensions, and a turned scan its angle (`a30deg`; `am30deg` for −30°).
+Exposure, acquisition count, field
 and gate axes are captured from the run, so editing the next scan does not rename
 previous data using the new scan's settings.
 
@@ -115,7 +149,9 @@ the complete suggested filename. Ordinary DGS recovery filenames are unchanged.
 | `measured_mask` | `[y, x, gate2, gate1]`; true only after a point was saved |
 | `in_limits_mask` | `[gate2, gate1]`; true for the gate points within the channel limits. The others are skipped at every position and stay NaN (see [GATE_CURRENT_PROTECTION.md](GATE_CURRENT_PROTECTION.md#channel-limits-in-gate-sweeps)) |
 | `current_ch1`, `current_ch2`, `measured_volt_ch1`, `measured_volt_ch2`, `measured_b` | `[y, x, gate2, gate1]` |
-| `x_voltages`, `y_voltages` | Requested scanner coordinates in volts |
+| `x_voltages`, `y_voltages` | Requested scanner coordinates in volts (a scan at 0° in V) |
+| `x_coords`, `y_coords` | Instead of those for a turned or calibrated scan: its own coordinates, in `scanner_unit`; each one's `axis` attribute names it, e.g. `scanner X along 30°` |
+| `scanner_x_V`, `scanner_y_V` | `[y, x]`; every position's scanner X and Y output in volts (since 6 Dec 2026, every scan) |
 | `position_readback_V` | `[y, x, axis]`; X/Y offsets read before each DGS |
 | `c1_coords`, `c2_coords`, `v1_grid`, `v2_grid` | Virtual gates and corresponding physical gate voltages |
 | `energy_axis`, `wavelength_axis` | Matching calibrated pixel coordinates, sorted by increasing energy |
@@ -125,7 +161,12 @@ the complete suggested filename. Ordinary DGS recovery filenames are unchanged.
 Datasets have labelled HDF5 dimensions and units. Unmeasured floating-point
 values are NaN. Metadata includes simulation/physical device modes, acquisition
 settings, gate transform, scanner rates, limit, run start, completion/error status,
-and available reference/background spectra. An interrupted/error file is usable;
+and available reference/background spectra. Since 6 Dec 2026 it also gives
+`scan_angle_deg`, `scanner_unit` (`V` or `µm`), `scan_pivot` (the Start point of a
+turned scan, empty at 0°), `scan_frame` (the turn and the calibration in words) and
+the Measurement setup's `scanner_calibration_json`. A file from before has none of
+them: its positions are volts along the scanner's X and Y, and the Data plotter
+reads both kinds. An interrupted/error file is usable;
 apply `measured_mask` when analysing it. The pixel selector supports up to
 1,000,000 positions (and at most 100001 coordinates per scanner axis).
 
@@ -158,3 +199,7 @@ plt.ylabel("Scanner Y offset (V)")
 plt.colorbar(label="Integrated intensity (counts)")
 plt.show()
 ```
+
+For a turned or calibrated scan, read `x_coords` and `y_coords` instead (the
+scan's own axes, in the file's `scanner_unit`), or plot against `scanner_x_V` and
+`scanner_y_V` for the scanner's own axes.

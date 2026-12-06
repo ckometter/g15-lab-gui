@@ -23,7 +23,8 @@ from limits_helpers import use_setup
 from window_helpers import close_window, dispose
 from measurements.setup_window import hub as setup_hub
 from measurements.position_tab import PositionTab
-from scanner_safety import MAX_RAMP_RATE
+from scanner_frame import ScannerCalibration
+from scanner_safety import MAX_RAMP_RATE, ScannerSettings
 from station_devices import configure_device, remove_device
 
 
@@ -1193,7 +1194,8 @@ class DashboardWorkflowTests(unittest.TestCase):
         window.scan_inputs['settle'].setValue(0.5)
         window.save_storage()
         saved = json.loads(storage.read_text())
-        self.assertEqual(saved.pop('position_dgs'), {'move_rate': 0.8, 'return_rate': 0.6, 'settle': 0.5})
+        self.assertEqual(saved.pop('position_dgs'), {'move_rate': 0.8, 'return_rate': 0.6, 'settle': 0.5,
+                                                     'angle': 0.0})
         self.assertEqual(saved, others)  # the Dual-Gate settings it inherits are not its to save
         # Leaving the tab saves them too.
         self.dashboard.tab_widget.setCurrentIndex(7)
@@ -1249,6 +1251,106 @@ class DashboardWorkflowTests(unittest.TestCase):
         saved = json.loads((self.directory / 'value_storage').read_text())['position_dgs']
         self.assertEqual(saved['return_rate'], 0.4)
         self.errors.assert_not_called()
+
+    def map_over_scanner(self, window):
+        """A Vector or Scalar Map over the scanner: X 10 to 12, Y 20 to 21 (V without a calibration)."""
+        window.x_param_cb.setCurrentText('position X')
+        window.y_param_cb.setCurrentText('position Y')
+        for box, value in ((window.x_start_spin, 10.0), (window.x_end_spin, 12.0),
+                           (window.y_start_spin, 20.0), (window.y_end_spin, 21.0)):
+            box.setValue(value)
+
+    def test_vector_map_turns_its_position_axes_and_shows_them_in_microns(self):
+        window = self.dashboard.pl_map_window
+        self.map_over_scanner(window)
+        self.assertEqual(window.scan_headers['x'].text(), 'X (V)')
+        self.type_and_enter(window.angle_spin, '30')
+        self.assertEqual(window.angle_spin.value(), 30)
+        self.assertIn("The map's X runs along 30° and its Y along 120°", window.scan_frame_label.text())
+        # A µm per V in the Measurement setup: the boxes show the same volts in µm.
+        use_setup(self, scanner=ScannerCalibration(0.5, 0.25))
+        setup_hub().changed.emit()
+        self.assertEqual([box.value() for box in (window.x_start_spin, window.x_end_spin,
+                                                  window.y_start_spin, window.y_end_spin)], [5.0, 6.0, 5.0, 5.25])
+        self.assertEqual(window.scan_headers['x'].text(), 'X (µm)')
+        self.assertIn('Scanner positions in µm (X 0.5 µm/V, Y 0.25 µm/V)', window.scan_frame_label.text())
+        self.assertEqual(window.scan_axis_label('position X'), 'position X along 30° (µm)')
+        self.assertEqual(window.scanner_params(), {'angle': 30.0,
+                                                   'scanner_calibration': {'x_um_per_V': 0.5, 'y_um_per_V': 0.25}})
+        window.save_storage()
+        saved = json.loads((self.directory / 'value_storage').read_text())['photoluminescence_map']
+        self.assertEqual((saved['x_start'], saved['angle'], saved['scanner_calibration']),
+                         (5.0, 30.0, {'x_um_per_V': 0.5, 'y_um_per_V': 0.25}))
+
+    def test_position_dgs_scans_at_an_angle_in_microns_and_checks_every_position_first(self):
+        from measurements.Dual_gate_sweep_gui import MainWindow
+        window = self.dashboard.position_dgs_window
+        scanner = self.station.piezo300
+        use_setup(self, scanner=ScannerCalibration(0.5, 0.5))
+        setup_hub().changed.emit()
+        self.assertEqual(window.scan_headers['start'].text(), 'Start (µm)')
+        scanner._write_voltage_step(1, 10.)
+        scanner._write_voltage_step(2, 20.)
+        window.read_origin_btn.click()
+        self.assertEqual((window.scan_inputs['x_start'].value(), window.scan_inputs['y_start'].value()), (5.0, 10.0))
+        self.assertIn('X=5 µm (10 V), Y=10 µm (20 V)', window.scan_info.text())
+        self.type_and_enter(window.scan_inputs['angle'], '90')
+        for key, text in (('x_size', '1'), ('x_step', '0.5'), ('y_size', '0.5'), ('y_step', '0.5')):
+            self.type_and_enter(window.scan_inputs[key], text)
+        preview = window.scan_preview.text()
+        self.assertIn('X along 90°: 5 → 6 µm (3 positions)', preview)
+        self.assertIn('Y along 180°: 10 → 10.5 µm (2 positions)', preview)
+        self.assertIn('Scanner X 9.0000 to 10.0000 V, Y 20.0000 to 22.0000 V', preview)
+        with patch.object(MainWindow, 'begin_sweep') as begin:  # the scan passes its checks, then stops here
+            window.begin_sweep()
+        begin.assert_called_once()
+        self.errors.assert_not_called()
+        scan = window._pending_scan
+        np.testing.assert_allclose(scan['x_V'], [[10, 10, 10], [9, 9, 9]])  # along +Y, then a line towards -X
+        np.testing.assert_allclose(scan['y_V'], [[20, 21, 22], [20, 21, 22]])
+        self.assertEqual(json.loads((self.directory / 'value_storage').read_text())['position_dgs']['angle'], 90)
+        # A position beyond the Dashboard's scanner limits refuses the scan before anything moves.
+        scanner.configure_motion(ScannerSettings(maximum=21.5))
+        with patch.object(MainWindow, 'begin_sweep') as begin, patch.object(scanner, '_write_voltage_step') as write:
+            window.begin_sweep()
+        begin.assert_not_called()
+        write.assert_not_called()
+        self.assertTrue(window.status_lbl.text().startswith(
+            'Scan blocked: scanner Y would be 22.0000 V at the position X along 90° = 6 µm'), window.status_lbl.text())
+        self.errors.assert_called_once()
+
+    def test_queued_scans_keep_their_volts_when_the_scanner_factor_changes(self):
+        adapter = self.dashboard.queue_adapters['vector_map']
+        window = self.dashboard.pl_map_window
+        self.map_over_scanner(window)
+        window.angle_spin.setValue(30.0)
+        entry = adapter.capture()
+        self.assertEqual((entry['angle'], entry['scanner_calibration']), (30.0, {}))
+        self.assertIn(' · turned 30°', adapter.summary(entry))
+        use_setup(self, scanner=ScannerCalibration(0.5, 0.25))
+        setup_hub().changed.emit()
+        shown = adapter.for_tab(entry)
+        self.assertEqual([shown[key] for key in ('x_start', 'x_end', 'y_start', 'y_end')], [5.0, 6.0, 5.0, 5.25])
+        self.assertIn('µm', adapter.summary(shown))
+        self.assertEqual(adapter.problems(entry), [])
+        # Queued before 6 Dec 2026: at 0°, in V.
+        old = {key: value for key, value in entry.items() if key not in ('angle', 'scanner_calibration')}
+        self.assertEqual(adapter.problems(old), [])
+        shown = adapter.for_tab(old)
+        self.assertEqual((shown['angle'], shown['x_start']), (0.0, 5.0))
+        self.assertNotIn('turned', adapter.summary(old))
+        # Position DGS: an old scan in V, shown in µm; a turned one is refused where it leaves the limits.
+        position_dgs = self.dashboard.queue_adapters['position_dgs']
+        old_scan = dict(x_start=10.0, x_size=1.0, x_step=0.5, y_start=20.0, y_size=0.0, y_step=0.1,
+                        move_rate=0.5, return_rate=0.2, settle=0.2)
+        shown = position_dgs.scan_for_tab(old_scan)
+        self.assertEqual([shown[key] for key in ('x_start', 'x_size', 'x_step', 'y_start', 'angle')],
+                         [5.0, 0.5, 0.25, 5.0, 0.0])
+        self.assertEqual(position_dgs.scan_problems(old_scan), [])
+        problems = position_dgs.scan_problems(dict(old_scan, angle=90.0, x_size=50.0, x_step=10.0))
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith('Scan blocked: scanner Y would be 80.0000 V at the position X along '
+                                               '90° = 20 µm'), problems[0])
 
     def test_position_dgs_offset_button_reads_fresh_values_without_movement_or_mode_query(self):
         window = self.dashboard.position_dgs_window

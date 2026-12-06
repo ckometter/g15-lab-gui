@@ -2,9 +2,15 @@ import os
 import json
 import math
 from PyQt6 import QtWidgets, QtCore, QtGui
+import measurement_setup as ms
+from scanner_frame import ANGLE_LIMIT, AXES, angle_text, convert_lengths, normal_angle
 from scanner_safety import ScannerSettings
 from drivers.attocube_anc150 import MAX_AMPLITUDE, MAX_FREQUENCY
 from measurements.position_motion import ERROR_STYLE, PositionMotionControls
+from measurements.setup_window import hub as setup_hub
+
+# The scanner arrows: (axis, direction, button attribute).
+SCANNER_ARROWS = (('x', -1, 's_btn_left'), ('x', 1, 's_btn_right'), ('y', -1, 's_btn_down'), ('y', 1, 's_btn_up'))
 
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -186,12 +192,18 @@ class PositionTab(PositionMotionControls, QtWidgets.QWidget):
         self.magnet_ramping = False
         self.magnet_worker = None
         self._scanner_states = {}
+        self._scanner_ready = {}  # axis -> (ready to move, offset V) at the last readback
         self._scanner_command_error = ""
         self.scanner_worker = None
         self.stepper_worker = None
         self._stepper_error = ''
+        # Positions in µm with the Measurement setup's µm per V, else in V.
+        self.scanner_calibration = ms.scanner_calibration()
+        self.calibration_marks = {}  # Calibrate: 'A'/'B' -> (X, Y) in V
+        self.calibration_dialog = None
         self.setup_ui()
         self.load_storage()
+        setup_hub().changed.connect(self.on_setup_changed)
 
         # Initialize magnet UI values
         if self.magnet_controller is not None:
@@ -237,8 +249,6 @@ class PositionTab(PositionMotionControls, QtWidgets.QWidget):
             for axis, number in (('x', 1), ('y', 2)):
                 label = getattr(self, f'v{axis}_label')
                 spin = getattr(self, f'v{axis}_set_spin')
-                negative, positive = ((self.s_btn_left, self.s_btn_right) if axis == 'x'
-                                      else (self.s_btn_down, self.s_btn_up))
                 try:
                     if controller is None:
                         raise RuntimeError('not connected')
@@ -248,37 +258,115 @@ class PositionTab(PositionMotionControls, QtWidgets.QWidget):
                     if not math.isfinite(offset) or not math.isfinite(output) or not 0 <= offset <= 150:
                         raise ValueError('invalid voltage readback')
                     self._scanner_states[axis] = state
-                    label.setText(f"V{axis}: {offset:.3f} V")
+                    label.setText(self.scanner_position_text(axis, offset))
                     label.setToolTip(f"Controller DC offset: {offset:.3f} V; measured output: {output:.3f} V; mode: {state['mode']}")
                     if not spin.hasFocus() and not self.scanner_moving():
                         spin.blockSignals(True)
-                        spin.setValue(offset)
+                        spin.setValue(self.scanner_in_unit(axis, offset))
                         spin.blockSignals(False)
                     offset_ready = state['mode'] == 'off'
                     ready = offset_ready and not self.scanner_moving()
                     spin.setEnabled(ready)
-                    settings = getattr(controller, 'scanner_settings', ScannerSettings())
-                    negative.setEnabled(ready and offset > settings.minimum)
-                    positive.setEnabled(ready and offset < settings.maximum)
+                    self._scanner_ready[axis] = (ready, offset)
                     mode_text = "offset enabled" if offset_ready else f"mode {state['mode']}"
                     messages.append(f"{axis.upper()}: output {output:.3f} V, {mode_text}")
                     if not offset_ready:
                         messages.append(f"{axis.upper()} is not in offset mode; controls disabled")
                 except Exception as exc:
                     self._scanner_states.pop(axis, None)
+                    self._scanner_ready.pop(axis, None)
                     label.setText(f"V{axis}: unavailable")
                     label.setToolTip(str(exc))
                     spin.setEnabled(False)
                     spin.lineEdit().setText('Unavailable')
-                    negative.setEnabled(False)
-                    positive.setEnabled(False)
                     messages.append(f"{axis.upper()}: {exc}")
+            self.update_scanner_arrows()
             prefix = 'SIMULATED ANC300' if getattr(controller, 'simulated', False) else 'ANC300 readback'
             self.scanner_status.setText(prefix + '\n' + '\n'.join(messages)
                                         + ('\n' + self._scanner_command_error if self._scanner_command_error else ''))
         finally:
             if lock is not None:
                 lock.release()
+
+    def scanner_position_now(self):
+        """(X, Y) offsets in V, read now (Calibrate's marks). RuntimeError while the scanner moves
+        or cannot be read."""
+        motion_lock = getattr(self.scanner_controller, 'motion_lock', None)
+        if self.scanner_moving() or (motion_lock is not None and motion_lock.locked()):
+            raise RuntimeError('The scanner is moving: mark it once it has stopped.')
+        self._scanner_states = {}
+        self.refresh_scanner_readbacks()
+        states = [self._scanner_states.get(axis) for axis in AXES]
+        if any(state is None for state in states):
+            raise RuntimeError('The scanner offsets cannot be read now; see the scanner status.')
+        return tuple(float(state['offset']) for state in states)
+
+    def arrows_turned(self):
+        """True when the arrow angle turns the scanner arrows off the X and Y axes."""
+        return math.fmod(self.s_angle_spin.value(), 360.0) != 0.0
+
+    def arrow_heading(self, axis, direction):
+        """Where an arrow moves the scanner: degrees from +X towards +Y."""
+        return normal_angle(self.s_angle_spin.value() + (90.0 if axis == 'y' else 0.0)
+                            + (180.0 if direction < 0 else 0.0))
+
+    def update_scanner_arrows(self):
+        """At 0° an arrow moves its own axis and is off at that axis's limit, as before 6 Dec 2026.
+        Turned, every arrow moves both outputs together and is on while both can move; the move
+        itself refuses a target outside the limits."""
+        settings = getattr(self.scanner_controller, 'scanner_settings', ScannerSettings())
+        turned = self.arrows_turned()
+        both_ready = all((self._scanner_ready.get(axis) or (False, None))[0] for axis in AXES)
+        for axis, direction, name in SCANNER_ARROWS:
+            button = getattr(self, name)
+            if turned:
+                button.setEnabled(both_ready)
+                button.setToolTip(f"Moves the step size along {angle_text(self.arrow_heading(axis, direction))}: "
+                                  "X and Y ramp together along the line.")
+                continue
+            ready, offset = self._scanner_ready.get(axis) or (False, None)
+            button.setEnabled(bool(ready) and (offset > settings.minimum if direction < 0
+                                                else offset < settings.maximum))
+            button.setToolTip(f"Moves {axis.upper()} alone by the step size.")
+
+    def on_setup_changed(self):
+        """The Measurement setup changed: a new µm per V converts every scanner box (each keeps
+        its volts) and shows positions in the new unit."""
+        new = ms.scanner_calibration()
+        old = self.scanner_calibration_in_use()
+        if new == old:
+            return
+        try:
+            step = float(self.s_step_size_edit.text())
+        except ValueError:
+            step = None
+        self.change_scanner_calibration(new)
+        if step is not None and math.isfinite(step):
+            self.s_step_size_edit.setText(f"{float(convert_lengths(step, 'x', old, new)):.6g}")
+        self.refresh_scanner_readbacks()
+        if self.calibration_dialog is not None:
+            self.calibration_dialog.refresh()
+
+    def apply_scanner_units(self):
+        """The motion boxes, the step size and the set boxes in the scanner unit (µm or V)."""
+        super().apply_scanner_units()
+        unit = self.scanner_unit()
+        micron = unit != 'V'
+        if hasattr(self, 's_step_unit'):
+            self.s_step_unit.setText(unit)
+        for axis in AXES:
+            spin = getattr(self, f'v{axis}_set_spin', None)
+            if spin is None:
+                continue
+            spin.blockSignals(True)
+            spin.setDecimals(4 if micron else 3)
+            if micron:
+                spin.setRange(-1e6, 1e6)
+            else:
+                spin.setRange(-10000.0, 10000.0)
+            spin.setSuffix(f" {unit}")
+            spin.blockSignals(False)
+            spin.setToolTip(f"Type a {axis.upper()} position in {unit} and press Enter: the scanner ramps there.")
 
     @staticmethod
     def show_stepper_setting(label, text, problem=""):
@@ -539,6 +627,17 @@ class PositionTab(PositionMotionControls, QtWidgets.QWidget):
         self.s_step_size_edit = QtWidgets.QLineEdit("0.1")
         self.s_step_size_edit.setValidator(QtGui.QDoubleValidator(bottom=0))
         scanner_step_layout.addWidget(self.s_step_size_edit)
+        self.s_step_unit = QtWidgets.QLabel("V")
+        scanner_step_layout.addWidget(self.s_step_unit)
+        # The arrows' angle: 0° moves X or Y alone; another angle turns all four arrows.
+        scanner_angle_layout = QtWidgets.QHBoxLayout()
+        scanner_angle_layout.addWidget(QtWidgets.QLabel("Arrows along:"))
+        self.s_angle_spin = self.angle_box(
+            "0°: X ← → and Y ↑ ↓ move X or Y alone. Another angle turns all four arrows: X → moves "
+            "along it, Y ↑ at 90° to it, and both outputs ramp together along the line.")
+        self.s_angle_spin.valueChanged.connect(lambda _value: self.update_scanner_arrows())
+        scanner_angle_layout.addWidget(self.s_angle_spin)
+        scanner_angle_layout.addStretch(1)
         
         # Voltage display (below step size)
         scanner_volt_layout = QtWidgets.QGridLayout()
@@ -595,6 +694,7 @@ class PositionTab(PositionMotionControls, QtWidgets.QWidget):
         scanner_group_layout = QtWidgets.QVBoxLayout()
         scanner_group_layout.addWidget(scanner_cross_widget) # Buttons on top
         scanner_group_layout.addLayout(scanner_step_layout) # Then step size
+        scanner_group_layout.addLayout(scanner_angle_layout)  # and the arrows' angle
         scanner_group_layout.addLayout(scanner_volt_layout) # Then voltage inputs
         self.scanner_status = QtWidgets.QLabel("Reading ANC300 voltages...")
         self.scanner_status.setWordWrap(True)
@@ -757,6 +857,8 @@ class PositionTab(PositionMotionControls, QtWidgets.QWidget):
                                   relative=delta is not None)
 
     def move_scanner(self, axis: str, direction: int):
+        """One arrow click: the step size (in the scanner unit) along the arrow. At 0° only that
+        axis moves; turned, both ramp together along the arrow's direction."""
         try:
             step = float(self.s_step_size_edit.text())
             if not math.isfinite(step) or step <= 0 or direction not in (-1, 1):
@@ -764,7 +866,11 @@ class PositionTab(PositionMotionControls, QtWidgets.QWidget):
         except ValueError as exc:
             self.scanner_status.setText(str(exc))
             return
-        self._change_scanner_voltage(axis.lower(), delta=direction * step)
+        axis = axis.lower()
+        if self.arrows_turned():
+            self.start_scanner_motion_towards(step, self.arrow_heading(axis, direction))
+            return
+        self._change_scanner_voltage(axis, delta=direction * self.scanner_volts(axis, step))
 
     def set_scanner_voltage(self, axis: str, target_volt: float):
         self._change_scanner_voltage(axis.lower(), target=target_volt)
@@ -772,12 +878,12 @@ class PositionTab(PositionMotionControls, QtWidgets.QWidget):
     def on_scanner_vx_enter(self):
         if hasattr(self, 'vx_set_spin'):
             val = self.vx_set_spin.value()
-            self.set_scanner_voltage('x', val)
+            self.set_scanner_voltage('x', self.scanner_volts('x', val))
 
     def on_scanner_vy_enter(self):
         if hasattr(self, 'vy_set_spin'):
             val = self.vy_set_spin.value()
-            self.set_scanner_voltage('y', val)
+            self.set_scanner_voltage('y', self.scanner_volts('y', val))
 
     def on_reset_scanner_clicked(self):
         if self.scanner_controller is None or getattr(self.scanner_controller, 'simulated', True):
@@ -833,6 +939,10 @@ class PositionTab(PositionMotionControls, QtWidgets.QWidget):
                 if "position" in data:
                     magnet_setpoint = data["position"].get("magnet_setpoint", 0.0)
                     magnet_ramp_rate = data["position"].get("magnet_ramp_rate", 0.0083)
+                    angle = data["position"].get("scanner_arrow_angle", 0.0)
+                    if (isinstance(angle, (int, float)) and not isinstance(angle, bool)
+                            and math.isfinite(angle) and abs(angle) <= ANGLE_LIMIT):
+                        self.s_angle_spin.setValue(float(angle))
         except Exception as e:
             print(f"Error loading value_storage in PositionTab: {e}")
         # Saved offsets describe an old session, not the controller's present
@@ -861,6 +971,7 @@ class PositionTab(PositionMotionControls, QtWidgets.QWidget):
                 data["position"]["scanner_safety"] = asdict(self.scanner_controller.scanner_settings)
             data["position"]["magnet_setpoint"] = self.magnet_setpoint.value()
             data["position"]["magnet_ramp_rate"] = self.magnet_ramp_rate.value()
+            data["position"]["scanner_arrow_angle"] = self.s_angle_spin.value()
             with open(storage_path, "w") as f:
                 json.dump(data, f, indent=4)
             return True

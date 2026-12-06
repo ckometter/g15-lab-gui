@@ -1,5 +1,6 @@
 """The Measurement setup: the sample name, the data folder, the channel limits, how each output
-ramps, the sweep variables and how far and fast a sweep may take the magnet's field.
+ramps, the sweep variables, how far and fast a sweep may take the magnet's field and the scanner's
+µm per V (scanner_frame.ScannerCalibration).
 
 These belong to the sample and the cooldown, not to a tab, so they are set in one place:
 the dashboard asks for them when it opens from the Device Manager (filled in with the last
@@ -23,14 +24,15 @@ import numpy as np
 import channel_limits as cl
 import measurement_data_paths
 import sweep_variables as sv
+from scanner_frame import ScannerCalibration
 from gate_safety import (DEFAULT_GATE_RAMP_RATE_V_PER_S, GATE_CURRENT_COMPLIANCE_A,
                          validate_current_compliance)
 
 SETUP_FILENAME = "measurement_setup.json"
 CODE_DIR = Path(__file__).resolve().parent
 # 2: with the sweep variables, 3: with the ramp rates and current limits (27 Nov 2026), 4: with the
-# magnet's field window and ramp rate (2 Dec 2026)
-VERSION = 4
+# magnet's field window and ramp rate (2 Dec 2026), 5: with the scanner's µm per V (6 Dec 2026)
+VERSION = 5
 RAMP_RATE_RANGE_V_PER_S = (1e-4, 10.0)
 KEYSIGHT_OUTPUTS = ("smu:1", "smu:2")
 # The magnet (drivers/oxford_magnet.py): ±15 T, at most 1.05 T/min (OxfordMagnet.MAX_SWEEP_RATE_LOW_B).
@@ -139,6 +141,7 @@ class MeasurementSetup:
     variables: sv.Variables = field(default_factory=sv.Variables)
     outputs: OutputSettings = field(default_factory=OutputSettings)
     magnet: MagnetSettings = field(default_factory=MagnetSettings)
+    scanner: ScannerCalibration = field(default_factory=ScannerCalibration)
 
     def __post_init__(self):
         object.__setattr__(self, "sample_name", " ".join(str(self.sample_name or "").split()))
@@ -150,7 +153,8 @@ class MeasurementSetup:
     def to_dict(self):
         return {"version": VERSION, "sample_name": self.sample_name, "data_folder": self.data_folder,
                 "channel_limits": self.limits.to_dict(), "sweep_variables": self.variables.to_list(),
-                "output_settings": self.outputs.to_dict(), "magnet": self.magnet.to_dict()}
+                "output_settings": self.outputs.to_dict(), "magnet": self.magnet.to_dict(),
+                "scanner": self.scanner.to_dict()}
 
     @classmethod
     def from_dict(cls, data):
@@ -162,7 +166,8 @@ class MeasurementSetup:
         return cls(name, folder, cl.ChannelLimits.from_dict(data.get("channel_limits", {})),
                    sv.Variables.from_list(data.get("sweep_variables", [])),
                    OutputSettings.from_dict(data.get("output_settings", {})),
-                   MagnetSettings.from_dict(data.get("magnet", {})))
+                   MagnetSettings.from_dict(data.get("magnet", {})),
+                   ScannerCalibration.from_dict(data.get("scanner", {})))
 
     def file_attributes(self):
         """What every data file records about the setup it ran with."""
@@ -170,7 +175,9 @@ class MeasurementSetup:
                 "channel_limits_json": json.dumps(self.limits.to_dict(), sort_keys=True),
                 "sweep_variables_json": json.dumps(self.variables.to_list()),
                 "output_settings_json": json.dumps(self.outputs.to_dict(), sort_keys=True),
-                "magnet_settings_json": json.dumps(self.magnet.to_dict(), sort_keys=True)}
+                "magnet_settings_json": json.dumps(self.magnet.to_dict(), sort_keys=True),
+                # The scanner's µm per V, {} for none (positions then in V); since 6 Dec 2026.
+                "scanner_calibration_json": json.dumps(self.scanner.to_dict(), sort_keys=True)}
 
 
 def code_folder(code_dir=None):
@@ -326,6 +333,10 @@ def load_setup(code_dir=None):
             notes.append("The Measurement setup now also holds how far and how fast Capacitance and Transport "
                          f"may take the magnet's field when B is an axis: ±{DEFAULT_MAX_FIELD_T:g} T at "
                          f"{DEFAULT_FIELD_RATE_T_PER_MIN:g} T/min to start with.")
+        if "scanner" not in data:
+            # Saved before the scanner had a calibration: none, so its positions stay in volts.
+            notes.append("It also holds the scanner's µm per V now. There is none yet, so scanner positions "
+                         "stay in volts; set it under Scanner, or with Calibrate in the Dashboard.")
         if not notes:
             return setup, ""
         return setup, " ".join(notes) + " Check them before you measure."
@@ -399,6 +410,11 @@ def current_limit(output):
 def magnet():
     """The magnet's field window and ramp rate: the setup's, or the defaults without one."""
     return _current.magnet if _current is not None else MagnetSettings()
+
+
+def scanner_calibration():
+    """The scanner's µm per V (scanner_frame.ScannerCalibration); none without a setup."""
+    return _current.scanner if _current is not None else ScannerCalibration()
 
 
 def apply_output_settings(station):

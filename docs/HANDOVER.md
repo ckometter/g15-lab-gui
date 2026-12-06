@@ -24,6 +24,8 @@ until it is restarted.
 |---|---|
 | **B as an axis** of Capacitance and Transport: the magnet ramps to each field and waits, then the gates move. The Measurement setup holds the field window and ramp rate. Every file records the field | [FIELD_AXIS.md](FIELD_AXIS.md) |
 | **Live Keysight current** in the Gates panel: about every second while it is open, also during a move | [GATES_PANEL.md](GATES_PANEL.md#the-keysights-current) |
+| **Scanner increment up to 10 V** (was 1 V); a large increment moves the scanner in jumps | [position_motion.md](position_motion.md) |
+| **Scanner at any angle, in µm**: the Measurement setup holds the scanner's µm per V, and Calibrate in the Dashboard measures it. The Dashboard's arrows turn, and a Move row goes any distance in any direction. Vector Map, Scalar Map and Position DGS scan at an angle, every position checked before anything moves | [position_motion.md](position_motion.md#microns-and-angles), [POSITION_DGS.md](POSITION_DGS.md#scans-at-an-angle) |
 
 ## Check before the next measurement
 
@@ -40,6 +42,10 @@ until it is restarted.
 - **B as an axis has only been used with the simulated magnet.** After the update the
   Measurement setup opens with a note: set the field window and rate there (±1 T at
   0.5 T/min to start with). Watch the first ramps on the magnet's own display.
+- **The scanner at an angle and in µm has only been used with the simulated ANC300**
+  (6 Dec 2026). Until a µm per V is set, positions stay in volts, and at 0° scans
+  and arrows move as before. Try a short turned move and a small turned scan first,
+  and watch both outputs: they ramp together.
 
 ## Running on the lab PC
 

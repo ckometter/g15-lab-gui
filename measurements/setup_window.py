@@ -16,6 +16,7 @@ import measurement_setup as ms
 import sweep_variables as sv
 from gate_safety import GATE_CURRENT_COMPLIANCE_A
 from measurement_data_paths import is_network_path
+from scanner_frame import AXES, FACTOR_DECIMALS, FACTOR_RANGE, ScannerCalibration
 from theme import SCIENTIFIC_THEME_QSS
 
 NOTE_STYLE = ("background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; "
@@ -27,9 +28,12 @@ COEFFICIENT_WIDTH = 86
 
 
 class SetupHub(QtCore.QObject):
-    """Tells every tab when the setup changed, and asks the dashboard to open the window."""
+    """Tells every tab when the setup changed, and asks the dashboard to open the window.
+    ``scanner_calibration_proposed(calibration, note)``: Calibrate in the Dashboard measured the
+    scanner's µm per V; the dashboard opens the window with it filled in, to keep or not."""
     changed = QtCore.pyqtSignal()
     edit_requested = QtCore.pyqtSignal()
+    scanner_calibration_proposed = QtCore.pyqtSignal(object, str)
 
 
 _hub = None
@@ -76,10 +80,11 @@ def _same_folder(first, second):
 
 
 class MeasurementSetupDialog(QtWidgets.QDialog):
-    """Sample name, data folder, channel limits, the magnet's field window and ramp rate, and the
-    sweep variables, filled in with ``setup``.
+    """Sample name, data folder, channel limits, the magnet's field window and ramp rate, the
+    scanner's µm per V and the sweep variables, filled in with ``setup``.
 
-    ``focus``: 'smu' or 'dac' marks that instrument's rows (it just connected). ``setpoints``:
+    ``focus``: 'smu' or 'dac' marks that instrument's rows (it just connected); 'scanner' the
+    scanner's µm per V (Calibrate proposes it). ``setpoints``:
     {output: V} shown in the Now column, red when outside the limits being entered.
     After accept(), ``result_setup`` holds the new MeasurementSetup.
     """
@@ -211,6 +216,45 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
         self.max_field_box.valueChanged.connect(self.refresh)
         layout.addWidget(self.magnet_group)
 
+        # The scanner's µm per V: with it, scanner positions, ranges and steps are in µm.
+        self.scanner_group = QtWidgets.QGroupBox("Scanner (the ANC300's X and Y offsets)")
+        column = QtWidgets.QVBoxLayout(self.scanner_group)
+        row = QtWidgets.QHBoxLayout()
+        self.scanner_boxes = {}
+        for axis in AXES:
+            factor = getattr(setup.scanner, f"{axis}_um_per_V")
+            box = QtWidgets.QDoubleSpinBox()
+            box.setRange(0.0, FACTOR_RANGE[1])
+            box.setDecimals(FACTOR_DECIMALS)
+            box.setSingleStep(0.01)
+            box.setSuffix(" µm/V")
+            box.setSpecialValueText("none")
+            box.setKeyboardTracking(False)
+            box.setValue(factor or 0.0)
+            box.setToolTip(f"How far the scanner's {axis.upper()} moves per volt of its offset, in µm "
+                           f"({FACTOR_RANGE[0]:g} to {FACTOR_RANGE[1]:g}); 0 shows none. Calibrate in the "
+                           "Dashboard measures it on a feature of known length.")
+            label = QtWidgets.QLabel(f"{axis.upper()}:")
+            if focus == "scanner":
+                label.setStyleSheet("font-weight: bold; color: #1d4ed8;")
+            row.addWidget(label)
+            row.addWidget(box)
+            self.scanner_boxes[axis] = box
+        self.scanner_same = QtWidgets.QCheckBox("Y the same as X")
+        self.scanner_same.setToolTip("One factor for both axes; untick it if X and Y move differently.")
+        self.scanner_same.setChecked(setup.scanner.x_um_per_V == setup.scanner.y_um_per_V)
+        row.addWidget(self.scanner_same)
+        row.addStretch(1)
+        column.addLayout(row)
+        self.scanner_note = QtWidgets.QLabel()
+        self.scanner_note.setWordWrap(True)
+        column.addWidget(self.scanner_note)
+        self.scanner_same.toggled.connect(self.follow_scanner_x)
+        self.scanner_boxes["x"].valueChanged.connect(self.follow_scanner_x)
+        self.scanner_boxes["y"].valueChanged.connect(self.refresh)
+        self.follow_scanner_x()
+        layout.addWidget(self.scanner_group)
+
         self.difference_group = QtWidgets.QGroupBox("Difference limits (optional)")
         column = QtWidgets.QVBoxLayout(self.difference_group)
         hint = QtWidgets.QLabel("|A − B| ≤ X V: for two gates that overlap, or across a gate dielectric "
@@ -283,6 +327,21 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
         box.setValue(value)
         box.setToolTip(tooltip)
         return box
+
+    def follow_scanner_x(self, *args):
+        """With 'Y the same as X' ticked, Y takes X's µm per V and cannot be typed in."""
+        same = self.scanner_same.isChecked()
+        self.scanner_boxes["y"].setEnabled(not same)
+        if same and self.scanner_boxes["y"].value() != self.scanner_boxes["x"].value():
+            self.scanner_boxes["y"].setValue(self.scanner_boxes["x"].value())  # refreshes
+        self.refresh()
+
+    def scanner_calibration(self):
+        """The ScannerCalibration in the Scanner boxes; ValueError when only one has a factor."""
+        x_factor, y_factor = (self.scanner_boxes[axis].value() or None for axis in AXES)
+        if (x_factor is None) != (y_factor is None):
+            raise ValueError("Scanner: give X and Y each a µm per V, or neither (positions then stay in volts).")
+        return ScannerCalibration(x_factor, y_factor)
 
     def add_difference_row(self, limit=None):
         widget = QtWidgets.QWidget()
@@ -408,7 +467,7 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
                                     tuple((output, box.value() / 1e9) for output, box in self.current_boxes.items()))
         magnet = ms.MagnetSettings(self.max_field_box.value(), self.field_rate_box.value())
         return ms.MeasurementSetup(self.sample_edit.text(), self.data_folder_value(), limits, variables, outputs,
-                                   magnet)
+                                   magnet, self.scanner_calibration())
 
     def refresh(self, *args):
         if not hasattr(self, "error_label"):
@@ -435,6 +494,17 @@ class MeasurementSetupDialog(QtWidgets.QDialog):
         self.folder_note.setText(text)
         rate = self.field_rate_box.value()
         self.field_rate_note.setText(f"= {rate / 60 * 1e3:.3g} mT/s; 1 T takes {1 / rate:.3g} min")
+        x_factor, y_factor = (self.scanner_boxes[axis].value() for axis in AXES)
+        if x_factor and y_factor:
+            self.scanner_note.setText(
+                f"1 V moves X {x_factor:g} µm and Y {y_factor:g} µm. Scanner positions, ranges and steps are "
+                "then in µm, with volts alongside; its limits, ramp rate and increment stay in volts. A new "
+                "factor changes the µm the tabs show, not where their scans go.")
+        elif not x_factor and not y_factor:
+            self.scanner_note.setText("None: scanner positions, ranges and steps are in V. Calibrate in the "
+                                      "Dashboard measures it.")
+        else:
+            self.scanner_note.setText("")
         for output, label in self.now_labels.items():
             value = self.setpoints.get(output)
             if value is None:

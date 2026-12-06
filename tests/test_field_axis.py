@@ -70,7 +70,7 @@ class MagnetSettingsTests(unittest.TestCase):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.addCleanup(ms.reset)
         setup = ms.MeasurementSetup("G15", magnet=ms.MagnetSettings(3.0, 0.2))
-        self.assertEqual(setup.to_dict()["version"], 4)
+        self.assertEqual(setup.to_dict()["version"], 5)
         self.assertEqual(ms.MeasurementSetup.from_dict(setup.to_dict()), setup)
         self.assertEqual(json.loads(setup.file_attributes()["magnet_settings_json"]),
                          {"max_field_T": 3.0, "ramp_rate_T_per_min": 0.2})

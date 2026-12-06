@@ -26,7 +26,10 @@ from measurement_data_paths import dated_measurement_filename, measurement_data_
 from dgs_gate_outputs import is_dac_output, validate_gate_output_targets
 from measurements.dgs_queue import DualGateQueueAdapter
 from measurements.queue_panel import QueueAdapter
-from position_dgs import MAX_SCAN_POSITIONS, scan_axis
+from measurements.map_scanner_frame import converted_settings, map_axis_unit, stored_calibration
+from position_dgs import (check_scan_volts, converted_scan, plain_scan, plan_position_scan,
+                          scan_coordinates)
+from scanner_frame import POSITION_PARAMS, MapScannerPlan, ScanFrame, ScannerCalibration, angle_text
 from scanner_safety import validate_map_scanner_targets
 
 
@@ -425,7 +428,53 @@ class MapQueueAdapter(FieldQueueAdapter):
         "x_start": ("x_start_spin", "X start"), "x_end": ("x_end_spin", "X end"), "x_pts": ("x_pts_spin", "X points"),
         "y_start": ("y_start_spin", "Y start"), "y_end": ("y_end_spin", "Y end"), "y_pts": ("y_pts_spin", "Y points"),
         "held": ("hold_panel", "Held variables"),
+        # The angle of the position axes (since 6 Dec 2026).
+        "angle": ("angle_spin", "Angle"),
     }
+    # Not a field: the µm per V the entry's position values were typed for ({}: in V).
+    CALIBRATION = "scanner_calibration"
+
+    @classmethod
+    def completed(cls, settings):
+        """An entry made before 6 Dec 2026: at 0°, its position values in V."""
+        if not isinstance(settings, dict):
+            return settings
+        return {"angle": 0.0, cls.CALIBRATION: {}, **settings}
+
+    def capture(self):
+        settings = super().capture()
+        settings[self.CALIBRATION] = self.window.scanner_calibration.to_dict()
+        return settings
+
+    def for_tab(self, settings):
+        """The entry with its position values in the tab's unit: through volts, so a new µm per V
+        since the entry was made leaves its scan where it was on the scanner."""
+        settings = self.completed(settings)
+        tab = self.window.scanner_calibration
+        entry = ScannerCalibration.from_dict(settings.get(self.CALIBRATION) or {})
+        converted = converted_settings(settings, entry, tab)
+        if entry != tab:
+            for key in ("x_start", "x_end", "y_start", "y_end"):  # as the boxes will hold them
+                if converted.get(key) != settings.get(key):
+                    converted[key] = round(float(converted[key]), self.widget(key).decimals())
+        return {**converted, self.CALIBRATION: tab.to_dict()}
+
+    def problems(self, settings):
+        if not isinstance(settings, dict):
+            return ["The entry has no settings."]
+        try:
+            settings = self.for_tab(settings)
+        except (ValueError, TypeError) as exc:
+            return [f"Scanner calibration: {exc}."]
+        return super().problems(settings)
+
+    def field_problems(self, settings):
+        if isinstance(settings, dict):
+            settings = {key: value for key, value in settings.items() if key != self.CALIBRATION}
+        return super().field_problems(settings)
+
+    def show(self, settings):
+        super().show(self.for_tab(settings))
 
     def map_params(self, s):
         """What the map's Begin passes for the gates: the setup's sweep variables (gate_safety.map_gate_targets)."""
@@ -433,11 +482,15 @@ class MapQueueAdapter(FieldQueueAdapter):
 
     def summary(self, s):
         try:
+            s = self.completed(s)
+            calibration = stored_calibration(s.get(self.CALIBRATION))
             def axis(prefix):
                 name = s[f"{prefix}_param"]
                 return range_text(name, s[f"{prefix}_start"], s[f"{prefix}_end"], s[f"{prefix}_pts"],
-                                  "T" if name == "B" else "V")
+                                  map_axis_unit(name, calibration))
             text = f"{axis('x')} × {axis('y')}"
+            if ScanFrame(float(s["angle"])).turned and POSITION_PARAMS.keys() & {s["x_param"], s["y_param"]}:
+                text += f" · turned {angle_text(s['angle'])}"
             if s["held"]:
                 text += " · hold " + ", ".join(f"{name} at {float(value):g} V" for name, value in s["held"])
             return text
@@ -449,7 +502,11 @@ class MapQueueAdapter(FieldQueueAdapter):
         x = axis_values(s["x_start"], s["x_end"], s["x_pts"])
         y = axis_values(s["y_start"], s["y_end"], s["y_pts"])
         try:
-            validate_map_scanner_targets(getattr(self.window.station, "piezo300", None), params, x, y)
+            # Every point's scanner X and Y, after the angle. A turned map with one position axis
+            # starts the other from where the scanner is when it begins: its own check covers
+            # those points then, as no instrument is asked here.
+            if not MapScannerPlan.needs_present(params):
+                validate_map_scanner_targets(getattr(self.window.station, "piezo300", None), params, x, y)
             validate_map_gate_targets(params, x, y)
             targets = map_gate_targets(params, x, y)  # {output: grid}, Keysight channels or DACs
             if targets:
@@ -465,6 +522,7 @@ class MapQueueAdapter(FieldQueueAdapter):
         w = self.window
         w.recalc_pixel_x()  # pixel sizes, then what an edit of the range updates
         w.recalc_pixel_y()
+        w.refresh_scan_frame()  # the angle's line and the columns' units
         w.save_storage()
 
     def copy_name(self):
@@ -685,11 +743,14 @@ class SingleSpectrumQueueAdapter(FieldQueueAdapter):
 
 
 # -- Position DGS --------------------------------------------------------------------------
-SCAN_KEYS = ("x_start", "x_size", "x_step", "y_start", "y_size", "y_step", "move_rate", "return_rate", "settle")
+SCAN_KEYS = ("x_start", "x_size", "x_step", "y_start", "y_size", "y_step", "move_rate", "return_rate", "settle",
+             "angle")
 SCAN_LABELS = {"x_start": "Scanner X start", "x_size": "Scanner X size", "x_step": "Scanner X step",
                "y_start": "Scanner Y start", "y_size": "Scanner Y size", "y_step": "Scanner Y step",
                "move_rate": "Scanner forward rate", "return_rate": "Scanner return rate",
-               "settle": "Position settling"}
+               "settle": "Position settling", "angle": "Scan angle"}
+# Not a box: the µm per V the entry's Start, Size and Step were typed for ({}: in V).
+SCAN_CALIBRATION = "scanner_calibration"
 
 
 class PositionDGSQueueAdapter(DualGateQueueAdapter):
@@ -714,7 +775,23 @@ class PositionDGSQueueAdapter(DualGateQueueAdapter):
         for box in self.window.scan_inputs.values():
             box.interpretText()
         settings["scan"] = {key: float(self.window.scan_inputs[key].value()) for key in SCAN_KEYS}
+        settings["scan"][SCAN_CALIBRATION] = self.window.scanner_calibration.to_dict()
         return settings
+
+    @staticmethod
+    def completed_scan(scan):
+        """A scan queued before 6 Dec 2026: at 0°, in V."""
+        if not isinstance(scan, dict):
+            return scan
+        return {"angle": 0.0, SCAN_CALIBRATION: {}, **scan}
+
+    def scan_for_tab(self, scan):
+        """The entry's scan with Start, Size and Step in the tab's unit, through volts."""
+        scan = self.completed_scan(scan)
+        tab = self.window.scanner_calibration
+        entry = ScannerCalibration.from_dict(scan.get(SCAN_CALIBRATION) or {})
+        decimals = self.window.scan_inputs["x_start"].decimals()
+        return {**converted_scan(scan, entry, tab, decimals), SCAN_CALIBRATION: tab.to_dict()}
 
     def capture_problem(self):
         w = self.window
@@ -725,24 +802,26 @@ class PositionDGSQueueAdapter(DualGateQueueAdapter):
         return None
 
     def scan_problems(self, scan):
-        problems = keys_problems(scan, SCAN_KEYS)
+        scan = self.completed_scan(scan)
+        problems = keys_problems({key: value for key, value in scan.items() if key != SCAN_CALIBRATION}
+                                 if isinstance(scan, dict) else scan, SCAN_KEYS)
         if problems:
             return ["Scanner: " + problem for problem in problems]
+        try:
+            scan = self.scan_for_tab(scan)
+        except (ValueError, TypeError) as exc:
+            return [f"Scanner: {exc}"]
         boxes = self.window.scan_inputs
         problems = [problem for key in SCAN_KEYS
                     if (problem := widget_problem(SCAN_LABELS[key], boxes[key], scan[key]))]
         if problems:
             return problems
         try:
-            x = scan_axis(scan["x_start"], scan["x_size"], scan["x_step"])
-            y = scan_axis(scan["y_start"], scan["y_size"], scan["y_step"])
-            if len(x) * len(y) > MAX_SCAN_POSITIONS:
-                raise ValueError(f"The scan has too many positions (maximum {MAX_SCAN_POSITIONS:,}).")
+            # Every position's X and Y volts, after the angle and the µm per V (position_dgs).
+            plan = plan_position_scan(scan, self.window.scanner_calibration, scan["angle"])
             if scan["return_rate"] > scan["move_rate"]:
                 raise ValueError("The slow return rate must not exceed the forward rate.")
-            settings = self.window.station.piezo300.scanner_settings
-            for value in np.concatenate((x, y)):
-                settings.validate(value)
+            check_scan_volts(plan, self.window.station.piezo300.scanner_settings)
         except (ValueError, RuntimeError, AttributeError) as exc:
             return [str(exc)]
         return []
@@ -755,20 +834,25 @@ class PositionDGSQueueAdapter(DualGateQueueAdapter):
     def summary(self, settings):
         gates = super().summary(self.gate_part(settings))
         try:
-            scan = settings["scan"]
-            x = scan_axis(scan["x_start"], scan["x_size"], scan["x_step"])
-            y = scan_axis(scan["y_start"], scan["y_size"], scan["y_step"])
-            return f"X {x[0]:g} to {x[-1]:g} V × Y {y[0]:g} to {y[-1]:g} V ({len(x)} × {len(y)} positions) · {gates}"
+            scan = self.completed_scan(settings["scan"])
+            unit = ScannerCalibration.from_dict(scan.get(SCAN_CALIBRATION) or {}).unit
+            x, y = scan_coordinates(scan, unit)
+            if plain_scan(scan["angle"], unit):
+                return f"X {x[0]:g} to {x[-1]:g} V × Y {y[0]:g} to {y[-1]:g} V ({len(x)} × {len(y)} positions) · {gates}"
+            names = ScanFrame(float(scan["angle"]))
+            return (f"{names.axis_name('x')} {x[0]:g} to {x[-1]:g} {unit} × {names.axis_name('y')} {y[0]:g} to "
+                    f"{y[-1]:g} {unit} ({len(x)} × {len(y)} positions) · {gates}")
         except (KeyError, TypeError, ValueError, IndexError):
             return gates
 
     def show(self, settings):
         super().show(self.gate_part(settings))
         w = self.window
+        scan = self.scan_for_tab(settings["scan"])
         blockers = [QtCore.QSignalBlocker(box) for box in w.scan_inputs.values()]
         try:
             for key in SCAN_KEYS:
-                w.scan_inputs[key].setValue(float(settings["scan"][key]))
+                w.scan_inputs[key].setValue(float(scan[key]))
         finally:
             for blocker in blockers:
                 blocker.unblock()
@@ -778,9 +862,9 @@ class PositionDGSQueueAdapter(DualGateQueueAdapter):
     def estimate(self, settings, start, end_ramp=False):
         seconds, end = super().estimate(self.gate_part(settings), start)
         try:
-            scan = settings["scan"]
-            positions = (len(scan_axis(scan["x_start"], scan["x_size"], scan["x_step"]))
-                         * len(scan_axis(scan["y_start"], scan["y_size"], scan["y_step"])))
+            scan = self.completed_scan(settings["scan"])
+            x, y = scan_coordinates(scan, ScannerCalibration.from_dict(scan.get(SCAN_CALIBRATION) or {}).unit)
+            positions = len(x) * len(y)
         except (KeyError, TypeError, ValueError):
             return None, start
         if seconds is None:

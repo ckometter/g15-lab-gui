@@ -1,4 +1,8 @@
-"""Position scan with a complete dual-gate sweep at each ANC300 X/Y offset."""
+"""Position scan with a complete dual-gate sweep at each ANC300 X/Y offset.
+
+Since 6 Dec 2026 Start, Size and Step are in µm when the Measurement setup has the scanner's
+µm per V (in V without), and an Angle turns the scan about its Start point (position_dgs).
+"""
 import json
 import math
 import os
@@ -13,23 +17,36 @@ import pyqtgraph as pg
 from pyvisa.errors import InvalidSession
 from PyQt6 import QtCore, QtWidgets
 
+import measurement_setup as ms
 from measurements import Dual_gate_sweep_gui as dual_gate_gui
 from measurements.Dual_gate_sweep_gui import MainWindow, transform_c_to_v
 from measurements.utils import configure_plot_axes
 from measurement_data_paths import dated_measurement_filename, dated_measurement_path
 from measurement_data_paths import measurement_data_dir, measurement_start_text
 from measurement_filenames import dgs_filename
-from position_dgs import (SCANNER_MAX_VOLTAGE, MAX_SCAN_POSITIONS, PositionScanStore,
-                          PositionSweepWorker, scan_axis, scanner_state, read_scanner_offsets)
+from position_dgs import (SCANNER_MAX_VOLTAGE, PositionScanStore, PositionSweepWorker, check_scan_volts,
+                          converted_scan, pixel_text, plain_scan, plan_position_scan, recorded_scan_axes,
+                          scanner_state, read_scanner_offsets)
+from scanner_frame import ANGLE_DECIMALS, ANGLE_LIMIT, ScanFrame, angle_text
 from scanner_safety import MAX_RAMP_RATE
 
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # The scanner motion settings this tab remembers between starts (since 2 Dec 2026; before, every
-# start began at the defaults). They have a section of their own in value_storage: the Dual-Gate
-# settings this tab inherits are the Dual-Gate tab's, and it never saves those.
+# start began at the defaults; the angle since 6 Dec 2026). They have a section of their own in
+# value_storage: the Dual-Gate settings this tab inherits are the Dual-Gate tab's, and it never
+# saves those.
 STORAGE_SECTION = 'position_dgs'
-REMEMBERED_KEYS = ('move_rate', 'return_rate', 'settle')
+REMEMBERED_KEYS = ('move_rate', 'return_rate', 'settle', 'angle')
+# Start, Size and Step: their tips, in the unit of the boxes (µm or V).
+SCAN_TIPS = {
+    'start': ('First position to measure ({unit}). Reading offsets fills this field without moving '
+              'the scanner. A turned scan turns about this Start point.'),
+    'size': ("Total span ({unit}): end = start + size, along the scan's own axis (the Angle turns "
+             "it). Zero keeps this axis fixed."),
+    'step': ('Spacing between measured positions ({unit}). Example: size 0.2 and step 0.1 give 3 '
+             'positions, including both endpoints.'),
+}
 
 
 def storage_path():
@@ -38,7 +55,7 @@ def storage_path():
 
 
 def remembered_motion():
-    """The saved forward/Y rate, slow X return and position settling; only finite numbers."""
+    """The saved forward/Y rate, slow X return, position settling and angle; only finite numbers."""
     try:
         with open(storage_path(), encoding='utf-8') as f:
             section = json.load(f).get(STORAGE_SECTION)
@@ -63,14 +80,21 @@ class PositionDGSWindow(MainWindow):
         self._scan_origin_loaded = False
         self.selected_position = None
         self._pending_scan = None
+        # Start, Size and Step are in the Measurement setup's unit: µm with its µm per V, V without.
+        # The scan shown keeps the angle, the unit and the scanner volts it ran with.
+        self.scanner_calibration = ms.scanner_calibration()
+        self.scan_angle, self.scan_unit, self.scan_x_V, self.scan_y_V = 0.0, 'V', None, None
         super().__init__(station, embed=embed)
         self.setWindowTitle('Position Dual-Gate Sweep')
         self.live_status_worker.pause()
         self.scan_box = QtWidgets.QGroupBox('Position scan · ANC300 X/Y')
         layout = QtWidgets.QGridLayout(self.scan_box)
         self.scan_inputs = {}
-        for col, text in enumerate(('Axis', 'Start (V)', 'Size / span (V)', 'Step (V)')):
-            layout.addWidget(QtWidgets.QLabel(text), 0, col)
+        self.scan_headers = {}  # their units: apply_scan_units
+        for col, (key, text) in enumerate((('axis', 'Axis'), ('start', 'Start'), ('size', 'Size / span'),
+                                           ('step', 'Step'))):
+            self.scan_headers[key] = QtWidgets.QLabel(text)
+            layout.addWidget(self.scan_headers[key], 0, col)
         for row, axis in enumerate(('x', 'y'), 1):
             layout.addWidget(QtWidgets.QLabel(axis.upper()), row, 0)
             for col, (name, default) in enumerate((('start', 0), ('size', 0.1), ('step', 0.1)), 1):
@@ -81,19 +105,29 @@ class PositionDGSWindow(MainWindow):
                 box.setRange(-1000 if name == 'start' else 0.0001 if name == 'step' else 0, 1000)
                 box.setValue(default)
                 box.setKeyboardTracking(False)
-                box.setToolTip({
-                    'start': 'First scanner offset to measure. Reading offsets fills this field without moving the scanner.',
-                    'size': 'Total voltage span: end = start + size. Zero keeps this axis fixed.',
-                    'step': 'Voltage spacing between measured positions. Example: size 0.2 V and step 0.1 V gives 3 positions, including both endpoints.',
-                }[name])
                 self.scan_inputs[axis + '_' + name] = box
                 layout.addWidget(box, row, col)
         # Read before the boxes exist: a save while they show their defaults would replace these.
         remembered = remembered_motion()
+        # The angle that turns the scan about its Start point (since 6 Dec 2026).
+        angle = QtWidgets.QDoubleSpinBox()
+        angle.setRange(-ANGLE_LIMIT, ANGLE_LIMIT)
+        angle.setDecimals(ANGLE_DECIMALS)
+        angle.setSingleStep(15.0)
+        angle.setSuffix('°')
+        angle.setKeyboardTracking(False)
+        angle.setValue(remembered.get('angle', 0.0) if abs(remembered.get('angle', 0.0)) <= ANGLE_LIMIT else 0.0)
+        angle.setToolTip("Turns the scan about its Start point, from scanner +X towards +Y: the scan's X runs "
+                         "along this angle and its Y at 90° to it, and X and Y move together. 0°: along the "
+                         "scanner's X and Y, as before. Every position's X and Y outputs are checked against "
+                         "the limits before anything moves. Remembered for the next start.")
+        self.scan_inputs['angle'] = angle
+        layout.addWidget(QtWidgets.QLabel('Angle'), 3, 0)
+        layout.addWidget(angle, 3, 1)
         for row, (key, title, default) in enumerate((
                 ('move_rate', 'Forward / Y rate (V/s)', 0.5),
                 ('return_rate', 'Slow X return (V/s)', 0.2),
-                ('settle', 'Position settling (s)', 0.2)), 3):
+                ('settle', 'Position settling (s)', 0.2)), 4):
             box = QtWidgets.QDoubleSpinBox()
             box.setDecimals(3)
             box.setRange(0 if key == 'settle' else 0.001, 10 if key == 'settle' else MAX_RAMP_RATE)
@@ -107,8 +141,10 @@ class PositionDGSWindow(MainWindow):
             layout.addWidget(box, row, 2, 1, 2)
         self.scan_inputs['settle'].setToolTip('Wait after reaching each scanner position, before starting its complete dual-gate sweep. Gate settling is set separately below. Remembered for the next start.')
         for key in ('move_rate', 'return_rate'):
-            self.scan_inputs[key].setToolTip('Also capped by the scanner safety rate saved in the Dashboard. Remembered for the next start.')
-        self.serpentine_box.setToolTip('Applies to the gate sweep within each scanner pixel. Scanner lines always run forward in X, return X slowly, then step Y.')
+            self.scan_inputs[key].setToolTip('Also capped by the scanner safety rate saved in the Dashboard. On a turned scan '
+                                             'no axis moves faster than this. Remembered for the next start.')
+        self.serpentine_box.setToolTip('Applies to the gate sweep within each scanner pixel. Scanner lines always run forward '
+                                       'along X (the Angle turns it), return slowly, then step along Y.')
         # The Dual-Gate end ramp is not offered here: per-pixel sweeps keep their gates.
         with QtCore.QSignalBlocker(self.ramp_zero_box):
             self.ramp_zero_box.setChecked(False)
@@ -116,13 +152,13 @@ class PositionDGSWindow(MainWindow):
         self.read_origin_btn = QtWidgets.QPushButton('Use current scanner offsets')
         self.read_origin_btn.setToolTip('Read the connected ANC300 X/Y offsets into the Start fields. Does not move either axis or change Size or Step.')
         self.read_origin_btn.clicked.connect(self.read_scan_origin)
-        layout.addWidget(self.read_origin_btn, 6, 0, 1, 4)
+        layout.addWidget(self.read_origin_btn, 7, 0, 1, 4)
         self.scan_info = QtWidgets.QLabel(f'Limit: 0–{SCANNER_MAX_VOLTAGE:g} V. Read current offsets before starting.')
         self.scan_info.setWordWrap(True)
-        layout.addWidget(self.scan_info, 7, 0, 1, 4)
+        layout.addWidget(self.scan_info, 8, 0, 1, 4)
         self.load_scan_btn = QtWidgets.QPushButton('Open saved position scan…')
         self.load_scan_btn.clicked.connect(self.open_scan)
-        layout.addWidget(self.load_scan_btn, 8, 0, 1, 4)
+        layout.addWidget(self.load_scan_btn, 9, 0, 1, 4)
 
         scroll = self.centralWidget().layout().itemAt(0).widget()
         scroll.widget().layout().insertWidget(0, self.scan_box)
@@ -147,21 +183,78 @@ class PositionDGSWindow(MainWindow):
         self.position_plot.scene().sigMouseClicked.connect(self.position_clicked)
         self.follow_position = QtWidgets.QCheckBox('Follow current scan pixel')
         self.follow_position.setChecked(True)
-        layout.addWidget(self.follow_position, 9, 0, 1, 4)
+        layout.addWidget(self.follow_position, 10, 0, 1, 4)
         self.selected_label = QtWidgets.QLabel('No scan data yet')
         self.selected_label.setWordWrap(True)
-        layout.addWidget(self.selected_label, 10, 0, 1, 4)
+        layout.addWidget(self.selected_label, 11, 0, 1, 4)
         self.scan_preview = QtWidgets.QLabel()
         self.scan_preview.setWordWrap(True)
-        layout.addWidget(self.scan_preview, 11, 0, 1, 4)
+        layout.addWidget(self.scan_preview, 12, 0, 1, 4)
+        self.apply_scan_units()
         for key, box in self.scan_inputs.items():
-            if key.startswith(('x_', 'y_')):
+            if key.startswith(('x_', 'y_')) or key == 'angle':
                 box.valueChanged.connect(self.update_scan_preview)
         self.update_scan_preview()
+        # A new µm per V in the Measurement setup converts Start, Size and Step, keeping their volts.
+        from measurements.setup_window import hub as setup_hub
+        setup_hub().changed.connect(self.on_scanner_setup_changed)
         self.reset_btn.setText('Stop scan')
         self.begin_btn.setText('Begin position scan')
         self.status_lbl.setWordWrap(True)
         self.lbl_expected_end.setWordWrap(True)
+
+    def apply_scan_units(self):
+        """Headers, ranges and tips of Start, Size and Step in the Measurement setup's unit."""
+        unit = self.scanner_calibration.unit
+        for key, text in (('start', 'Start'), ('size', 'Size / span'), ('step', 'Step')):
+            self.scan_headers[key].setText(f'{text} ({unit})')
+        # Wide ranges: a request outside the limits can be typed, and is refused, never clamped.
+        span = 1000.0 if unit == 'V' else 1e6
+        for axis in ('x', 'y'):
+            for name, low in (('start', -span), ('size', 0.0), ('step', 0.0001)):
+                box = self.scan_inputs[f'{axis}_{name}']
+                box.setRange(low, span)
+                box.setToolTip(SCAN_TIPS[name].format(unit=unit))
+
+    def on_scanner_setup_changed(self):
+        """A new µm per V in the Measurement setup: Start, Size and Step keep their volts, so the
+        scan stays where it was on the scanner, and Size keeps its number of steps."""
+        if getattr(self, 'plotter_mode', False) or not hasattr(self, 'scan_inputs'):
+            return
+        new, old = ms.scanner_calibration(), self.scanner_calibration
+        if new == old:
+            return
+        keys = [f'{axis}_{name}' for axis in ('x', 'y') for name in ('start', 'size', 'step')]
+        converted = converted_scan(self.scan_values(), old, new, self.scan_inputs['x_start'].decimals())
+        values = {key: converted[key] for key in keys}
+        self.scanner_calibration = new
+        blockers = [QtCore.QSignalBlocker(self.scan_inputs[key]) for key in values]
+        try:
+            self.apply_scan_units()
+            for key, value in values.items():
+                self.scan_inputs[key].setValue(value)
+        finally:
+            for blocker in blockers:
+                blocker.unblock()
+        self.update_scan_preview()
+
+    def scan_values(self):
+        return {key: box.value() for key, box in self.scan_inputs.items()}
+
+    def apply_position_plot_labels(self):
+        """The position plot's axes: the scanner's X and Y offsets in V, or the scan's own axes."""
+        if plain_scan(self.scan_angle, self.scan_unit):
+            self.position_plot.setLabel('bottom', 'Scanner X offset', units='V')
+            self.position_plot.setLabel('left', 'Scanner Y offset', units='V')
+            return
+        names = ScanFrame(self.scan_angle)
+        self.position_plot.setLabel('bottom', f"Scanner {names.axis_name('x')} ({self.scan_unit})")
+        self.position_plot.setLabel('left', f"Scanner {names.axis_name('y')} ({self.scan_unit})")
+
+    def position_text(self, iy, ix):
+        """'scanner X=9 V, Y=32 V', or 'X along 30° = 1 µm, Y along 120° = 0 µm (scanner …)'."""
+        return pixel_text(self.scan_x, self.scan_y, iy, ix, self.scan_angle, self.scan_unit,
+                          self.scan_x_V, self.scan_y_V)
 
     def save_storage(self):
         """Remember the scanner motion settings, in this tab's own section of value_storage.
@@ -203,12 +296,18 @@ class PositionDGSWindow(MainWindow):
             return
         try:
             x, y = read_scanner_offsets(self.station.piezo300)
-            self.scan_inputs['x_start'].setValue(x)
-            self.scan_inputs['y_start'].setValue(y)
+            calibration = self.scanner_calibration
+            self.scan_inputs['x_start'].setValue(float(calibration.to_unit('x', x)))
+            self.scan_inputs['y_start'].setValue(float(calibration.to_unit('y', y)))
             self._scan_origin_loaded = True
             mode = 'SIMULATED' if self.station.piezo300.simulated else 'Physical'
             read_time = datetime.now().strftime('%H:%M:%S')
-            self.scan_info.setText(f'{mode} ANC300 offsets copied to Start at {read_time}: X={x:g} V, Y={y:g} V. No movement commanded.')
+            if calibration.calibrated:
+                where = (f"X={float(calibration.to_unit('x', x)):g} µm ({x:g} V), "
+                         f"Y={float(calibration.to_unit('y', y)):g} µm ({y:g} V)")
+            else:
+                where = f'X={x:g} V, Y={y:g} V'
+            self.scan_info.setText(f'{mode} ANC300 offsets copied to Start at {read_time}: {where}. No movement commanded.')
             self.scan_info.setStyleSheet('color: #7c3aed;' if mode == 'SIMULATED' else 'color: #047857;')
             if mode == 'SIMULATED':
                 self.scan_info.setText(self.scan_info.text() + ' To read physical offsets, reconnect ANC300 in Devices / Errors.')
@@ -223,16 +322,29 @@ class PositionDGSWindow(MainWindow):
 
     def update_scan_preview(self):
         """Preview geometry without asking any device for a value."""
+        if not hasattr(self, 'scan_preview'):
+            return  # still building the tab
         try:
-            parts, total = [], 1
-            for axis in ('x', 'y'):
-                coords = scan_axis(*(self.scan_inputs[axis + '_' + name].value() for name in ('start', 'size', 'step')))
-                parts.append(f'{axis.upper()}: {coords[0]:g} → {coords[-1]:g} V ({len(coords)} positions)')
-                total *= len(coords)
-            if total > MAX_SCAN_POSITIONS:
-                raise ValueError(f'Too many positions (maximum {MAX_SCAN_POSITIONS:,}). Increase Step.')
-            self.scan_preview.setText('\n'.join(parts) + f'\n{total} positions total; one complete DGS at each. Limit: 0–{SCANNER_MAX_VOLTAGE:g} V.'
-                                      '\nFinish DGS → next X. End of line → slow X return → step Y.')
+            scan = self.scan_values()
+            plan = plan_position_scan(scan, self.scanner_calibration, scan['angle'])
+            x, y, unit, frame = plan['x'], plan['y'], plan['unit'], plan['frame']
+            total = len(x) * len(y)
+            totals = f'{total} positions total; one complete DGS at each. Limit: 0–{SCANNER_MAX_VOLTAGE:g} V.'
+            lines = 'Finish DGS → next X. End of line → slow X return → step Y.'
+            if plain_scan(plan['angle'], unit):
+                parts = [f'{axis.upper()}: {coords[0]:g} → {coords[-1]:g} V ({len(coords)} positions)'
+                         for axis, coords in (('x', x), ('y', y))]
+            else:
+                parts = [f'{frame.axis_name(axis)}: {coords[0]:g} → {coords[-1]:g} {unit} ({len(coords)} positions)'
+                         for axis, coords in (('x', x), ('y', y))]
+                parts.append(f"Scanner X {plan['x_V'].min():.4f} to {plan['x_V'].max():.4f} V, "
+                             f"Y {plan['y_V'].min():.4f} to {plan['y_V'].max():.4f} V "
+                             f"(calibration {frame.calibration.text()}).")
+                if frame.turned:
+                    lines = (f"Finish DGS → next position along {angle_text(frame.direction('x'))}. End of line → "
+                             f"slow return along it → step along {angle_text(frame.direction('y'))}. "
+                             "X and Y move together.")
+            self.scan_preview.setText('\n'.join(parts + [totals, lines]))
             self.scan_preview.setStyleSheet('color: #475569;')
         except ValueError as exc:
             self.scan_preview.setText(f'Scan settings invalid: {exc}')
@@ -256,15 +368,13 @@ class PositionDGSWindow(MainWindow):
         try:
             if not self._scan_origin_loaded:
                 raise ValueError('Read the current scanner offsets before starting, then choose the scan origin and size.')
-            scan = {key: box.value() for key, box in self.scan_inputs.items()}
-            for axis in ('x', 'y'):
-                scan[axis] = scan_axis(scan[axis + '_start'], scan[axis + '_size'], scan[axis + '_step'])
-            if len(scan['x']) * len(scan['y']) > MAX_SCAN_POSITIONS:
-                raise ValueError(f'Scan has too many position pixels (maximum {MAX_SCAN_POSITIONS:,}). Increase the step size.')
+            self.on_scanner_setup_changed()  # Start, Size and Step in the Measurement setup's unit
+            scan = self.scan_values()
+            # Every position's X and Y volts, after the angle and the µm per V (position_dgs).
+            scan.update(plan_position_scan(scan, self.scanner_calibration, scan['angle']))
             if scan['return_rate'] > scan['move_rate']:
                 raise ValueError('The slow return rate must not exceed the forward rate.')
-            for value in np.concatenate((scan['x'], scan['y'])):
-                self.station.piezo300.scanner_settings.validate(value)
+            check_scan_volts(scan, self.station.piezo300.scanner_settings)
             scanner_state(self.station.piezo300)
             transform_c_to_v(0, 0, self.coeff_a.value(), self.coeff_b.value(), self.coeff_c.value(), self.coeff_d.value())
             self.require_voltage_mode()
@@ -277,13 +387,17 @@ class PositionDGSWindow(MainWindow):
             self.set_inputs_enabled(True)
             self.begin_btn.setEnabled(True)
             self.pause_btn.setEnabled(False)
-            self.status_lbl.setText(f'Scan blocked: {exc}')
-            self.begin_blocked_reason = str(exc)
-            self.tell_user('critical', 'Position scan blocked', str(exc))
+            text = str(exc)
+            self.status_lbl.setText(text if text.startswith('Scan blocked') else f'Scan blocked: {text}')
+            self.begin_blocked_reason = text
+            self.tell_user('critical', 'Position scan blocked', text)
 
     def create_sweep_worker(self, params):
         scan = self._pending_scan
         self.scan_x, self.scan_y = scan['x'], scan['y']
+        self.scan_angle, self.scan_unit = scan['angle'], scan['unit']
+        self.scan_x_V, self.scan_y_V = scan['x_V'], scan['y_V']
+        self.apply_position_plot_labels()
         self.position_counts = np.zeros((len(self.scan_y), len(self.scan_x)))
         self.selected_position = None
         directory = measurement_data_dir(parent_dir, self.measurement_started_at, autosave=True)
@@ -319,7 +433,7 @@ class PositionDGSWindow(MainWindow):
                      wavelengths=params['wl_axis'], frames=params['num_spectra'],
                      v1=self.v1_grid, v2=self.v2_grid, metadata=metadata,
                      background=calibration('bg'), reference=calibration('ref'),
-                     in_limits=self.sweep_plan.in_limits)
+                     in_limits=self.sweep_plan.in_limits, scanner=scan)
         self.store = store
         self.load_recorded_calibration()
         worker = PositionSweepWorker(self.station, params, scan, store)
@@ -417,7 +531,7 @@ class PositionDGSWindow(MainWindow):
         iy, ix = self.selected_position
         measured = np.count_nonzero(self.data_measured_mask)
         total = len(self.c1_coords) * len(self.c2_coords)
-        self.selected_label.setText(f'Displayed DGS at scanner X={self.scan_x[ix]:g} V, Y={self.scan_y[iy]:g} V · {measured}/{total} gate points')
+        self.selected_label.setText(f'Displayed DGS at {self.position_text(iy, ix)} · {measured}/{total} gate points')
 
     def pause_sweep(self):
         if not self.is_running: return
@@ -466,7 +580,8 @@ class PositionDGSWindow(MainWindow):
     def default_sweep_filename(self):
         return dgs_filename(**self._filename_context,
                             wavelength=self.filename_wavelength_box.value(),
-                            positions=(self.scan_x, self.scan_y))
+                            positions=(self.scan_x, self.scan_y),
+                            position_unit=self.scan_unit, angle=self.scan_angle)
 
     def save_sweep_data(self, file_path=None):
         if getattr(self, "plotter_mode", False):
@@ -495,12 +610,16 @@ class PositionDGSWindow(MainWindow):
         try:
             with h5py.File(file_path, 'r') as f:
                 if f.attrs.get('schema') != 'PSDGS-1': raise ValueError('This file is not a PSDGS dataset.')
-                for attr, key in [('scan_x', 'x_voltages'), ('scan_y', 'y_voltages'),
+                # A turned or calibrated scan (since 6 Dec 2026): its own coordinates, in its unit.
+                x_key = 'x_coords' if 'x_coords' in f else 'x_voltages'
+                y_key = 'y_coords' if 'y_coords' in f else 'y_voltages'
+                for attr, key in [('scan_x', x_key), ('scan_y', y_key),
                                   ('c1_coords', 'c1_coords'), ('c2_coords', 'c2_coords'),
                                   ('v1_grid', 'v1_grid'), ('v2_grid', 'v2_grid'),
                                   ('energy_axis', 'energy_axis'), ('wavelength_axis', 'wavelength_axis')]:
                     setattr(self, attr, f[key][:])
                 self.linear_energy_axis = np.linspace(self.energy_axis[0], self.energy_axis[-1], len(self.energy_axis))
+                self.scan_angle, self.scan_unit, self.scan_x_V, self.scan_y_V = recorded_scan_axes(f)
                 self.position_counts = np.zeros((len(self.scan_y), len(self.scan_x)))
                 for iy in range(len(self.scan_y)):
                     for ix in range(len(self.scan_x)):
@@ -525,6 +644,7 @@ class PositionDGSWindow(MainWindow):
                 self.update_coordinates_from_ui()
             self.store = PositionScanStore(file_path)
             self.load_recorded_calibration()
+            self.apply_position_plot_labels()
             self.update_position_map()
             self.select_position(0, 0)
             self.save_btn.setEnabled(True)

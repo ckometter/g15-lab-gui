@@ -1,4 +1,11 @@
-"""Bounded ANC300 raster motion and disk-backed position/dual-gate acquisition."""
+"""Bounded ANC300 raster motion and disk-backed position/dual-gate acquisition.
+
+Since 6 Dec 2026 a scan's positions may be in µm (the Measurement setup's µm per V) and its axes
+turned by an angle about the Start point (scanner_frame.ScanFrame). plan_position_scan() then
+gives the scanner's X and Y volts at every pixel, all checked before anything moves, and the
+worker moves X and Y together along straight lines. At 0° without a calibration a scan runs in
+volts along the scanner's X and Y exactly as before.
+"""
 from contextlib import nullcontext
 import json
 import math
@@ -13,7 +20,9 @@ from PyQt6 import QtCore
 
 from measurements.Dual_gate_sweep_gui import SweepWorker, validate_dgs_parameters
 from dgs_gate_outputs import normalize_gate_outputs, require_gate_outputs_ready
-from scanner_safety import SafeScannerMotion
+from scanner_frame import (ANGLE_LIMIT, MICRON, ScanFrame, ScannerCalibration, angle_text, check_targets,
+                           convert_lengths, convert_positions)
+from scanner_safety import MAX_RAMP_RATE, SafeScannerMotion, ScannerSettings, ramp_offsets
 
 # The PSDGS scanner safety limit lives here. Applies to X/Y offsets, NOT gates.
 SCANNER_MAX_VOLTAGE = 60.0
@@ -42,6 +51,136 @@ def scan_axis(start, size, step):
     if intervals > 100000:
         raise ValueError("Too many scanner points on one axis (maximum 100001).")
     return np.linspace(start, start + size, int(round(intervals)) + 1)
+
+
+def scan_steps(start, size, step):
+    """Inclusive regular grid in any unit (µm or V), like scan_axis but without its voltage
+    check: plan_position_scan checks the volts of every point once the angle and the calibration
+    have made them outputs."""
+    start, size, step = float(start), float(size), float(step)
+    if not math.isfinite(start):
+        raise ValueError("Scan start must be a finite number.")
+    if not math.isfinite(size) or size < 0 or not math.isfinite(step) or step <= 0:
+        raise ValueError("Scan size must be nonnegative and step must be positive.")
+    intervals = size / step
+    if not math.isclose(intervals, round(intervals), rel_tol=0, abs_tol=1e-7):
+        raise ValueError("Scan size must be an exact multiple of its step.")
+    if intervals > 100000:
+        raise ValueError("Too many scanner points on one axis (maximum 100001).")
+    return np.linspace(start, start + size, int(round(intervals)) + 1)
+
+
+def converted_scan(scan, old, new, decimals=4):
+    """Start, Size and Step of a scan typed for calibration ``old`` (µm or V), for calibration
+    ``new``: through volts, so the scan stays where it was on the scanner, rounded to the boxes'
+    ``decimals``. Size keeps its number of steps, so it stays a multiple of Step."""
+    scan = dict(scan)
+    if old == new:
+        return scan
+    for axis in ('x', 'y'):
+        start, size, step = (float(scan[f'{axis}_{name}']) for name in ('start', 'size', 'step'))
+        new_step = round(float(convert_lengths(step, axis, old, new)), decimals)
+        intervals = size / step if step > 0 else math.nan
+        if new_step > 0 and math.isfinite(intervals) and math.isclose(intervals, round(intervals), rel_tol=0, abs_tol=1e-7):
+            new_size = round(round(intervals) * new_step, decimals)
+        else:
+            new_size = round(float(convert_lengths(size, axis, old, new)), decimals)
+        scan[f'{axis}_start'] = round(float(convert_positions(start, axis, old, new)), decimals)
+        scan[f'{axis}_size'], scan[f'{axis}_step'] = new_size, new_step
+    return scan
+
+
+def scan_coordinates(scan, unit='V'):
+    """The scan's X and Y coordinates without its volts (queue summaries and estimates): a plain
+    scan with scan_axis's checks, any other with scan_steps."""
+    grid = scan_axis if plain_scan(scan.get('angle', 0.0), unit) else scan_steps
+    return (grid(scan['x_start'], scan['x_size'], scan['x_step']),
+            grid(scan['y_start'], scan['y_size'], scan['y_step']))
+
+
+def plain_scan(angle=0.0, unit='V'):
+    """True for a scan in volts along the scanner's X and Y: everything as before 6 Dec 2026."""
+    return unit == 'V' and not ScanFrame(angle).turned
+
+
+def scan_limits(settings=None):
+    """The volts a position scan may use: 0 to SCANNER_MAX_VOLTAGE, within the Dashboard's
+    scanner limits when ``settings`` (ScannerSettings) are given."""
+    low, high = SCANNER_MIN_VOLTAGE, SCANNER_MAX_VOLTAGE
+    if settings is not None:
+        low, high = max(low, settings.minimum), min(high, settings.maximum)
+    return low, high
+
+
+def plan_position_scan(scan, calibration=None, angle=0.0):
+    """Where a scan takes the scanner; nothing is read or moved.
+
+    ``scan``: x_start, x_size, x_step, y_start, y_size and y_step in the calibration's unit (µm,
+    or V without one). ``angle`` (degrees, from scanner +X towards +Y) turns the scan's axes
+    about its Start point: its X runs along the angle, its Y at 90° to it. Returns a dict:
+    'x' and 'y', the scan's coordinates; 'x_V' and 'y_V', the scanner's X and Y volts at every
+    pixel [iy, ix]; 'frame' (scanner_frame.ScanFrame), 'unit' and 'angle'. Every pixel is
+    checked against 0 to SCANNER_MAX_VOLTAGE (check_scan_volts); at 0° without a calibration
+    with the checks and messages of before (scan_axis)."""
+    calibration = ScannerCalibration.from_dict(calibration or {})
+    frame = ScanFrame(angle, calibration, (scan['x_start'], scan['y_start']))
+    grid = scan_axis if plain_scan(frame.angle, calibration.unit) else scan_steps
+    x = grid(scan['x_start'], scan['x_size'], scan['x_step'])
+    y = grid(scan['y_start'], scan['y_size'], scan['y_step'])
+    if len(x) * len(y) > MAX_SCAN_POSITIONS:
+        raise ValueError(f'Scan has too many position pixels (maximum {MAX_SCAN_POSITIONS:,}). Increase the step size.')
+    x_volts, y_volts = frame.volts(*np.meshgrid(x, y))
+    plan = {'x': x, 'y': y, 'x_V': np.array(x_volts, dtype=float), 'y_V': np.array(y_volts, dtype=float),
+            'frame': frame, 'unit': calibration.unit, 'angle': frame.angle}
+    check_scan_volts(plan)
+    return plan
+
+
+def check_scan_volts(plan, settings=None):
+    """Every pixel's X and Y output within 0 to SCANNER_MAX_VOLTAGE and, given ``settings``, the
+    Dashboard's scanner limits; a ValueError names the first that is not. A plain scan (in volts
+    at 0°) gives the messages of before 6 Dec 2026."""
+    x, y = plan['x'], plan['y']
+    angle, unit = plan.get('angle', 0.0), plan.get('unit', 'V')
+    if plain_scan(angle, unit):
+        for value in np.concatenate((plan['x_V'][0], plan['y_V'][:, 0])):
+            validate_voltage(value)
+            if settings is not None:
+                settings.validate(value)
+        return
+    low, high = scan_limits(settings)
+    def where(_axis, index):
+        iy, ix = index
+        return f"the position {pixel_text(x, y, iy, ix, angle, unit, plan['x_V'], plan['y_V'])}"
+    check_targets(plan['x_V'], plan['y_V'], low, high, where=where, context='Scan blocked')
+
+
+def pixel_text(x, y, iy, ix, angle=0.0, unit='V', x_volts=None, y_volts=None):
+    """A pixel for status lines: 'scanner X=9 V, Y=32 V' for a plain scan, as before 6 Dec 2026;
+    otherwise 'X along 30° = 1.5 µm, Y along 120° = 2 µm (scanner 12.2000 V, 16.1000 V)'."""
+    if plain_scan(angle, unit):
+        return f'scanner X={x[ix]:g} V, Y={y[iy]:g} V'
+    names = ScanFrame(angle)
+    text = f"{names.axis_name('x')} = {x[ix]:g} {unit}, {names.axis_name('y')} = {y[iy]:g} {unit}"
+    if x_volts is not None and y_volts is not None:
+        text += f' (scanner {x_volts[iy, ix]:.4f} V, {y_volts[iy, ix]:.4f} V)'
+    return text
+
+
+def recorded_scan_axes(f):
+    """(angle, unit, scanner X volts, scanner Y volts) of an open PSDGS file. A file from before
+    6 Dec 2026 gives (0.0, 'V', None, None): its positions are the scanner's X and Y in volts."""
+    try:
+        angle = float(f.attrs.get('scan_angle_deg', 0.0))
+    except (TypeError, ValueError):
+        angle = 0.0
+    if not math.isfinite(angle) or abs(angle) > ANGLE_LIMIT:
+        angle = 0.0
+    unit = f.attrs.get('scanner_unit', 'V')
+    unit = unit.decode() if isinstance(unit, bytes) else str(unit)
+    unit = unit if unit in ('V', MICRON) else 'V'
+    grids = [f[name][()] if name in f else None for name in ('scanner_x_V', 'scanner_y_V')]
+    return angle, unit, grids[0], grids[1]
 
 
 def read_scanner_offsets(scanner):
@@ -106,6 +245,21 @@ def ramp_scanner(scanner, axis, target, rate, keep_running, wait=None):
         return True
 
 
+def ramp_scanner_together(scanner, targets, rate, keep_running, wait=None):
+    """X and Y at once, along the straight line to ``targets`` ({axis: V}), for scans at an angle.
+    Like ramp_scanner: every target is checked first and every step is read back."""
+    targets = {axis: validate_voltage(value) for axis, value in targets.items()}
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError("Scanner ramp rate must be positive.")
+    if isinstance(scanner, SafeScannerMotion):
+        return scanner.ramp_voltages(targets, rate=rate, keep_running=keep_running, wait=wait, together=True)
+    # A scanner without the Dashboard's settings: this module's limits and steps.
+    settings = ScannerSettings(minimum=SCANNER_MIN_VOLTAGE, maximum=SCANNER_MAX_VOLTAGE,
+                               rate=MAX_RAMP_RATE, increment=SCANNER_RAMP_STEP_V)
+    return ramp_offsets(scanner, targets, settings, rate=rate, keep_running=keep_running,
+                        wait=wait, together=True)
+
+
 class PositionScanStore:
     """One HDF5 file with labelled (Y, X, gate2, gate1, [frame], energy) axes.
 
@@ -120,26 +274,54 @@ class PositionScanStore:
         self.lock = threading.RLock()
 
     def create(self, *, x, y, c1, c2, wavelengths, frames, v1, v2, metadata,
-               background=None, reference=None, in_limits=None):
+               background=None, reference=None, in_limits=None, scanner=None):
+        """``scanner``: the scan's plan_position_scan(); without one the positions are volts
+        along the scanner's X and Y. A plain scan keeps the position scales x_voltages and
+        y_voltages; a turned or calibrated one names them x_coords and y_coords, in its unit.
+        Either way the file records the angle, the unit and every pixel's X and Y volts."""
         wavelengths = np.asarray(wavelengths, dtype=float)
         if wavelengths.ndim != 1 or not wavelengths.size or not np.isfinite(wavelengths).all() or np.any(wavelengths <= 0):
             raise ValueError('A valid camera wavelength calibration is required before scanning.')
         energy = 1239.84193 / np.asarray(wavelengths)
         self.order = np.argsort(energy)
         shape = (len(y), len(x), len(c2), len(c1))
+        frame = scanner.get('frame') if scanner else None
+        unit = scanner.get('unit', 'V') if scanner else 'V'
+        plain = frame is None or plain_scan(frame.angle, unit)
         with self.lock, h5py.File(self.path, 'x') as f:
             f.attrs['schema'] = 'PSDGS-1'
-            f.attrs['scan_order'] = 'X forward; slow X return to start; then Y step'
+            if frame is not None and frame.turned:
+                f.attrs['scan_order'] = (f"X along {angle_text(frame.direction('x'))} forward; slow return along "
+                                         f"the line to its start; then a step along {angle_text(frame.direction('y'))}; "
+                                         "X and Y move together")
+            else:
+                f.attrs['scan_order'] = 'X forward; slow X return to start; then Y step'
             f.attrs['scanner_max_voltage_V'] = SCANNER_MAX_VOLTAGE
             for key, value in metadata.items():
                 f.attrs[key] = json.dumps(value) if isinstance(value, (dict, list)) else value
-            axes = [('y_voltages', y, 'V'), ('x_voltages', x, 'V'),
+            names = ('y_voltages', 'x_voltages') if plain else ('y_coords', 'x_coords')
+            axes = [(names[0], y, unit), (names[1], x, unit),
                     ('c2_coords', c2, 'V'), ('c1_coords', c1, 'V'),
                     ('frame', np.arange(frames), 'index'), ('energy_axis', energy[self.order], 'eV')]
             for name, values, units in axes:
                 ds = f.create_dataset(name, data=values)
                 ds.attrs['units'] = units
                 ds.make_scale(name)
+            if frame is not None:
+                # The angle, the unit and the turn (the calibration itself is the Measurement
+                # setup's, scanner_calibration_json), and every pixel's scanner X and Y.
+                f.attrs['scan_angle_deg'] = frame.angle
+                f.attrs['scanner_unit'] = unit
+                f.attrs['scan_pivot'] = np.asarray(frame.start if frame.turned else [], dtype=float)
+                f.attrs['scan_frame'] = frame.describe()
+                for axis, name in (('x', names[1]), ('y', names[0])):
+                    f[name].attrs['axis'] = f'scanner {frame.axis_name(axis)}'
+                for name, grid in (('scanner_x_V', scanner['x_V']), ('scanner_y_V', scanner['y_V'])):
+                    ds = f.create_dataset(name, data=np.asarray(grid, dtype=float))
+                    ds.attrs['units'] = 'V'
+                    ds.attrs['axis_order'] = f'{names[0]},{names[1]}'
+                    ds.attrs['note'] = ('The scanner output at each position [y, x]: the target, read back '
+                                        'within 1 mV before the position was measured (position_readback_V).')
             f.create_dataset('wavelength_axis', data=np.asarray(wavelengths)[self.order]).attrs['units'] = 'nm'
             f.create_dataset('v1_grid', data=v1).attrs['units'] = 'V'
             f.create_dataset('v2_grid', data=v2).attrs['units'] = 'V'
@@ -218,8 +400,9 @@ class PositionScanStore:
 class PositionSweepWorker(SweepWorker):
     """Raster positions outside a complete, unchanged standalone DGS per pixel.
 
-    Only SweepWorker sets gate voltages. Only ramp_scanner sets scanner offsets.
-    The blocking gate run must finish before the next X move or slow line return.
+    Only SweepWorker sets gate voltages. Only ramp_scanner (along the scanner's axes) and
+    ramp_scanner_together (a turned scan) set scanner offsets. The blocking gate run must
+    finish before the next move or slow line return.
     """
     position_started = QtCore.pyqtSignal(int, int)
     position_point = QtCore.pyqtSignal(int, int, object)
@@ -234,10 +417,27 @@ class PositionSweepWorker(SweepWorker):
     def run(self):
         try:
             x, y = self.scan['x'], self.scan['y']
-            for value in np.concatenate((x, y)): validate_voltage(value)
-            if isinstance(self.station.piezo300, SafeScannerMotion):
-                for value in np.concatenate((x, y)):
-                    self.station.piezo300.scanner_settings.validate(value)
+            angle, unit = self.scan.get('angle', 0.0), self.scan.get('unit', 'V')
+            turned = ScanFrame(angle).turned
+            # Every pixel's scanner X and Y [iy, ix] (plan_position_scan); a scan given in volts
+            # along the scanner's X and Y without them (as before 6 Dec 2026) is its own grid.
+            if 'x_V' in self.scan:
+                x_volts = np.asarray(self.scan['x_V'], dtype=float)
+                y_volts = np.asarray(self.scan['y_V'], dtype=float)
+            else:
+                x_volts, y_volts = np.meshgrid(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+            scanner = self.station.piezo300
+            settings = scanner.scanner_settings if isinstance(scanner, SafeScannerMotion) else None
+            if turned:
+                def where(_axis, index):
+                    return f'the position {pixel_text(x, y, *index, angle, unit, x_volts, y_volts)}'
+                check_targets(x_volts, y_volts, *scan_limits(settings), where=where, context='Scan blocked')
+            else:
+                # Along the scanner's axes: X by column, Y by row.
+                for value in np.concatenate((x_volts[0], y_volts[:, 0])): validate_voltage(value)
+                if settings is not None:
+                    for value in np.concatenate((x_volts[0], y_volts[:, 0])):
+                        settings.validate(value)
             plan = validate_dgs_parameters(self.params)
             outputs = normalize_gate_outputs(self.params.get('gate_outputs'))
             scanner_state(self.station.piezo300)  # Both axes before any write.
@@ -249,22 +449,43 @@ class PositionSweepWorker(SweepWorker):
             count = 0
             gate_points = plan.points  # only the gate points within the channel limits
             total = len(x) * len(y) * gate_points
-            scanner = self.station.piezo300
-            def move(axis, target, rate):
-                return ramp_scanner(scanner, axis, target, rate, self.check_pause_and_stop)
-            for iy, yv in enumerate(y):
-                # This return is deliberately completed BEFORE changing Y.
-                self.status_updated.emit('Status: Slowly returning X to the line start...')
-                if not move(1, x[0], self.scan['return_rate']): break
-                if not move(2, yv, self.scan['move_rate']): break
-                for ix, xv in enumerate(x):
-                    if not move(1, xv, self.scan['move_rate']): break
+            move_rate, return_rate = self.scan['move_rate'], self.scan['return_rate']
+            keep_running = self.check_pause_and_stop
+            if turned:
+                # X and Y together along straight lines: slowly from where the scanner is to the
+                # first position, along each line, back along it slowly, then a step to the next.
+                def together(iy, ix, rate):
+                    return ramp_scanner_together(scanner, {1: x_volts[iy, ix], 2: y_volts[iy, ix]}, rate, keep_running)
+                def to_line(iy):
+                    return together(iy, 0, return_rate if iy == 0 else move_rate)
+                def to_pixel(iy, ix):
+                    return together(iy, ix, move_rate)
+                def back(iy):
+                    return together(iy, 0, return_rate)
+                line_status = 'Status: Moving to the line start...'
+            else:
+                def move(axis, target, rate):
+                    return ramp_scanner(scanner, axis, target, rate, keep_running)
+                def to_line(iy):
+                    # This return is deliberately completed BEFORE changing Y.
+                    return move(1, x_volts[0, 0], return_rate) and move(2, y_volts[iy, 0], move_rate)
+                def to_pixel(iy, ix):
+                    return move(1, x_volts[iy, ix], move_rate)
+                def back(iy):
+                    return move(1, x_volts[iy, 0], return_rate)
+                line_status = 'Status: Slowly returning X to the line start...'
+            for iy in range(len(y)):
+                self.status_updated.emit(line_status)
+                if not to_line(iy): break
+                for ix in range(len(x)):
+                    if not to_pixel(iy, ix): break
                     end = time.monotonic() + self.scan['settle']
                     while time.monotonic() < end and self.check_pause_and_stop(): time.sleep(0.02)
                     if not self.check_pause_and_stop(): break
                     self.store.position_started(iy, ix, scanner_state(scanner))
                     self.position_started.emit(iy, ix)
-                    position_status = (f'Status: DGS at scanner X={xv:g} V, Y={yv:g} V '
+                    where_now = pixel_text(x, y, iy, ix, angle, unit, x_volts, y_volts)
+                    position_status = (f'Status: DGS at {where_now} '
                                        f'(pixel {iy * len(x) + ix + 1}/{len(x) * len(y)})')
                     self.status_updated.emit(f'{position_status}: 0/{gate_points} gate points')
                     gate = SweepWorker(self.station, self.params)
@@ -291,13 +512,14 @@ class PositionSweepWorker(SweepWorker):
                     if errors: raise RuntimeError(errors[0])
                     complete = self.store.position_finished(iy, ix)
                     if self._is_running and not complete:
-                        raise RuntimeError(f'Incomplete DGS at scanner X={xv:g} V, Y={yv:g} V. '
+                        raise RuntimeError(f'Incomplete DGS at {where_now}. '
                                            'Scan stopped before moving to another position; partial data retained.')
                     self.position_finished.emit(iy, ix)
                     if not self.check_pause_and_stop(): break
                 if not self.check_pause_and_stop(): break
-                # Also return slowly after the final line. Leave Y at its last line.
-                if not move(1, x[0], self.scan['return_rate']): break
+                # Also return slowly after the final line. Leave Y (the line) where it is.
+                if turned: self.status_updated.emit('Status: Slowly returning along the line to its start...')
+                if not back(iy): break
             self.completed = self._is_running and count == total
             self.store.set_status('complete' if self.completed else 'interrupted')
         except Exception as exc:
