@@ -168,7 +168,8 @@ class PositionMotionControls:
         increment.setToolTip(f'Largest voltage step of every scanner ramp (0.001 to {MAX_INCREMENT:g} V). '
                              'Ramps move in equal steps of at most this size and wait step / rate before '
                              'each. Every step also waits for several controller readbacks, so a small '
-                             'increment makes long moves slow.')
+                             'increment makes long moves slow. Each step is a single jump of the output: '
+                             'a large increment moves the scanner in jumps, with the waits between them.')
         self.apply_scanner_settings_btn = QtWidgets.QPushButton(APPLY_SETTINGS_TEXT)
         self.apply_scanner_settings_btn.clicked.connect(self.apply_scanner_settings)
         form.addRow(self.apply_scanner_settings_btn)

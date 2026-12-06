@@ -15,6 +15,9 @@ from drivers.attocube_anc150 import AttocubeANC150
 from drivers.attocube_anc300 import AttocubeANC300
 from fake_anc150 import FakeANC150Port, connect_fake
 from measurements.position_tab import PositionTab
+# The lab GUI imports the dual-gate window before it builds the Dashboard, and that module makes
+# every QDoubleSpinBox its ScientificDoubleSpinBox; importing it here tests the boxes the GUI shows.
+from measurements.Dual_gate_sweep_gui import ScientificDoubleSpinBox
 from scanner_safety import MAX_INCREMENT, MAX_RAMP_RATE, ScannerSettings
 
 
@@ -140,6 +143,59 @@ class PositionMotionTests(unittest.TestCase):
         for seconds in waits:
             self.assertAlmostEqual(seconds, .1)
         self.assertAlmostEqual(self.scanner.get_voltage(1), 1)
+
+    def test_dashboard_takes_a_typed_10_V_increment_and_ramps_still_check_every_step(self):
+        # Until 6 Dec 2026 the increment box stopped at 1 V; the user asked for 10 V.
+        self.assertEqual(MAX_INCREMENT, 10)
+        tab = self.tab()
+        box = tab.scanner_setting_inputs['increment']
+        self.assertIsInstance(box, ScientificDoubleSpinBox)
+        self.assertEqual(box.maximum(), 10)
+        def type_text(text):
+            box.selectAll()
+            QtTest.QTest.keyClicks(box, text)
+            QtTest.QTest.keyClick(box, QtCore.Qt.Key.Key_Return)
+        with tempfile.TemporaryDirectory() as directory:
+            with patch('measurements.position_tab.parent_dir', directory), \
+                 patch.object(self.scanner, '_write_voltage_step') as write:
+                type_text('10.5')  # above the cap: Enter keeps the previous value
+                self.assertEqual(box.value(), .01)
+                self.assertEqual(box.text(), '0.01')
+                type_text('2')
+                self.assertEqual(box.value(), 2)
+                type_text('10')
+                self.assertEqual(box.value(), 10)
+                tab.apply_scanner_settings()
+                saved = json.loads((Path(directory) / 'value_storage').read_text())['position']['scanner_safety']
+            write.assert_not_called()  # applying settings never moves the scanner
+        self.assertEqual(saved['increment'], 10)
+        self.assertEqual(self.scanner.scanner_settings.increment, 10)
+        with self.assertRaisesRegex(ValueError, '0.001 to 10 V'):
+            ScannerSettings(increment=10.001)
+        # A 20 V move: two 10 V jumps, each after 10 V / 0.2 V/s = 50 s, each read back.
+        events = []
+        original = self.scanner._write_voltage_step
+        def write_step(axis, value):
+            events.append(('write', axis, value))
+            original(axis, value)
+        def wait(seconds, keep_running):
+            events.append(('wait', seconds))
+            return keep_running()
+        with patch('scanner_safety.wait_for_motion', side_effect=wait), \
+             patch.object(self.scanner, '_write_voltage_step', side_effect=write_step), \
+             patch.object(self.scanner, 'get_offset_and_mode', wraps=self.scanner.get_offset_and_mode) as check:
+            self.assertTrue(self.scanner.ramp_voltages({1: 20}))
+            self.assertEqual(events, [('wait', 50.0), ('write', 1, 10.0), ('wait', 50.0), ('write', 1, 20.0)])
+            self.assertEqual(check.call_count, 2)  # mode and offset checked before each jump
+            self.assertAlmostEqual(self.scanner.get_voltage(1), 20)
+            # The limits still apply before anything moves: 20 + 41 V is above the 60 V maximum.
+            events.clear()
+            with self.assertRaisesRegex(ValueError, 'outside the configured 0 to 60 V limits'):
+                self.scanner.ramp_voltages({1: 41}, relative=True)
+            with self.assertRaisesRegex(ValueError, 'outside the configured 0 to 60 V limits'):
+                self.scanner.ramp_voltages({1: 30, 2: 61})
+            self.assertEqual(events, [])
+        self.assertAlmostEqual(self.scanner.get_voltage(1), 20)
 
     def test_apply_button_is_marked_while_typed_settings_are_not_applied(self):
         # On 18 Nov 2026 typed values looked applied, but ramps kept using 1 V/s.

@@ -10,10 +10,11 @@ import time
 STORAGE_PATH = Path(__file__).resolve().parent / 'value_storage'
 # Fastest ramp rate the Dashboard accepts (1 V/s until 18 Nov 2026). Position DGS rates share it.
 MAX_RAMP_RATE = 5.0
-# Largest step the Dashboard accepts (0.05 V until 18 Nov 2026). Ramps move in equal steps of at
-# most the applied increment, and every step also exchanges 4 commands with the ANC300 (9 until
-# 18 Nov 2026), so a tiny increment makes long moves crawl.
-MAX_INCREMENT = 1.0
+# Largest step the Dashboard accepts (0.05 V until 18 Nov 2026, 1 V until 6 Dec 2026). Ramps move
+# in equal steps of at most the applied increment, and every step also exchanges 4 commands with
+# the ANC300 (9 until 18 Nov 2026), so a tiny increment makes long moves crawl. Each step is one
+# jump of the output: the rate sets only the wait before it, so a large increment moves in jumps.
+MAX_INCREMENT = 10.0
 READBACK_TOLERANCE_V = 0.001  # an offset readback must match the expected value this closely
 RECHECK_S = 0.05              # pause before reading an offset that did not match once more
 

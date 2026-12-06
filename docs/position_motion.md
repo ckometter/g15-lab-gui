@@ -8,9 +8,10 @@ the scanner. Typed values change nothing until applied: meanwhile the button rea
 
 Defaults are 0–60 V, a maximum ramp rate of **0.2 V/s**, and a maximum increment of
 **0.01 V**. The settings permit voltage bounds within 0–150 V, rates from
-0.001–5 V/s, and increments from 0.001–1 V (`MAX_RAMP_RATE` and `MAX_INCREMENT`
+0.001–5 V/s, and increments from 0.001–10 V (`MAX_RAMP_RATE` and `MAX_INCREMENT`
 in [`scanner_safety.py`](../scanner_safety.py); until 18 Nov 2026 they were 1 V/s
-and 0.05 V). Choose limits appropriate to the connected scanner. Position
+and 0.05 V, and increments stopped at 1 V until 6 Dec 2026). Choose limits
+appropriate to the connected scanner. Position
 dual-gate scans also retain their existing 60 V ceiling; their forward/return
 rates are capped by the Dashboard rate.
 
@@ -25,6 +26,11 @@ poll added 6 between steps, and a step was limited to 0.05 s of travel at the
 rate, so at 1 V/s it never exceeded 0.05 V. An arrow click moves by the
 **Step size** beside the arrows (default 0.1 V); the increment only sets how that
 move is divided.
+
+Each step is a single jump of the scanner's output voltage: the rate sets only the
+wait before it. A large increment therefore moves the scanner in jumps. With a 10 V
+increment and 0.2 V/s, a 20 V move waits 50 s, jumps 10 V, waits 50 s and jumps
+again. The limits still apply to every step, and each step is still read back.
 
 A position scan's time per line is mostly these ramps. For example, X positions
 2 V apart at 1 V/s take at least 2 s per move, and a 40 V return at 0.2 V/s takes
