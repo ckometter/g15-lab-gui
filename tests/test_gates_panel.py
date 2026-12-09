@@ -215,7 +215,7 @@ class GatesPanelTests(unittest.TestCase):
         self.assertEqual(enabled, [0, 1])
         # No sweep begins, and each says why.
         d = self.dashboard
-        for window in (d.dual_window, d.position_dgs_window, d.bv_window, d.pl_map_window, d.scalar_map_window,
+        for window in (d.dual_window, d.position_dgs_window, d.pl_map_window, d.scalar_map_window,
                        d.capacitance_window, d.transport_window):
             with self.subTest(window=type(window).__name__):
                 window.begin_blocked_reason = None
@@ -236,7 +236,7 @@ class GatesPanelTests(unittest.TestCase):
 
     def test_it_is_locked_while_a_sweep_or_the_queue_runs(self):
         for name, title in (("dual_window", "Dual-Gate Sweep"), ("position_dgs_window", "Position DGS"),
-                            ("bv_window", "B/V Sweep"), ("transport_window", "Transport")):
+                            ("pl_map_window", "Vector Map"), ("transport_window", "Transport")):
             window = getattr(self.dashboard, name)
             with self.subTest(window=name):
                 window.is_running = True

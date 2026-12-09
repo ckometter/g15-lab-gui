@@ -19,6 +19,7 @@ For every point the sweep records, in seconds of active time (pauses excluded):
 | `settle_s` | settling time |
 | `readback_v1_s`, `readback_v2_s` | gate current and voltage readbacks |
 | `field_s` | magnet field readback (0 with no magnet) |
+| `ramp_b_s` | with B as an axis (since 9 Dec 2026): the field ramp to the point and its settle; 0 where the field stays |
 | `spectrum_s` | camera request, including the exposure |
 | `point_s` | the whole point, from the end of the previous one |
 | `paused_s` | time paused during the point (not included above) |
@@ -52,7 +53,9 @@ with h5py.File("path/to/gate_sweep.h5") as f:
 The label names the day, the total duration and the pace, for example
 `Expected End: tomorrow 14:05 · 20 h 12 min in total · 2.39 s per point`.
 It models a point as settling + frames x exposure + |gate step| / ramp rate per
-gate + an overhead per point:
+gate + an overhead per point. With B as an axis, each field ramp adds its time at the
+Measurement setup's rate, about 2 s and the field settle
+([FIELD_AXIS.md](FIELD_AXIS.md#the-dual-gate-sweep)):
 
 1. Before the first points it starts from the overhead of the last measured
    sweep (`dual_gate.point_overhead_s` in `value_storage`), marked "pace of the

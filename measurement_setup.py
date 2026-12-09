@@ -38,7 +38,7 @@ KEYSIGHT_OUTPUTS = ("smu:1", "smu:2")
 # The magnet (drivers/oxford_magnet.py): ±15 T, at most 1.05 T/min (OxfordMagnet.MAX_SWEEP_RATE_LOW_B).
 MAGNET_RANGE_T = 15.0
 FIELD_RATE_RANGE_T_PER_MIN = (1e-3, 1.05)
-# Until the setup says otherwise: B within ±1 T, at 0.5 T/min (the B/V Sweep tab's default rate).
+# Until the setup says otherwise: B within ±1 T, at 0.5 T/min (the retired B/V Sweep tab's default rate).
 DEFAULT_MAX_FIELD_T = 1.0
 DEFAULT_FIELD_RATE_T_PER_MIN = 0.5
 

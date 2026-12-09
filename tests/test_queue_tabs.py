@@ -34,7 +34,7 @@ class QueueTabsTests(unittest.TestCase):
             "shared": {"exposure_time": 0.01, "settling_time": 0.0},
             "single_spectra": {"num_spectra": 1},
         }))
-        for name in ("single_spectra_gui", "Dual_gate_sweep_gui", "B_V_sweep_gui",
+        for name in ("single_spectra_gui", "Dual_gate_sweep_gui",
                      "photoluminescence_map_gui", "scalar_map_gui", "polarization_control_gui", "position_dgs_gui",
                      "gate_map_gui", "capacitance_gui", "transport_gui"):
             module = importlib.import_module("measurements." + name)
@@ -90,17 +90,26 @@ class QueueTabsTests(unittest.TestCase):
         window.num_spectra_box.setValue(1)
         return self.add("single_spectra")
 
-    def add_bv_sweep(self):
-        window = self.dashboard.bv_window
-        self.dashboard.tab_widget.setCurrentIndex(2)
-        for name, value in (("v_start", 0.0), ("v_end", 0.01), ("v_pts", 2),
-                            ("b_start", 0.0), ("b_end", 0.0), ("b_pts", 1),
-                            ("settling_box", 0.0), ("exposure_box", 0.01)):
+    def dual_gate_with_field(self, field_end=0.0):
+        """The Dual-Gate Sweep with B as axis 2 (the B/V Sweep's sweeps until 9 Dec 2026): CH1 at
+        two points, CH2 held, B from 0 T to ``field_end`` at one point (or two)."""
+        window = self.dashboard.dual_window
+        self.dashboard.tab_widget.setCurrentIndex(1)
+        combo = window.field_choice_combo
+        combo.setCurrentIndex(combo.findData("c2"))
+        combo.activated.emit(combo.currentIndex())
+        for axis, (start, end, points) in (("c1", (0.0, 0.01, 2)), ("c2", (0.0, field_end, 1 if not field_end else 2))):
+            getattr(window, f"{axis}_start").setValue(start)
+            getattr(window, f"{axis}_end").setValue(end)
+            getattr(window, f"{axis}_pts").setValue(points)
+        for name, value in (("settling_box", 0.0), ("exposure_box", 0.01), ("field_settle_spin", 0.0)):
             getattr(window, name).setValue(value)
-        window.end_ramp_zero.setChecked(False)
-        window.end_ramp_ground.setChecked(False)
         window.on_sweep_range_changed()
-        return self.add("bv_sweep")
+        return window
+
+    def add_field_sweep(self):
+        self.dual_gate_with_field()
+        return self.add("dual_gate")
 
     def add_map(self, key, window, index):
         self.dashboard.tab_widget.setCurrentIndex(index)
@@ -134,21 +143,21 @@ class QueueTabsTests(unittest.TestCase):
 
     # -- tests -----------------------------------------------------------------------------
     def test_one_queue_runs_an_entry_of_every_tab_in_turn_each_on_its_own_tab(self):
-        entries = [self.add_single_spectrum(), self.add_bv_sweep(),
+        entries = [self.add_single_spectrum(), self.add_field_sweep(),
                    self.add_map("scalar_map", self.dashboard.scalar_map_window, 4),
                    self.add_map("vector_map", self.dashboard.pl_map_window, 3),
                    self.add_gate_map("capacitance", self.dashboard.capacitance_window, CAPACITANCE_TAB),
                    self.add_gate_map("transport", self.dashboard.transport_window, TRANSPORT_TAB),
                    self.add_position_scan()]
         self.assertEqual([entry.tab for entry in entries],
-                         ["single_spectra", "bv_sweep", "scalar_map", "vector_map", "capacitance", "transport",
+                         ["single_spectra", "dual_gate", "scalar_map", "vector_map", "capacitance", "transport",
                           "position_dgs"])
         self.assertEqual([self.panel.table.item(row, 1).text() for row in range(len(entries))],
-                         ["Single Spectra", "B/V Sweep", "Scalar Map", "Vector Map", "Capacitance", "Transport",
+                         ["Single Spectra", "Dual-Gate Sweep", "Scalar Map", "Vector Map", "Capacitance", "Transport",
                           "Position DGS"])
         self.assertTrue(self.panel.run_queue(), self.errors.call_args)
         question = self.questions.call_args.args[2]
-        self.assertIn("Run 7 entries (1, 2, 3, 4, 5, 6, 7) on the Single Spectra, B/V Sweep, Scalar Map, "
+        self.assertIn("Run 7 entries (1, 2, 3, 4, 5, 6, 7) on the Single Spectra, Dual-Gate Sweep, Scalar Map, "
                       "Vector Map, Capacitance, Transport and Position DGS tabs", question)
         tabs_seen = set()
 
@@ -160,7 +169,7 @@ class QueueTabsTests(unittest.TestCase):
         record = json.loads(self.panel.runner.record.path.read_text(encoding="utf-8"))
         self.assertEqual(record["run"]["outcome"], "finished", record["run"]["message"])
         self.assertEqual([entry["result"]["status"] for entry in record["entries"]], ["done"] * 7)
-        self.assertTrue({0, 2, 3, 4, 7, CAPACITANCE_TAB, TRANSPORT_TAB} <= tabs_seen | {7})
+        self.assertTrue({0, 1, 3, 4, 7, CAPACITANCE_TAB, TRANSPORT_TAB} <= tabs_seen | {7})
         self.assertEqual(self.dashboard.tab_widget.currentIndex(), 7)  # the last entry's tab
         self.errors.assert_not_called()  # no dialog waited during the runs
         for number, entry in enumerate(record["entries"], 1):
@@ -175,23 +184,18 @@ class QueueTabsTests(unittest.TestCase):
         # The copies have the names the tabs' Save proposes, in the dated folder.
         copies = {entry["tab"]: Path(entry["result"]["copy"]).name for entry in record["entries"]
                   if entry["result"].get("copy")}
-        self.assertRegex(copies["bv_sweep"], r"^\d{4}_\d\d_\d\d_bv_sweep_\d{6}\.h5$")
+        # B at one point: like a one-point gate axis, not in the name; the field is its "0T".
+        self.assertRegex(copies["dual_gate"], r"^\d{4}_\d\d_\d\d_DGS_RC_0T_0p01s_1a_1090nm_CH1_0-0p01V_2x1_\d{6}\.h5$")
         self.assertRegex(copies["single_spectra"], r"^\d{4}_\d\d_\d\d_spectra_\d{6}\.h5$")
         self.assertRegex(copies["capacitance"], r"^\d{4}_\d\d_\d\d_.*\.h5$")
         self.assertIn("PSDGS_", copies["position_dgs"])
 
     def test_an_entry_its_tab_would_refuse_is_not_added(self):
-        use_setup(self, wide_limits(smu_1=(-0.005, 0.005)))
-        window = self.dashboard.bv_window
-        self.dashboard.tab_widget.setCurrentIndex(2)
-        window.v_start.setValue(0.0)
-        window.v_end.setValue(0.01)
-        window.v_pts.setValue(2)
-        window.on_sweep_range_changed()
-        self.dashboard.queue_add_buttons["bv_sweep"].click()
+        # B beyond the Measurement setup's window (±1 T by default).
+        self.dual_gate_with_field(field_end=1.5)
+        self.dashboard.queue_add_buttons["dual_gate"].click()
         self.assertEqual(self.panel.entries, [])
-        self.assertIn("Keysight CH1 would reach +0.01 V, above its highest allowed +0.005 V",
-                      self.warnings.call_args.args[2])
+        self.assertIn("outside the magnet's ±1 T window", self.warnings.call_args.args[2])
         # A Capacitance entry is made with the tab's wiring and must run with it.
         entry = self.add_gate_map("capacitance", self.dashboard.capacitance_window, CAPACITANCE_TAB)
         combo = self.dashboard.capacitance_window.wiring_combos["sample"]
@@ -223,8 +227,24 @@ class QueueTabsTests(unittest.TestCase):
         self.wait_for(lambda: window.exposure_box.value() == 0.02, timeout=10)
         self.wait_for(lambda: window.num_spectra_box.value() == 3, timeout=10)
 
+    def test_a_b_v_sweep_entry_of_an_older_queue_file_says_what_replaced_it(self):
+        path = self.directory / "before_9_dec.json"
+        path.write_text(json.dumps({"format": mq.QUEUE_FORMAT, "version": mq.QUEUE_VERSION, "entries": [
+            {"tab": "bv_sweep", "settings": {"sweep_variable": "CH1", "b_start": 0.0, "b_end": 0.5}}]}))
+        loaded, _options = mq.load_queue_file(path)
+        self.panel.entries[:] = loaded
+        self.panel.entries_changed()
+        problems = self.panel.check(loaded[0])
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("B/V Sweep entries no longer run: since 9 Dec 2026 the Dual-Gate "
+                                               "Sweep sweeps the field"), problems)
+        self.assertEqual(self.panel.table.item(0, 1).text(), "B/V Sweep")
+        self.assertFalse(self.panel.run_queue(confirm=False))
+        self.assertIn("Entry 1: B/V Sweep entries no longer run", self.errors.call_args.args[2])
+        self.assertFalse(self.panel.runner.running())
+
     def test_a_queue_with_several_tabs_survives_its_file(self):
-        self.add_bv_sweep()
+        self.add_field_sweep()
         self.add_gate_map("transport", self.dashboard.transport_window, TRANSPORT_TAB)
         path = self.directory / "mixed.json"
         self.panel.save_queue_file(path)

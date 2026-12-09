@@ -2,8 +2,10 @@
 
 The measurement queue runs measurements one after another, for example
 overnight with different ranges. Since 26 Nov 2026 any measurement tab can be
-queued: Single Spectra (Acquire), Dual-Gate Sweep, B/V Sweep, Vector Map, Scalar
-Map, Position DGS, Capacitance and Transport, also mixed in one queue. Every run
+queued: Single Spectra (Acquire), Dual-Gate Sweep, Vector Map, Scalar
+Map, Position DGS, Capacitance and Transport, also mixed in one queue. A B/V Sweep
+entry (that tab until 9 Dec 2026) no longer runs: make it a Dual-Gate entry with B
+as an axis. Every run
 goes through its tab's own Begin. So it gets the same checks, current limits,
 protected ramps, autosave, filenames and metadata as when you press Begin. Each
 run gets its own files, and a record lists what ran.
@@ -23,7 +25,7 @@ run gets its own files, and a record lists what ran.
 - **Time** is the estimate. For Dual-Gate and Position DGS it is the model of
   Expected End ([SWEEP_TIMING.md](SWEEP_TIMING.md)), starting where the previous
   run of the tab leaves the gates; for Capacitance and Transport their tab's own
-  estimate; for Single Spectra exposure × acquisitions. B/V Sweep and the maps
+  estimate; for Single Spectra exposure × acquisitions. The maps
   give none, so the queue's total is then left out.
 - An entry Begin would refuse is not added; the message gives Begin's reason.
 - To edit an entry:
@@ -44,9 +46,8 @@ and protected stays as set, for every entry of the queue:
 
 | Tab | In the entry | Stays as set |
 |---|---|---|
-| Dual-Gate Sweep | the axes' sweep variables (names), with the matrix a–d and V1/V2 outputs they had when the entry was made; C1/C2 start, end and points; variable order, serpentine; **Ramp gates to 0 V when complete**; exposure, settling time; filename wavelength | the sweep variables' definitions (Measurement setup); current limits, source modes, **Output on**; ramp rates; Single Spectra settings: frames per point, grating, centre wavelength, background and reference |
+| Dual-Gate Sweep | the axes' sweep variables (names), with the matrix a–d and V1/V2 outputs they had when the entry was made; C1/C2 start, end and points (B's in tesla); with B as an axis (since 9 Dec 2026) the held variable and its value, the field settle, **Ramp the field to 0 T when complete**, Faraday compensation and rotation (an entry made before has none and runs as before); variable order, serpentine; **Ramp gates to 0 V when complete**; exposure, settling time; filename wavelength | the sweep variables' definitions (Measurement setup); the magnet's field window and ramp rate ([FIELD_AXIS.md](FIELD_AXIS.md)); current limits, source modes, **Output on**; ramp rates; Single Spectra settings: frames per point, grating, centre wavelength, background and reference |
 | Position DGS | the Dual-Gate entry, plus the scanner raster: X/Y start, size and step, the Angle, forward and return rates, position settling. The entry's start is the scan origin: the scanner ramps there from where it is. Start, size and step keep the scanner's µm per V they were typed with (`scanner_calibration`, `{}` for volts), so a new factor in the Measurement setup leaves the scan where it was on the scanner. An entry made before 6 Dec 2026 is at 0° in volts | as Dual-Gate |
-| B/V Sweep | the swept variable, its start, end and points; the held variables and their values; field start, end and points; variable order, serpentine; exposure, settling; Faraday compensation and rotation; **End ramp to zero field** and **End ramp to ground** | the sweep variables' definitions, ramp rates, current limits, frames per point, the magnet's rate |
 | Vector Map, Scalar Map | X and Y parameter; start, end and points of each; the Angle; the held variables and their values. Position values keep their µm per V as Position DGS's do | the sweep variables' definitions, exposure and settling (shared settings), scanner and magnet settings |
 | Capacitance, Transport | the tab's settings as its Save records them: X and Y axes (B included), ranges and points, the held variables, the voltage of an electrode held externally, settling, the field settle, **Ramp to 0 V when complete**, **Ramp the field to 0 T when complete**, the lock-in and AWG settings, comment. An entry made before B could be an axis (2 Dec 2026) has no field settings and runs as before | the electrode wiring (Electrodes and limits), the sweep variables' definitions, the magnet's field window and ramp rate ([FIELD_AXIS.md](FIELD_AXIS.md)) |
 | Single Spectra | exposure, acquisitions, accumulation: one **Acquire** of the signal | grating, centre wavelength, background and reference. After the run the tab's own exposure and acquisitions come back, so the sweeps after it keep their frames per point |
@@ -74,10 +75,12 @@ Press **Run queue**:
      the uVoltDAQ's ±10 V, the channel limits of the Measurement setup). As with
      Begin, points beyond those limits are skipped, and the queue's time
      estimate leaves them out too. Voltage-source mode, a connected uVoltDAQ for
-     DAC gates and the V1/V2 outputs the entry was made with. Position DGS also
+     DAC gates and the V1/V2 outputs the entry was made with. With B as an axis, the
+     held variable, every field within the setup's window and a connected magnet
+     that the Dashboard tab is not ramping. Position DGS also
      its raster: every position's X and Y outputs within the scanner limit (after
      the Angle), the number of positions, the return rate;
-   - B/V Sweep and the maps: the swept and held variables, which must fix their
+   - the maps: the swept and held variables, which must fix their
      outputs (at most two, Keysight or uVoltDAQ, with a connected uVoltDAQ for DAC
      gates); every gate target within the channel limits (refused, not skipped,
      as on the tab), the scanner targets of the maps: every point's X and Y
@@ -137,8 +140,7 @@ While it runs:
   - Tick the end ramp on the entries if the gates should meet at 0 V between runs.
 - **After the last entry.** With **Ramp gates to 0 V after the last entry** (on by
   default), the last entry's complete run ends with its tab's own end ramp:
-  **Ramp gates to 0 V when complete** (Dual-Gate, Position DGS), **End ramp to
-  ground** (B/V Sweep; it also switches the outputs off), **Ramp to 0 V when
+  **Ramp gates to 0 V when complete** (Dual-Gate, Position DGS), **Ramp to 0 V when
   complete** (Capacitance, Transport). The maps and Single Spectra have none, and
   the confirmation says so when one of them is last.
   - The record notes when the queue added this ramp.
@@ -170,7 +172,7 @@ right after it.
 - **Named copy.** Each run is also saved under the name its tab's Save proposes,
   in `<date>/`, for example
   `2026_11_25_DGS_RC_0T_0p1s_2a_1090nm_Vc1_m0p5-0p5V_Vc2_m1-1V_21x41_221930.h5`
-  (Dual-Gate and Position DGS plus the start time), `<date>_bv_sweep_HHMMSS.h5`,
+  (Dual-Gate and Position DGS plus the start time),
   `<date>_vector_map_HHMMSS.h5`, `<date>_scalar_map_HHMMSS.h5`, the Capacitance
   and Transport names, and `<date>_spectra_HHMMSS.h5`; HHMMSS is the run's start.
   - A run that did not complete gets `_interrupted`.
@@ -219,8 +221,9 @@ A queue file has this form:
 ```
 
 The settings are those of an entry made with **Add to queue**, so save one to
-start from; `tab` is `single_spectra`, `dual_gate`, `bv_sweep`, `vector_map`,
-`scalar_map`, `position_dgs`, `capacitance` or `transport`. Every key must be present and every value must fit its field. A
+start from; `tab` is `single_spectra`, `dual_gate`, `vector_map`,
+`scalar_map`, `position_dgs`, `capacitance` or `transport` (a `bv_sweep` entry, from
+before 9 Dec 2026, is refused with a note). Every key must be present and every value must fit its field. A
 misspelled key is refused, not replaced by a default. This makes five entries
 with growing ranges from a saved one:
 

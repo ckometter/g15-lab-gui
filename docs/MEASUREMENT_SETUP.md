@@ -91,7 +91,7 @@ Transport: "Not driven") has no output, so no limit here; with the sample held a
   when Begin is pressed). Points beyond them are skipped, as described in
   [GATE_CURRENT_PROTECTION.md](GATE_CURRENT_PROTECTION.md#channel-limits-in-gate-sweeps);
   only a sweep with no point within the limits is refused.
-- **B/V Sweep and the Vector and Scalar maps** refuse a sweep with any point beyond
+- **The Vector and Scalar maps** refuse a sweep with any point beyond
   the limits of the outputs their variables drive, before any device changes.
 - **Capacitance and Transport** refuse a sweep, a Go to or a ramp to 0 V with any
   target beyond the limits of the outputs their electrodes are wired to.
@@ -102,7 +102,7 @@ Transport: "Not driven") has no output, so no limit here; with the sample held a
 
 A difference limit can break in the middle of a move whose two ends both keep it:
 when V1 ramps first while V2 waits, V1 − V2 changes by the whole of V1's step. So
-the tabs that ramp one output after the other (Dual-Gate, Position DGS, B/V Sweep,
+the tabs that ramp one output after the other (Dual-Gate, Position DGS,
 the maps and Dual-Gate's end ramp) pick the order that keeps every difference limit;
 when no order of whole ramps does, they split the move along the straight line
 into 2, 4, 8, … equal steps, each in its own order (`channel_limits.plan_moves`).
@@ -141,8 +141,8 @@ the note says which. It never takes over a stored current limit: those start at
 
 ## Magnet
 
-Since 2 Dec 2026, B, the magnet's field, can be an axis of Capacitance and Transport
-([FIELD_AXIS.md](FIELD_AXIS.md)). The **Magnet** group sets how far and how fast
+Since 2 Dec 2026, B, the magnet's field, can be an axis of Capacitance and Transport,
+and since 9 Dec 2026 of the Dual-Gate Sweep ([FIELD_AXIS.md](FIELD_AXIS.md)). The **Magnet** group sets how far and how fast
 those sweeps may take it:
 
 - **|B| at most**: 0 to 15 T, 1 T by default. A sweep with a field beyond ±this,
@@ -151,7 +151,7 @@ those sweeps may take it:
   The note next to it gives the rate in mT/s and the time per tesla.
 
 Files record both in `magnet_settings_json`. The Dashboard tab's magnet controls
-and the B/V Sweep tab do not use them; they keep their own settings. A setup saved
+do not use them; they keep their own settings. A setup saved
 before 2 Dec 2026 (version 3) starts at the defaults, and the window says so when it
 opens.
 
@@ -192,13 +192,12 @@ Every sweep tab picks its axes from these and holds others at a value:
 
 | Tab | Axes | Held |
 |---|---|---|
-| Dual-Gate Sweep, Position DGS | Axis 1 and Axis 2: two variables that together use two outputs, which then drive V1 and V2 | none |
-| B/V Sweep | one variable, by B | what the swept variable needs, e.g. p0 for n0 |
+| Dual-Gate Sweep, Position DGS | Axis 1 and Axis 2: two variables that together use two outputs, which then drive V1 and V2. In the Dual-Gate Sweep one axis may be B | none; with B as an axis, one variable in B's place, e.g. p0 for n0 |
 | Vector Map, Scalar Map | X and Y: position X, position Y, B or a variable | what the gate axes need; also gates during a scanner map |
 | Capacitance, Transport | X and Y: variables over the outputs wired to the electrodes | until every wired output is fixed |
 
 The outputs the variables use drive the sweep: Keysight channels or uVoltDAQ DACs,
-whichever the variables are defined over. Dual-Gate, Position DGS, B/V Sweep and the
+whichever the variables are defined over. Dual-Gate, Position DGS and the
 maps drive at most two, as the gates V1 and V2 (Keysight CH1 is always V1 and CH2
 always V2; a DAC takes a free one). Capacitance and Transport drive the outputs
 wired to their electrodes. Until 27 Nov 2026 B/V Sweep, the maps and Position DGS
@@ -268,8 +267,8 @@ definitions, and records which of them it swept and held:
 
 | Tab | Swept | Held |
 |---|---|---|
-| Dual-Gate, Position DGS | `c1_name`, `c2_name` with `coeff_a` … `coeff_d` as before; `c1_definition`, `c2_definition` | none |
-| B/V Sweep | `control_variable` (`v_coords` holds its values), `control_variable_definition` | `held_variables_json`, `held_variables_definition` |
+| Dual-Gate, Position DGS | `c1_name`, `c2_name` with `coeff_a` … `coeff_d` as before; `c1_definition`, `c2_definition` | none; with B as an axis `hold_name`, `hold_value_V`, `hold_definition` |
+| B/V Sweep (until 9 Dec 2026) | `control_variable` (`v_coords` holds its values), `control_variable_definition` | `held_variables_json`, `held_variables_definition` |
 | Vector, Scalar Map | `x_param`, `y_param` in the embedded settings | `held` there |
 | Capacitance, Transport | `x_name`, `y_name`, `coordinate_mode` "variables"; datasets `x_values` and `y_values` (before: `n0`, `p0`) | `held_variables` |
 

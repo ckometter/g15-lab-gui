@@ -44,14 +44,16 @@ def read_field(magnet):
 
 class FieldRamp:
     """Takes the magnet to the fields of one sweep. ``rate``: T/min; ``settle``: s after each
-    ramp; ``status(text)`` shows progress; ``control``: the run's RunControl."""
+    ramp; ``status(text)`` shows progress; ``control``: the run's RunControl; ``holding``: what
+    keeps its voltages when a ramp fails, for the message ("the gates" in the Dual-Gate Sweep)."""
 
-    def __init__(self, magnet, rate, settle, control, status=None):
+    def __init__(self, magnet, rate, settle, control, status=None, holding="the electrodes"):
         self.magnet = magnet
         self.rate = float(rate)
         self.settle = float(settle)
         self.control = control
         self.status = status or (lambda text: None)
+        self.holding = holding
         self.field = None   # the field the magnet holds at for this sweep, None before its first ramp
 
     def read(self):
@@ -123,7 +125,7 @@ class FieldRamp:
                     if now - stalled >= STALL_S:
                         raise FieldRampError(
                             f"The magnet stopped at {field:+.4f} T, short of {target:+.4f} T "
-                            f"(activity: {self._activity()}). It holds there; the electrodes hold their voltages.")
+                            f"(activity: {self._activity()}). It holds there; {self.holding} hold their voltages.")
                 if now > deadline:
                     raise FieldRampError(
                         f"The field ramp to {target:+.4f} T takes longer than {deadline - started:.0f} s at "

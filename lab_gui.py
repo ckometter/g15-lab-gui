@@ -17,7 +17,6 @@ from measurements.setup_window import MeasurementSetupDialog, compact_summary, c
 from measurements.setup_window import hub as setup_hub
 from measurements.single_spectra_gui import SingleSpectraWindow
 from measurements.Dual_gate_sweep_gui import MainWindow as DualGateMainWindow
-from measurements.B_V_sweep_gui import BVSweepWindow
 from measurements.polarization_control_gui import PolarizationControlWindow
 from measurements.photoluminescence_map_gui import PhotoluminescenceMapWindow
 from measurements.scalar_map_gui import ScalarMapWindow
@@ -30,6 +29,8 @@ from measurements.bronkhorst_panel import BronkhorstPanel, BronkhorstWorker
 initialize_station = station_setup.initialize_station
 
 # Tab indices are positional; new tabs are appended so earlier indices are unchanged.
+# Index 2 was the B/V Sweep until 9 Dec 2026; a hidden tab keeps its place.
+RETIRED_BV_TAB = 2
 CAPACITANCE_TAB = 8
 TRANSPORT_TAB = 9
 
@@ -69,11 +70,14 @@ class LabMainWindow(QtWidgets.QMainWindow):
         dual_widget = self.dual_window.centralWidget()
         self.tab_widget.addTab(dual_widget, "Dual‑Gate Sweep")
 
-        # ---- B/V Sweep Tab ------------------------------------------------------
-        self.bv_window = BVSweepWindow(station, embed=True)
-        self.bv_window.single_spectra_window = self.single_window
-        bv_widget = self.bv_window.centralWidget()
-        self.tab_widget.addTab(bv_widget, "B/V Sweep")
+        # ---- Index 2: the B/V Sweep until 9 Dec 2026 ---------------------------------
+        # Its sweeps are the Dual-Gate Sweep's with B as an axis (its Magnetic field group); its
+        # files open in the Data plotter. This hidden tab keeps the later tabs' indices.
+        retired = QtWidgets.QLabel("The B/V Sweep is part of the Dual-Gate Sweep since 9 Dec 2026: choose B "
+                                   "as an axis in its Magnetic field group. Its files open in the Data plotter.")
+        retired.setWordWrap(True)
+        self.tab_widget.addTab(retired, "B/V Sweep")
+        self.tab_widget.setTabVisible(RETIRED_BV_TAB, False)
 
         # ---- Vector Map Tab ----------------------------------------
         self.pl_map_window = PhotoluminescenceMapWindow(station, embed=True)
@@ -114,8 +118,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
         self.gate_map_tabs = {CAPACITANCE_TAB: self.capacitance_window, TRANSPORT_TAB: self.transport_window}
 
         # The Gates panel moves outputs: no sweep begins meanwhile (manual_moves.panel_moving).
-        for window in (self.single_window, self.dual_window, self.bv_window, self.pl_map_window,
-                       self.scalar_map_window):
+        for window in (self.single_window, self.dual_window, self.pl_map_window, self.scalar_map_window):
             window.dashboard = self
         # Saved data open in the separate Data plotter program (data_plotter.py), so
         # loading and plotting never compete with a running acquisition.
@@ -379,7 +382,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
         queue = getattr(self, "queue_panel", None)
         if queue is not None and queue.runner.running():
             return "The measurement queue is running."
-        for name, title in (("dual_window", "Dual-Gate Sweep"), ("bv_window", "B/V Sweep"),
+        for name, title in (("dual_window", "Dual-Gate Sweep"),
                             ("pl_map_window", "Vector Map"), ("scalar_map_window", "Scalar Map"),
                             ("position_dgs_window", "Position DGS")):
             window = getattr(self, name, None)
@@ -402,7 +405,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
         if queue is not None and queue.runner.running():
             return True
         # The polarization worker runs continuously for polling, even when idle.
-        for name in ("single_window", "dual_window", "bv_window", "pl_map_window",
+        for name in ("single_window", "dual_window", "pl_map_window",
                      "scalar_map_window", "position_dgs_window", "capacitance_window", "transport_window"):
             window = getattr(self, name, None)
             if window is None:
@@ -443,7 +446,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
             return False
         if self.position_tab.motion_active():
             return False
-        for window in (self.dual_window, self.bv_window, self.pl_map_window,
+        for window in (self.dual_window, self.pl_map_window,
                        self.scalar_map_window, self.position_dgs_window, *self.gate_map_tabs.values()):
             if getattr(window, 'is_running', False):
                 return False
@@ -561,7 +564,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
                     self.tab_widget.setCurrentIndex(previous)
                 return
         # Automatically close any open View Control popups
-        for win_attr in ("single_window", "dual_window", "bv_window", "pol_window", "pl_map_window", "scalar_map_window", "position_dgs_window"):
+        for win_attr in ("single_window", "dual_window", "pol_window", "pl_map_window", "scalar_map_window", "position_dgs_window"):
             win = getattr(self, win_attr, None)
             if win and hasattr(win, "view_control_popup"):
                 try:
@@ -584,12 +587,6 @@ class LabMainWindow(QtWidgets.QMainWindow):
                     self.dual_window.save_storage()
                 except Exception as e:
                     print(f"Error saving dual gate settings: {e}")
-        elif prev_idx == 2:
-            if hasattr(self.bv_window, "save_storage"):
-                try:
-                    self.bv_window.save_storage()
-                except Exception as e:
-                    print(f"Error saving bv sweep settings: {e}")
         elif prev_idx == 3:
             if hasattr(self.pl_map_window, "save_storage"):
                 try:
@@ -631,9 +628,6 @@ class LabMainWindow(QtWidgets.QMainWindow):
         elif index == 1:
             if not self.manual_dc_ramp_active() and hasattr(self.dual_window, "reload_gui_from_storage"):
                 self.dual_window.reload_gui_from_storage()
-        elif index == 2:
-            if hasattr(self.bv_window, "reload_gui_from_storage"):
-                self.bv_window.reload_gui_from_storage()
         elif index == 3:
             if hasattr(self.pl_map_window, "reload_gui_from_storage"):
                 self.pl_map_window.reload_gui_from_storage()
@@ -676,10 +670,6 @@ class LabMainWindow(QtWidgets.QMainWindow):
             
         # Dual-Gate Sweep
         if getattr(self.dual_window, "is_running", False):
-            meas_running = True
-            
-        # B/V Sweep
-        if getattr(self.bv_window, "is_running", False):
             meas_running = True
             
         # Vector Map
@@ -814,7 +804,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
             return
         self.single_window.live_poll_timer.stop()
         manual_workers = [getattr(window, 'ramp_worker', None)
-                          for window in (self.dual_window, self.position_dgs_window, self.bv_window,
+                          for window in (self.dual_window, self.position_dgs_window,
                                          self.pl_map_window, self.scalar_map_window)]
         running_ramps = [worker for worker in manual_workers if worker is not None and worker.isRunning()]
         intermediate = getattr(self.single_window, '_intermediate_worker', None)
@@ -875,7 +865,6 @@ class LabMainWindow(QtWidgets.QMainWindow):
             getattr(self.position_dgs_window, "sweep_worker", None),
             getattr(self.single_window, "worker", None),
             getattr(self.dual_window, "sweep_worker", None),
-            getattr(self.bv_window, "sweep_worker", None),
             getattr(self.pl_map_window, "sweep_worker", None),
         )
         if any(worker is not None and worker.isRunning() for worker in acquisition_workers):
@@ -909,12 +898,6 @@ class LabMainWindow(QtWidgets.QMainWindow):
             if getattr(self.dual_window, "sweep_worker", None) and self.dual_window.sweep_worker.isRunning():
                 self.dual_window.sweep_worker.stop()
                 self.dual_window.sweep_worker.wait()
-        except Exception:
-            pass
-        try:
-            if getattr(self.bv_window, "sweep_worker", None) and self.bv_window.sweep_worker.isRunning():
-                self.bv_window.sweep_worker.stop()
-                self.bv_window.sweep_worker.wait()
         except Exception:
             pass
         try:
@@ -960,10 +943,6 @@ class LabMainWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
         try:
-            self.bv_window.save_storage()
-        except Exception:
-            pass
-        try:
             self.pol_window.save_storage()
         except Exception:
             pass
@@ -997,7 +976,6 @@ class LabMainWindow(QtWidgets.QMainWindow):
         adapter = DualGateQueueAdapter(self.dual_window, tab_index=1, parent=self)
         adapters = [adapter,
                     tq.SingleSpectrumQueueAdapter(self.single_window, 0, parent=self),
-                    tq.BVSweepQueueAdapter(self.bv_window, 2, parent=self),
                     tq.VectorMapQueueAdapter(self.pl_map_window, 3, parent=self),
                     tq.ScalarMapQueueAdapter(self.scalar_map_window, 4, parent=self),
                     tq.PositionDGSQueueAdapter(self.position_dgs_window, tab_index=7, parent=self),

@@ -20,7 +20,7 @@ import pyqtgraph as pg
 import theme
 from window_helpers import close_window, dispose
 
-MEASUREMENT_MODULES = ("single_spectra_gui", "Dual_gate_sweep_gui", "B_V_sweep_gui", "photoluminescence_map_gui",
+MEASUREMENT_MODULES = ("single_spectra_gui", "Dual_gate_sweep_gui", "photoluminescence_map_gui",
                        "scalar_map_gui", "polarization_control_gui", "position_dgs_gui", "gate_map_gui",
                        "capacitance_gui", "transport_gui")
 

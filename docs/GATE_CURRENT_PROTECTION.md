@@ -73,8 +73,7 @@ Simulations use the same intermediate values without real-time ramp delays.
 At each measurement point: ramp channel 1, ramp channel 2, wait the full GUI
 settling time, then acquire. Stop or a failed ramp prevents acquisition;
 resuming a paused DGS repeats the point's ramps and settling before acquiring.
-Stop holds the last gate voltages; B/V ground-on-completion remains a ramp
-applied only after successful completion. Dual Gate's **Ramp gates to 0 V when
+Stop holds the last gate voltages (and, with B as an axis, the field). Dual Gate's **Ramp gates to 0 V when
 complete** (off by default, saved as `dual_gate.ramp_to_zero`) likewise runs only
 after a complete sweep: both channels move together along a straight line to
 0 V in alternating steps of at most 0.05 V at their ramp rates, so the
@@ -109,8 +108,8 @@ the driver, within the voltage cap.
 - Every gate tab solves the same equations for its targets
   (`sweep_variables.solve`): its swept and held variables, which must be
   independent and as many as the outputs they use. Dual Gate inverts its axes'
-  matrix (a·d − b·c ≠ 0); B/V sweeps one variable with others held,
-  for example n0 with p0 held at 0.3; the maps do the same for their gate axes. A
+  matrix (a·d − b·c ≠ 0), with B as an axis the held variable in B's row, for
+  example n0 with p0 held at 0.3; the maps sweep their gate axes with others held. A
   set that does not fix its outputs, or any physical target outside the instrument
   range, blocks acquisition. A spectrum is acquired at each variable/field pair,
   and exports record the variables' definitions, the held values and the physical
@@ -173,7 +172,7 @@ variables use. The tab shows them below the matrix, read-only, with a
 V1 is driven by Keysight CH1 or one uVoltDAQ DAC output (DAC0 to DAC3); V2 by
 Keysight CH2 or another DAC output. Since 27 Nov 2026 the outputs follow the sweep
 variables (Measurement setup): the outputs the axis variables use drive the gates,
-in Dual Gate, Position DGS, B/V Sweep and both maps, and each channel box's
+in Dual Gate, Position DGS and both maps, and each channel box's
 **Output** shows which one. Choosing variables never writes to an instrument: wire
 the gate to its output first. Until then Dual Gate had an **Output** selector of
 its own and B/V Sweep, the maps and Position DGS drove only the Keysight. Every
@@ -195,7 +194,7 @@ compliance or output switch. For a gate on a DAC output:
 - Only a Keysight channel that drives a gate is checked and gets its compliance
   confirmed; an unused Keysight channel is left untouched.
 
-Position DGS drives the same outputs as Dual Gate; B/V Sweep and the maps drive the
+Position DGS drives the same outputs as Dual Gate; the maps drive the
 outputs of their swept and held variables, at most two, in the same way.
 
 ### Initializing the uVoltDAQ after power-on

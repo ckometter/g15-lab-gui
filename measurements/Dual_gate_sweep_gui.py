@@ -39,13 +39,17 @@ from measurement_data_paths import dated_measurement_filename, dated_measurement
 from measurement_data_paths import measurement_data_dir, measurement_start_text, new_measurement_start, measurement_device_modes
 from measurement_acquisition import acquire_sweep_spectrum
 from sweep_timing import (MIN_POINTS_TO_STORE, PHASE_FIELDS, STORAGE_KEY, TIMING_FIELDS, SweepEstimate,
-                          default_point_overhead, expected_end_text, stored_point_overhead, summary_text,
-                          timing_summary)
+                          default_point_overhead, expected_end_text, field_waits, stored_point_overhead,
+                          summary_text, timing_summary)
 import channel_limits as cl
 import manual_moves
 import measurement_setup
+import sweep_variables as sv
+from electrode_outputs import MeasurementStopped
+from electrode_sweep import FIELD_AXIS
 # transform_c_to_v lives with the sweep plan; other modules still import it from here.
-from gate_sweep_plan import plan_sweep, sweep_limits, transform_c_to_v
+from gate_sweep_plan import FIELD_AXES, magnet_settings, plan_sweep, sweep_limits, transform_c_to_v
+from magnet_field import FieldRamp, read_field
 from measurements.setup_window import LimitsLine
 from measurements.variable_widgets import VariableCombo
 
@@ -192,6 +196,27 @@ class ScientificDoubleSpinBox(_OriginalQDoubleSpinBox):
 QtWidgets.QDoubleSpinBox = ScientificDoubleSpinBox
 
 
+def stored_float(settings, key, default):
+    """settings[key] as a finite number, else default (value_storage may hold anything)."""
+    try:
+        value = float(settings.get(key, default))
+    except (TypeError, ValueError):
+        return float(default)
+    return value if math.isfinite(value) else float(default)
+
+
+def stored_axis_ranges(stored):
+    """{(axis, unit): (start, end)} from value_storage's "axis_ranges" ({"c1:T": [start, end], ...})."""
+    ranges = {}
+    for key, value in (stored.items() if isinstance(stored, dict) else ()):
+        parts = tuple(str(key).split(":"))
+        if (len(parts) == 2 and parts[0] in FIELD_AXES and parts[1] in ("V", "T") and isinstance(value, (list, tuple))
+                and len(value) == 2 and all(isinstance(number, (int, float)) and not isinstance(number, bool)
+                                            and math.isfinite(number) for number in value)):
+            ranges[parts] = (float(value[0]), float(value[1]))
+    return ranges
+
+
 def finite_plot_levels(values):
     """Missing saved-data pixels must not produce NaN axes or colour limits."""
     array = np.asarray(values)
@@ -334,10 +359,76 @@ class SingleRampWorker(QtCore.QThread):
                 pass
 
 
+def faraday_angle(base, rotation, field):
+    """A rotator's angle at this field with Faraday compensation: base + rotation (deg/T) x B,
+    within -180 to 180 degrees, the rotator's range (the same position, a whole turn on)."""
+    return (float(base) + float(rotation) * float(field) + 180.0) % 360.0 - 180.0
+
+
+class WorkerRunControl:
+    """The RunControl a FieldRamp waits with (electrode_outputs.RunControl), on a sweep worker's
+    own Stop and Interrupt: Stop raises MeasurementStopped; Interrupt holds until Resume."""
+
+    def __init__(self, worker):
+        self.worker = worker
+
+    @property
+    def control(self):
+        return self.worker._control
+
+    @property
+    def paused(self):
+        return bool(self.control._is_paused)
+
+    def check(self):
+        if not self.control._is_running:
+            raise MeasurementStopped("Measurement stopped; the field and the gates hold where they are.")
+
+    def wait_if_paused(self, on_pause=None):
+        """Block while interrupted (on_pause() first). Returns True if it waited."""
+        control = self.control
+        control.mutex.lock()
+        try:
+            waited = bool(control._is_paused and control._is_running)
+            if waited:
+                if on_pause is not None:
+                    on_pause()
+                started = perf_counter()
+                while control._is_paused and control._is_running:
+                    control.pause_cond.wait(control.mutex)
+                control.paused_seconds += perf_counter() - started
+        finally:
+            control.mutex.unlock()
+        self.check()
+        return waited
+
+    def sleep(self, seconds, on_pause=None):
+        """Wait ``seconds``; an Interrupt restarts the whole wait after Resume."""
+        seconds = max(0.0, float(seconds))
+        while True:
+            end = time.monotonic() + seconds
+            while True:
+                self.check()
+                if self.paused:
+                    self.wait_if_paused(on_pause)
+                    break
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(remaining, 0.02))
+
+
 class SweepWorker(QtCore.QThread):
     """
     Background worker thread that runs the gate sweep measurement.
     Communicates back to the main thread via Qt signals.
+
+    With B as an axis (params['field_axis'], since 9 Dec 2026) the magnet ramps to each point's
+    field before its gates move, as in Capacitance and Transport (magnet_field.FieldRamp): at the
+    Measurement setup's rate as Begin read it (params['magnet']), then the field settle. Stop and
+    errors hold the field where it is; Interrupt holds it, Resume ramps on. With Faraday
+    compensation the rotators turn by params['faraday_rot'] degrees per tesla that the field moved
+    from its value at the start, where their angles were right (after each ramp).
     """
     point_measured = QtCore.pyqtSignal(int, int, float, float, float, float, np.ndarray, float, float, float, float, float, np.ndarray)
     # (i, j, {name: seconds}) for every point, sent just before point_measured; see sweep_timing.
@@ -487,6 +578,37 @@ class SweepWorker(QtCore.QThread):
         except Exception as e:
             self.error_occurred.emit(str(e))
 
+    def field_ramp_for(self, plan):
+        """The FieldRamp of a sweep with B as an axis, at the rate Begin read; None without B."""
+        if plan.field is None:
+            return None
+        magnet = getattr(self.station, 'magnet', None)
+        if magnet is None:
+            raise RuntimeError("The Oxford magnet is not initialized. Connect it in the Device Manager.")
+        return FieldRamp(magnet, magnet_settings(self.params).ramp_rate, float(self.params.get('field_settle', 0.0)),
+                         WorkerRunControl(self), status=self.status_updated.emit, holding="the gates")
+
+    def faraday_rotators(self):
+        """[(rotator, its angle at 0 T)] of rotator1 and rotator2, for Faraday compensation: their
+        angles now are right for the field now (so that a run after one that left the field up does
+        not add the rotation twice). B/V Sweep took them as right for 0 T."""
+        field = read_field(self.station.magnet)
+        field = field if math.isfinite(field) else 0.0
+        rotation = float(self.params.get('faraday_rot', 0.0))
+        rotators = []
+        for name in ('rotator1', 'rotator2'):
+            rotator = getattr(self.station, name, None)
+            if rotator is None:
+                raise RuntimeError(f"Faraday compensation turns {name}, which is not initialized.")
+            rotators.append((rotator, float(rotator.angle()) - rotation * field))
+        return rotators
+
+    def compensate_faraday(self, field):
+        """Turn the rotators to their start angles plus the Faraday rotation at this field."""
+        rotation = float(self.params.get('faraday_rot', 0.0))
+        for rotator, base in getattr(self, 'faraday', ()):
+            rotator.angle(faraday_angle(base, rotation, field))
+
     def _do_run(self):
         try:
             plan = validate_dgs_parameters(self.params)
@@ -550,6 +672,11 @@ class SweepWorker(QtCore.QThread):
             except Exception as e:
                 print(f"SweepWorker: Error setting remote num_frames: {e}")
 
+            # With B as an axis: the magnet's ramps, and the rotators' start angles for Faraday
+            # compensation (read here; they turn only after a field ramp).
+            field_ramp = self.field_ramp_for(plan)
+            self.faraday = self.faraday_rotators() if field_ramp is not None and self.params.get('faraday_comp') else []
+
             # The full grid; only the plan's points (within the channel limits) are measured.
             c1_arr, c2_arr = plan.c1, plan.c2
 
@@ -596,9 +723,17 @@ class SweepWorker(QtCore.QThread):
                         i = idx_outer
                         j = idx_inner
 
-                    # 1. Transform to physical voltages; each must be within the channel limits
-                    #    (the plan holds only such points; this is a second check).
-                    v1, v2 = transform_c_to_v(c1, c2, a, b, c, d)
+                    # 0. With B as an axis: the point's field, before the gates move. A field the
+                    #    sweep is at already is not ramped again (the next point of a line).
+                    if field_ramp is not None:
+                        with self.timed(timing, 'ramp_b_s'):
+                            if field_ramp.go_to(plan.field[j, i]):
+                                self.compensate_faraday(field_ramp.field)
+
+                    # 1. The physical voltages, as the plan made them (with B as an axis the gates
+                    #    follow the other axis and the held variable); each must be within the
+                    #    channel limits (the plan holds only such points; this is a second check).
+                    v1, v2 = float(plan.v1[j, i]), float(plan.v2[j, i])
                     sweep_limits(self.params).check(self.gate_targets(v1, v2), fixed=self.fixed_setpoints())
 
                     # 2. Ramp physical voltages (blocking hardware set call, with interrupt retry loop):
@@ -703,9 +838,16 @@ class SweepWorker(QtCore.QThread):
                         return
                 except Exception as exc:
                     raise RuntimeError(f'Sweep data is complete, but the final ramp to 0 V failed: {exc}') from exc
+            # With B as an axis, a complete run may end with the field at 0 T (after the gates).
+            if field_ramp is not None and self.params.get('field_to_zero', False):
+                self.status_updated.emit('Status: Sweep complete. Ramping the field to 0 T...')
+                if field_ramp.go_to(0.0, settle=False):
+                    self.compensate_faraday(0.0)
 
             self.finished.emit()
 
+        except MeasurementStopped:
+            return  # Stop during a field ramp or settle: the field and the gates hold where they are.
         except Exception as e:
             self.error_occurred.emit(str(e))
 
@@ -1153,6 +1295,8 @@ class MainWindow(QtWidgets.QMainWindow):
     editable_current_compliance = True
     # Each gate may be driven by its Keysight channel or a uVoltDAQ DAC output.
     allow_dac_gate_outputs = True
+    # One axis may be the magnet's field B (since 9 Dec 2026, when B/V Sweep merged into this tab).
+    allow_field_axis = True
     # Expected End shows the estimated end, duration and pace (Position DGS: its own count).
     estimate_sweep_time = True
     # After a run that Begin started: "finished", "error" or "stopped" (Reset), and a message.
@@ -1457,7 +1601,7 @@ class MainWindow(QtWidgets.QMainWindow):
             current_data["shared"]["coeff_c"] = self.stored_settings.get("coeff_c", 0.0)
             current_data["shared"]["coeff_d"] = self.stored_settings.get("coeff_d", 1.0)
             # DGS owns its matrix. Shared values remain a compatibility mirror
-            # for map panels; B/V owns its independent control coefficients.
+            # for map panels.
             for key in ('coeff_a', 'coeff_b', 'coeff_c', 'coeff_d'):
                 current_data["dual_gate"][key] = self.stored_settings[key]
             camera = getattr(self.station, "camera", None)
@@ -2612,6 +2756,16 @@ class MainWindow(QtWidgets.QMainWindow):
             "ramp_to_zero": False,
             "gate_output_1": DEFAULT_GATE_OUTPUTS[1],
             "gate_output_2": DEFAULT_GATE_OUTPUTS[2],
+            # B as an axis (Magnetic field group, since 9 Dec 2026): the variable held in its place,
+            # the settle after each field ramp, the end, Faraday compensation, and each axis's last
+            # range in V and in T ({"c1:T": [start, end], ...}).
+            "hold_name": "",
+            "hold_value": 0.0,
+            "field_settle": 5.0,
+            "field_to_zero": False,
+            "faraday_comp": False,
+            "faraday_rot": 0.0,
+            "axis_ranges": {},
         }
         self.stored_settings = defaults.copy()
         if os.path.exists(storage_path):
@@ -2631,10 +2785,13 @@ class MainWindow(QtWidgets.QMainWindow):
                             self.stored_settings[key] = GATE_CURRENT_COMPLIANCE_A
                         elif key == "v2_compliance":
                             self.stored_settings[key] = GATE_CURRENT_COMPLIANCE_A
-                        elif key == "c1_name":
-                            self.stored_settings[key] = shared_data.get("c1_name", dg_data.get("c1_name", raw_data.get("c1_name", defaults["c1_name"])))
-                        elif key == "c2_name":
-                            self.stored_settings[key] = shared_data.get("c2_name", dg_data.get("c2_name", raw_data.get("c2_name", defaults["c2_name"])))
+                        elif key in ("c1_name", "c2_name"):
+                            # The tab's own axes (B among them); "shared" mirrors the gate variables.
+                            self.stored_settings[key] = dg_data.get(key, shared_data.get(key, raw_data.get(key, defaults[key])))
+                        elif key in ("faraday_comp", "faraday_rot"):
+                            # The retired B/V Sweep's Faraday settings, until this tab has its own.
+                            bv_data = raw_data.get("bv_sweep") if isinstance(raw_data.get("bv_sweep"), dict) else {}
+                            self.stored_settings[key] = dg_data.get(key, bv_data.get(key, defaults[key]))
                         elif key in ("coeff_a", "coeff_b", "coeff_c", "coeff_d"):
                             legacy_key = f"dg_coeff_{key[-1]}"
                             self.stored_settings[key] = dg_data.get(key, dg_data.get(legacy_key,
@@ -2657,7 +2814,23 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.stored_settings["c2_name"] = "CH2"
             except Exception as e:
                 print(f"Error loading value_storage: {e}")
+        if not self.allow_field_axis:
+            self.replace_field_axis()
         self.gate_outputs = self.stored_gate_outputs()
+
+    def replace_field_axis(self):
+        """Position DGS shares the Dual-Gate settings but has no field axis: an axis that the
+        Dual-Gate Sweep keeps as B becomes the variable held in its place, over the range it last had
+        in volts (else at the held value). A range in tesla never becomes one in volts."""
+        ranges = stored_axis_ranges(self.stored_settings.get("axis_ranges"))
+        held = stored_float(self.stored_settings, "hold_value", 0.0)
+        for axis in FIELD_AXES:
+            if self.stored_settings.get(f"{axis}_name") != FIELD_AXIS:
+                continue
+            hold = str(self.stored_settings.get("hold_name") or "").strip()
+            self.stored_settings[f"{axis}_name"] = hold or ("CH1" if axis == "c1" else "CH2")
+            start, end = ranges.get((axis, "V"), (held, held))
+            self.stored_settings[f"{axis}_start"], self.stored_settings[f"{axis}_end"] = start, end
 
     def stored_gate_outputs(self):
         """Saved V1/V2 outputs; the Keysight channels when not offered or invalid."""
@@ -2701,14 +2874,18 @@ class MainWindow(QtWidgets.QMainWindow):
                 current_data["dual_gate"] = {}
             current_data["shared"]["exposure_time"] = self.stored_settings.get("exposure_time", 0.1)
             current_data["shared"]["settling_time"] = self.stored_settings.get("settling_time", 0.05)
-            current_data["shared"]["c1_name"] = self.stored_settings.get("c1_name", "Vc1")
-            current_data["shared"]["c2_name"] = self.stored_settings.get("c2_name", "Vc2")
+            # The maps read these names with the coefficients below: the matrix's variables, so with
+            # B as an axis the held variable in its place (never "B"; unchanged while none is held).
+            mirror = (self.matrix_names() if hasattr(self, "hold_combo")
+                      else (self.stored_settings.get("c1_name", "Vc1"), self.stored_settings.get("c2_name", "Vc2")))
+            if all(name and name != FIELD_AXIS for name in mirror):
+                current_data["shared"]["c1_name"], current_data["shared"]["c2_name"] = mirror
             current_data["shared"]["coeff_a"] = self.stored_settings.get("coeff_a", 1.0)
             current_data["shared"]["coeff_b"] = self.stored_settings.get("coeff_b", 0.0)
             current_data["shared"]["coeff_c"] = self.stored_settings.get("coeff_c", 0.0)
             current_data["shared"]["coeff_d"] = self.stored_settings.get("coeff_d", 1.0)
             # DGS owns its matrix. Shared values remain a compatibility mirror
-            # for map panels; B/V owns its independent control coefficients.
+            # for map panels.
             for key in ('coeff_a', 'coeff_b', 'coeff_c', 'coeff_d'):
                 current_data["dual_gate"][key] = self.stored_settings[key]
             camera = getattr(self.station, "camera", None)
@@ -2749,6 +2926,20 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.allow_dac_gate_outputs and hasattr(self, "gate_outputs"):
                 current_data["dual_gate"]["gate_output_1"] = self.gate_outputs[1]
                 current_data["dual_gate"]["gate_output_2"] = self.gate_outputs[2]
+            if hasattr(self, "hold_combo"):
+                section = current_data["dual_gate"]
+                section["hold_name"] = self.hold_combo.name()
+                section["hold_value"] = self.hold_value_spin.value()
+                section["field_settle"] = self.field_settle_spin.value()
+                section["field_to_zero"] = self.field_zero_check.isChecked()
+                section["faraday_comp"] = self.faraday_check.isChecked()
+                section["faraday_rot"] = self.faraday_rot_spin.value()
+                # Each axis's range in the unit it has now, with the last one in the other unit.
+                for axis in FIELD_AXES:
+                    self._axis_ranges[(axis, self.axis_unit(axis))] = (
+                        getattr(self, f"{axis}_start").value(), getattr(self, f"{axis}_end").value())
+                section["axis_ranges"] = {f"{axis}:{unit}": list(value)
+                                          for (axis, unit), value in sorted(self._axis_ranges.items())}
             # Overhead per point measured in a sweep, for the next sweep's first estimate.
             if getattr(self, "measured_point_overhead_s", None) is not None:
                 current_data["dual_gate"][STORAGE_KEY] = round(self.measured_point_overhead_s, 4)
@@ -2799,6 +2990,19 @@ class MainWindow(QtWidgets.QMainWindow):
             combo = getattr(self, f"c{axis}_axis_combo")
             with QtCore.QSignalBlocker(combo):
                 combo.set_name(self.stored_settings.get(f"c{axis}_name", f"Vc{axis}"))
+        if hasattr(self, "hold_combo"):
+            with QtCore.QSignalBlocker(self.hold_combo):
+                self.hold_combo.set_name(str(self.stored_settings.get("hold_name", "")))
+            for box, key, default in ((self.hold_value_spin, "hold_value", 0.0),
+                                      (self.field_settle_spin, "field_settle", 5.0),
+                                      (self.faraday_rot_spin, "faraday_rot", 0.0)):
+                with QtCore.QSignalBlocker(box):
+                    box.setValue(stored_float(self.stored_settings, key, default))
+            for check, key in ((self.field_zero_check, "field_to_zero"), (self.faraday_check, "faraday_comp")):
+                with QtCore.QSignalBlocker(check):
+                    check.setChecked(bool(self.stored_settings.get(key, False)))
+            self._axis_ranges = stored_axis_ranges(self.stored_settings.get("axis_ranges"))
+            self.remember_axes()
 
         self.ch1_ramp_rate.blockSignals(True)
         self.ch1_ramp_rate.setValue(self.stored_settings.get("ramprate1", 0.1))
@@ -3246,13 +3450,17 @@ class MainWindow(QtWidgets.QMainWindow):
         # are the two outputs they use.
         names_layout = QtWidgets.QGridLayout()
         names_layout.setSpacing(10)
-        self.c1_axis_combo = VariableCombo(self.allowed_gate_outputs)
-        self.c2_axis_combo = VariableCombo(self.allowed_gate_outputs)
+        # Since 9 Dec 2026 one axis may be B, the magnet's field (Magnetic field group below).
+        field_choice = (FIELD_AXIS,) if self.allow_field_axis else ()
+        self.c1_axis_combo = VariableCombo(self.allowed_gate_outputs, after=field_choice)
+        self.c2_axis_combo = VariableCombo(self.allowed_gate_outputs, after=field_choice)
         for row, (combo, name) in enumerate(((self.c1_axis_combo, c1_default_name),
                                              (self.c2_axis_combo, c2_default_name))):
             combo.set_name(name)
             combo.setToolTip("A sweep variable of the Measurement setup, or an output. The two axes "
-                             "together use two outputs, which drive V1 and V2.")
+                             "together use two outputs, which drive V1 and V2."
+                             + (" One axis may be B, the magnet's field: the gates then follow the other "
+                                "axis and the variable held in the Magnetic field group." if field_choice else ""))
             names_layout.addWidget(QtWidgets.QLabel(f"Axis {row + 1}:"), row, 0)
             names_layout.addWidget(combo, row, 1)
         names_layout.setColumnStretch(2, 1)
@@ -3339,6 +3547,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.det_label.setWordWrap(True)
         gate_layout.addWidget(self.det_label)
         left_layout.addWidget(gate_box)
+        # The magnet's field as an axis (not in Position DGS).
+        self.field_box = self.build_field_group()
+        self.field_box.setVisible(self.allow_field_axis)
+        left_layout.addWidget(self.field_box)
 
         # Connect name change events to update layouts and axes
         self.c1_name_edit.textChanged.connect(self.update_variable_names)
@@ -3347,6 +3559,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.c2_name_edit.editingFinished.connect(self.save_storage)
         self.c1_axis_combo.currentTextChanged.connect(self.on_axis_variable_changed)
         self.c2_axis_combo.currentTextChanged.connect(self.on_axis_variable_changed)
+        self.hold_combo.currentTextChanged.connect(self.on_axis_variable_changed)
+        # The axes and ranges as built: a later change between B (T) and a gate axis (V) starts here.
+        self.remember_axes()
 
         # Connect coefficient updates to automatically recalculate coordinates
         self.coeff_a.editingFinished.connect(self.on_sweep_range_changed)
@@ -3378,6 +3593,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.serpentine_box = QtWidgets.QCheckBox("Serpentine")
         self.serpentine_box.setChecked(self.stored_settings.get("serpentine", True))
         self.serpentine_box.stateChanged.connect(self.save_storage)
+        self.serpentine_box.stateChanged.connect(lambda _state: self.update_det_label())  # B's ramp count
         other_layout.addWidget(self.serpentine_box)
 
         self.ramp_zero_box = QtWidgets.QCheckBox("Ramp gates to 0 V when complete")
@@ -4149,12 +4365,33 @@ class MainWindow(QtWidgets.QMainWindow):
 
         c1_val = a * v1_val + b * v2_val
         c2_val = c * v1_val + d * v2_val
+        self.show_gate_readout((c1_val, c2_val), (v1_val, v2_val))
 
-        c1_label = self.c1_name_edit.text() if hasattr(self, "c1_name_edit") and self.c1_name_edit.text() else "C1"
-        c2_label = self.c2_name_edit.text() if hasattr(self, "c2_name_edit") and self.c2_name_edit.text() else "C2"
+    def readout_names(self):
+        """The variables of the two readout lines: the matrix's, so with B as an axis the held
+        variable in its place (the Data plotter: the axis names)."""
+        if getattr(self, "plotter_mode", False) or not hasattr(self, "hold_combo"):
+            names = (getattr(self, f"{axis}_name_edit", None) for axis in FIELD_AXES)
+            names = tuple(edit.text() if edit is not None else "" for edit in names)
+        else:
+            names = self.matrix_names()
+        return tuple(name or default for name, default in zip(names, ("C1", "C2")))
 
-        self.lbl_target_vc1.setText(f"{c1_label} = {c1_val:.4f} V (V1 = {v1_val:.4f} V)")
-        self.lbl_target_vc2.setText(f"{c2_label} = {c2_val:.4f} V (V2 = {v2_val:.4f} V)")
+    def readout_values(self, c1, c2, v1, v2):
+        """A sweep point's two readout values: its axes', except that with B as an axis that line
+        shows the held variable, from the gate voltages (B's matrix row)."""
+        values = [c1, c2]
+        field_axis = "" if getattr(self, "plotter_mode", False) else self.field_axis()
+        if field_axis == "c1":
+            values[0] = self.coeff_a.value() * v1 + self.coeff_b.value() * v2
+        elif field_axis == "c2":
+            values[1] = self.coeff_c.value() * v1 + self.coeff_d.value() * v2
+        return values
+
+    def show_gate_readout(self, values, volts):
+        for label, name, value, number, volt in zip((self.lbl_target_vc1, self.lbl_target_vc2), self.readout_names(),
+                                                    values, (1, 2), volts):
+            label.setText(f"{name} = {value:.4f} V (V{number} = {volt:.4f} V)")
 
     # --- Event Handlers & Input Syncing ---
     def update_step_calculations(self):
@@ -4165,7 +4402,7 @@ class MainWindow(QtWidgets.QMainWindow):
             pts = getattr(self, f"{axis}_pts").value()
             if pts > 1:
                 step = (end - start) / (pts - 1)
-                getattr(self, f"{axis}_step_lbl").setText(f"{step:.5f} V")
+                getattr(self, f"{axis}_step_lbl").setText(f"{step:.5f} {self.axis_label(axis)[1]}")
             else:
                 getattr(self, f"{axis}_step_lbl").setText("N/A")
 
@@ -4192,6 +4429,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         try:
             c1, c2 = np.meshgrid(self.c1_coords, self.c2_coords)
+            field_axis = self.field_axis() if hasattr(self, "hold_value_spin") else ""
+            if field_axis:  # the gates follow the other axis and the held variable
+                held = np.full(c1.shape, self.hold_value_spin.value())
+                c1, c2 = (held, c2) if field_axis == "c1" else (c1, held)
             self.v1_grid, self.v2_grid = transform_c_to_v(c1, c2, a, b, c, d)
         except ValueError:
             # Saved or temporarily edited singular matrices must not prevent
@@ -4221,7 +4462,233 @@ class MainWindow(QtWidgets.QMainWindow):
     def axis_names(self):
         return self.c1_axis_combo.name(), self.c2_axis_combo.name()
 
+    # --- The magnet's field as an axis (since 9 Dec 2026; docs/FIELD_AXIS.md) ---
+    def build_field_group(self):
+        """The Magnetic field group: whether the sweep ramps the field as axis 1 or 2 (B), the
+        variable held while it does, the settle, the end and Faraday compensation."""
+        box = QtWidgets.QGroupBox("Magnetic field")
+        form = QtWidgets.QFormLayout(box)
+        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.field_choice_combo = QtWidgets.QComboBox()
+        for text, data in (("No: the field stays where it is", ""), ("Yes, as axis 1", "c1"),
+                           ("Yes, as axis 2", "c2")):
+            self.field_choice_combo.addItem(text, data)
+        self.field_choice_combo.setToolTip(
+            "Ramps the Oxford magnet to each field of that axis, B, and waits there before the gates move. "
+            "The same as choosing B, the last entry of the axis list.")
+        form.addRow("Ramp the field", self.field_choice_combo)
+        # B's place in the matrix: a variable held at a value, so the gates are the same at every field.
+        hold_row = QtWidgets.QWidget()
+        hold_layout = QtWidgets.QHBoxLayout(hold_row)
+        hold_layout.setContentsMargins(0, 0, 0, 0)
+        self.hold_combo = VariableCombo(self.allowed_gate_outputs)
+        self.hold_combo.set_name(str(self.stored_settings.get("hold_name", "")))
+        self.hold_combo.setToolTip("While B is an axis, the gates follow the other axis and this variable, "
+                                   "held at its value: they are the same at every field. Its coefficients are "
+                                   "the matrix row of B's axis.")
+        hold_layout.addWidget(self.hold_combo)
+        hold_layout.addWidget(QtWidgets.QLabel("at"))
+        self.hold_value_spin = QtWidgets.QDoubleSpinBox()
+        self.hold_value_spin.setRange(-210.0, 210.0)
+        self.hold_value_spin.setDecimals(4)
+        self.hold_value_spin.setSingleStep(0.01)
+        self.hold_value_spin.setKeyboardTracking(False)
+        self.hold_value_spin.setSuffix(" V")
+        self.hold_value_spin.setValue(stored_float(self.stored_settings, "hold_value", 0.0))
+        hold_layout.addWidget(self.hold_value_spin, 1)
+        form.addRow("Hold", hold_row)
+        self.field_settle_spin = QtWidgets.QDoubleSpinBox()
+        self.field_settle_spin.setRange(0.0, 3600.0)
+        self.field_settle_spin.setDecimals(2)
+        self.field_settle_spin.setKeyboardTracking(False)
+        self.field_settle_spin.setSuffix(" s")
+        self.field_settle_spin.setValue(stored_float(self.stored_settings, "field_settle", 5.0))
+        self.field_settle_spin.setToolTip("Wait after each field ramp, before the gates move.")
+        form.addRow("Field settle", self.field_settle_spin)
+        self.field_zero_check = QtWidgets.QCheckBox("Ramp the field to 0 T when complete")
+        self.field_zero_check.setChecked(bool(self.stored_settings.get("field_to_zero", False)))
+        self.field_zero_check.setToolTip("After a complete sweep (and its ramp to 0 V); Stop and errors hold the "
+                                         "field where it is.")
+        form.addRow(self.field_zero_check)
+        faraday_row = QtWidgets.QWidget()
+        faraday_layout = QtWidgets.QHBoxLayout(faraday_row)
+        faraday_layout.setContentsMargins(0, 0, 0, 0)
+        self.faraday_check = QtWidgets.QCheckBox("Faraday compensation")
+        self.faraday_check.setChecked(bool(self.stored_settings.get("faraday_comp", False)))
+        self.faraday_check.setToolTip("After each field ramp, turn rotators 1 and 2 by this rotation per tesla that "
+                                      "the field moved from its value at Begin, where their angles are right.")
+        faraday_layout.addWidget(self.faraday_check)
+        self.faraday_rot_spin = QtWidgets.QDoubleSpinBox()
+        self.faraday_rot_spin.setRange(-360.0, 360.0)
+        self.faraday_rot_spin.setDecimals(3)
+        self.faraday_rot_spin.setKeyboardTracking(False)
+        self.faraday_rot_spin.setSuffix(" deg/T")
+        self.faraday_rot_spin.setValue(stored_float(self.stored_settings, "faraday_rot", 0.0))
+        faraday_layout.addWidget(self.faraday_rot_spin, 1)
+        form.addRow(faraday_row)
+        self.field_note = QtWidgets.QLabel()
+        self.field_note.setWordWrap(True)
+        self.field_note.setStyleSheet("color: #475569;")
+        form.addRow(self.field_note)
+        self.field_choice_combo.activated.connect(lambda _index: self.on_field_choice())
+        self.hold_value_spin.editingFinished.connect(self.on_sweep_range_changed)
+        self.field_settle_spin.editingFinished.connect(self.on_field_settings_changed)
+        self.field_zero_check.toggled.connect(lambda _checked: self.on_field_settings_changed())
+        self.faraday_check.toggled.connect(lambda _checked: self.on_field_settings_changed())
+        self.faraday_rot_spin.editingFinished.connect(self.on_field_settings_changed)
+        # The gate axis each axis had before it became B, and each axis's last range in V and in T.
+        self._gate_axis = {}
+        self._axis_ranges = stored_axis_ranges(self.stored_settings.get("axis_ranges"))
+        return box
+
+    def field_axis(self):
+        """"c1" or "c2", the axis that is B; "" when the field stays where it is."""
+        if not self.allow_field_axis or not hasattr(self, "c2_axis_combo"):
+            return ""
+        return next((axis for axis, name in zip(FIELD_AXES, self.axis_names()) if name == FIELD_AXIS), "")
+
+    def matrix_names(self):
+        """The variables of the matrix's rows: the two axes, with the held variable in B's place."""
+        names = list(self.axis_names())
+        field_axis = self.field_axis()
+        if field_axis:
+            names[FIELD_AXES.index(field_axis)] = self.hold_combo.name()
+        return tuple(names)
+
+    def axis_unit(self, axis):
+        """'T' for the axis that is B, 'V' for a gate axis ("c1" or "c2")."""
+        return "T" if self.field_axis() == axis else "V"
+
+    def on_field_choice(self):
+        """Ramp the field (Magnetic field group): B becomes that axis, and an axis that was B gets
+        back the gate axis it had before."""
+        choice = self.field_choice_combo.currentData()
+        combos = {"c1": self.c1_axis_combo, "c2": self.c2_axis_combo}
+        for axis, combo in combos.items():
+            if axis != choice and combo.name() == FIELD_AXIS:
+                with QtCore.QSignalBlocker(combo):
+                    combo.set_name(self._gate_axis_for(axis))
+        if choice in combos and combos[choice].name() != FIELD_AXIS:
+            with QtCore.QSignalBlocker(combos[choice]):
+                combos[choice].set_name(FIELD_AXIS)
+        self.on_axis_variable_changed()
+
+    def _gate_axis_for(self, axis):
+        """The gate axis this axis ("c1" or "c2") had before it became B, or else a choice that the
+        other axis and the held variable do not use."""
+        combo = self.c1_axis_combo if axis == "c1" else self.c2_axis_combo
+        other = (self.c2_axis_combo if axis == "c1" else self.c1_axis_combo).name()
+        taken = {other, self.hold_combo.name()}
+        choices = [name for name in combo.choices() if name != FIELD_AXIS]
+        last = self._gate_axis.get(axis)
+        if last in choices and last != other:
+            return last
+        return next((name for name in choices if name not in taken), choices[0] if choices else "")
+
+    def remember_axes(self):
+        """The axes as they are now (set without the axis lists' signal: storage, a queue entry)
+        are where a later change between B and a gate axis starts."""
+        self._axis_shown = dict(zip(FIELD_AXES, self.axis_names()))
+        for axis, name in self._axis_shown.items():
+            if name != FIELD_AXIS:
+                self._gate_axis[axis] = name
+
+    def _keep_axis_ranges(self):
+        """An axis that changes between B (T) and a gate axis (V) gets back the range it last had in
+        that unit, 0 to 0 at first: a range in volts never becomes one in tesla."""
+        for axis, name in zip(FIELD_AXES, self.axis_names()):
+            before = self._axis_shown.get(axis)
+            # The gate axis it had (it may have become B just now), else the one it has.
+            for gate_name in (before, name):
+                if gate_name not in (None, FIELD_AXIS):
+                    self._gate_axis[axis] = gate_name
+            unit_before = "T" if before == FIELD_AXIS else "V"
+            unit_now = "T" if name == FIELD_AXIS else "V"
+            if before is not None and unit_before != unit_now:
+                start, end = getattr(self, f"{axis}_start"), getattr(self, f"{axis}_end")
+                self._axis_ranges[(axis, unit_before)] = (start.value(), end.value())
+                low, high = self._axis_ranges.get((axis, unit_now), (0.0, 0.0))
+                for box, value in ((start, low), (end, high)):
+                    with QtCore.QSignalBlocker(box):
+                        box.setValue(value)
+            self._axis_shown[axis] = name
+
+    def suggested_hold(self):
+        """A variable to hold while B is an axis: the one chosen, if it fits, else the setup's best
+        choice that fixes both gates with the gate axis (p0 for n0, CH2 for CH1)."""
+        field_axis = self.field_axis()
+        if not field_axis:
+            return self.hold_combo.name()
+        gate_name = self.axis_names()[1 - FIELD_AXES.index(field_axis)]
+        variables = measurement_setup.variables()
+        allowed = tuple(self.allowed_gate_outputs())
+        candidates = [self.hold_combo.name()]
+        axis = variables.get(gate_name)
+        if axis is not None:
+            others = sv.hold_candidates(variables, [gate_name], allowed)
+            if axis.is_output:  # an output axis holds the other gate's output first
+                others.sort(key=lambda name: not variables.get(name).is_output)
+            candidates += sv.suggest_holds(variables, [gate_name], [], allowed) + others
+        for name in candidates:
+            if not name or name in (gate_name, FIELD_AXIS):
+                continue
+            try:
+                gate_axes_matrix(variables, (gate_name, name), keysight_only=not self.allow_dac_gate_outputs)
+            except ValueError:
+                continue
+            return name
+        return self.hold_combo.name()
+
+    def _update_field_group(self):
+        """The Magnetic field group follows the axes: which one is B, and its settings usable only
+        then (greyed, not hidden, so that they can be found)."""
+        if not hasattr(self, "field_choice_combo"):
+            return
+        field_axis = self.field_axis()
+        with QtCore.QSignalBlocker(self.field_choice_combo):
+            self.field_choice_combo.setCurrentIndex(max(0, self.field_choice_combo.findData(field_axis)))
+        editable = getattr(self, "_inputs_enabled", True)
+        self.field_choice_combo.setEnabled(editable)
+        for widget in (self.hold_combo, self.hold_value_spin, self.field_settle_spin, self.field_zero_check,
+                       self.faraday_check, self.faraday_rot_spin):
+            widget.setEnabled(bool(field_axis) and editable)
+        if field_axis:
+            magnet = measurement_setup.magnet()
+            self.field_note.setText(
+                f"B is axis {FIELD_AXES.index(field_axis) + 1}: set its fields there, in T (0.02 or 20 mT). Each "
+                f"ramp keeps to the Measurement setup's field window (±{magnet.max_field:g} T) and rate "
+                f"({magnet.ramp_rate:g} T/min).")
+        else:
+            self.field_note.setText("The sweep leaves the magnet as it is. To measure at several fields, ramp it: "
+                                    "B then becomes axis 1 or 2.")
+
+    def on_field_settings_changed(self):
+        self.save_storage()
+        self.update_det_label()
+
+    def magnet_busy(self):
+        """Why the magnet cannot ramp for this tab now, or ''."""
+        position = getattr(getattr(self, "dashboard", None), "position_tab", None)
+        worker = getattr(position, "magnet_worker", None)
+        if worker is not None and worker.isRunning():
+            return "The Dashboard tab is ramping the magnet. Wait until it holds, or stop it there."
+        return ""
+
     def on_axis_variable_changed(self, *args):
+        before = next((axis for axis, name in self._axis_shown.items() if name == FIELD_AXIS), "")
+        self._keep_axis_ranges()
+        field_axis = self.field_axis()
+        if field_axis and field_axis != before:
+            # B just became an axis: held in the outer loop, it ramps once a line, not at every
+            # point (B/V Sweep's "Hold B, scan Control"). Sweep Mode can still change it.
+            mode = "Hold C2, sweep C1" if field_axis == "c2" else "Hold C1, sweep C2"
+            with QtCore.QSignalBlocker(self.sweep_mode_combo):
+                self.sweep_mode_combo.setCurrentText(mode)
+        if field_axis:
+            hold = self.suggested_hold()
+            if hold != self.hold_combo.name():
+                with QtCore.QSignalBlocker(self.hold_combo):
+                    self.hold_combo.set_name(hold)
         self.apply_axis_variables()
 
     def on_setup_variables_changed(self):
@@ -4231,16 +4698,26 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def apply_axis_variables(self, *args):
         """Show the axis variables' coefficients and drive V1 and V2 from the outputs they use,
-        as the Measurement setup defines them. Writes no voltage. A problem disables Begin."""
+        as the Measurement setup defines them. Writes no voltage. A problem disables Begin.
+        With B as an axis, the held variable takes B's row of the matrix."""
         if getattr(self, "plotter_mode", False) or not hasattr(self, "c1_axis_combo"):
             return
         names = self.axis_names()
-        try:
-            outputs, matrix = gate_axes_matrix(measurement_setup.variables(), names,
-                                               keysight_only=not self.allow_dac_gate_outputs)
-            problem = ""
-        except ValueError as exc:
-            outputs, matrix, problem = None, None, str(exc)
+        outputs, matrix = None, None
+        if names.count(FIELD_AXIS) > 1:
+            problem = f"Only one axis can be the field {FIELD_AXIS}."
+        elif self.field_axis() and not self.hold_combo.name():
+            problem = "Choose the variable to hold while B is an axis (Magnetic field group)."
+        else:
+            try:
+                outputs, matrix = gate_axes_matrix(measurement_setup.variables(), self.matrix_names(),
+                                                   keysight_only=not self.allow_dac_gate_outputs)
+                problem = ""
+            except ValueError as exc:
+                problem = str(exc)
+                if self.field_axis():
+                    problem = f"With B as an axis, the gate axis and the held variable: {problem}"
+        self._update_field_group()
         if outputs is not None and outputs != normalize_gate_outputs(self.gate_outputs):
             problem = self.route_gate_outputs(outputs)
             if problem:
@@ -4296,6 +4773,11 @@ class MainWindow(QtWidgets.QMainWindow):
             # The Measurement setup's limits, and where the other outputs are (difference limits).
             'channel_limits': measurement_setup.limits(),
             'fixed_setpoints': cl.known_setpoints(read=read_setpoints),
+            # B as an axis: which one, the held variable's value in its place, and the setup's field
+            # window and ramp rate.
+            'field_axis': self.field_axis(),
+            'held_value': self.hold_value_spin.value() if hasattr(self, 'hold_value_spin') else 0.0,
+            'magnet': measurement_setup.magnet(),
         }
 
     def update_det_label(self):
@@ -4330,6 +4812,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 measured = ((1, plan.v1[plan.in_limits]), (2, plan.v2[plan.in_limits]))
                 text += " · " + ", ".join(f"ch{axis}: {values.min():+.3f} to {values.max():+.3f} V"
                                           for axis, values in measured)
+                if plan.field is not None:
+                    targets, ramps = plan.fields(), plan.field_ramps()
+                    text += (f" · B: {targets.min():+.4f} to {targets.max():+.4f} T, {ramps} field "
+                             f"ramp{'' if ramps == 1 else 's'} after the first")
+                    # B in the inner loop ramps at every point; held in the outer loop, once a line.
+                    mode = self.sweep_mode_combo.currentText() if hasattr(self, 'sweep_mode_combo') else ''
+                    inner = 'c2' if mode == "Hold C1, sweep C2" else 'c1'
+                    if plan.field_axis == inner and len(getattr(plan, inner)) > 1:
+                        held = "Hold C2, sweep C1" if inner == 'c2' else "Hold C1, sweep C2"
+                        text += f" (fewer with Sweep Mode '{held}')"
                 if plan.skipped:
                     partial = True
                     text += (f" · {plan.points} of {plan.in_limits.size} points within the limits; "
@@ -4344,18 +4836,35 @@ class MainWindow(QtWidgets.QMainWindow):
             self.begin_btn.setEnabled(can_begin)
         return can_begin
 
+    def axis_label(self, axis):
+        """(label, unit) of axis "c1" or "c2" on the plots: ("B", "T") for the magnet's field (a sweep
+        variable is never called B), else ("Vc1 (n0)", "V")."""
+        edit = getattr(self, f"{axis}_name_edit", None)
+        default = "Vc1" if axis == "c1" else "Vc2"
+        name = (edit.text().strip() if edit is not None else "") or default
+        if name == FIELD_AXIS:
+            return FIELD_AXIS, "T"
+        return (f"{default} ({name})" if name.lower() != default.lower() else default), "V"
+
     def update_variable_names(self):
         """Dynamically update control group box titles, labels, equations and plot axes on user edit."""
         c1_name = self.c1_name_edit.text().strip() or "Vc1"
         c2_name = self.c2_name_edit.text().strip() or "Vc2"
 
-        # Update group box titles
-        self.ctrl_c1_box.setTitle(f"{c1_name}")
-        self.ctrl_c2_box.setTitle(f"{c2_name}")
+        # Update group box titles; B's range is in tesla (0.02 or 20 mT).
+        for axis, name, box in (("c1", c1_name, self.ctrl_c1_box), ("c2", c2_name, self.ctrl_c2_box)):
+            field = name == FIELD_AXIS
+            box.setTitle("B, the magnetic field (T)" if field else f"{name}")
+            for spin in (getattr(self, f"{axis}_start"), getattr(self, f"{axis}_end")):
+                if spin.suffix() != (" T" if field else ""):
+                    spin.setSuffix(" T" if field else "")
 
-        # Update formula row labels (channel names are fixed; VG names update the row prefix)
-        self.v1_formula_label.setText(f"{c1_name} =")
-        self.v2_formula_label.setText(f"{c2_name} =")
+        # Update formula row labels (channel names are fixed; VG names update the row prefix). With B
+        # as an axis, its row is the held variable's.
+        rows = self.matrix_names() if not getattr(self, "plotter_mode", False) else (c1_name, c2_name)
+        held = self.field_axis() if not getattr(self, "plotter_mode", False) else ""
+        for label, axis, name in ((self.v1_formula_label, "c1", rows[0]), (self.v2_formula_label, "c2", rows[1])):
+            label.setText(f"{name} (held) =" if axis == held else f"{name} =")
         outputs = normalize_gate_outputs(getattr(self, 'gate_outputs', None) or DEFAULT_GATE_OUTPUTS)
         first, second = cl.SHORT_NAMES[outputs[1]], cl.SHORT_NAMES[outputs[2]]
         self.v1_c1_label.setText(f" × {first}  + ")
@@ -4364,32 +4873,32 @@ class MainWindow(QtWidgets.QMainWindow):
         self.v2_c2_label.setText(f" × {second}")
         self.update_det_label()
 
-        # Format axes label strings
-        c1_label = f"Vc1 ({c1_name})" if c1_name.lower() != "vc1" else "Vc1"
-        c2_label = f"Vc2 ({c2_name})" if c2_name.lower() != "vc2" else "Vc2"
+        # Format axes label strings (B in tesla)
+        c1_label, c1_unit = self.axis_label("c1")
+        c2_label, c2_unit = self.axis_label("c2")
 
         # Update plot axis labels if they exist
         if hasattr(self, 'gatemap_win'):
-            self.gatemap_win.setLabel('bottom', c1_label, units='V')
-            self.gatemap_win.setLabel('left', c2_label, units='V')
+            self.gatemap_win.setLabel('bottom', c1_label, units=c1_unit)
+            self.gatemap_win.setLabel('left', c2_label, units=c2_unit)
         if hasattr(self, 'vslice_win'):
-            self.vslice_win.setLabel('left', c2_label, units='V')
+            self.vslice_win.setLabel('left', c2_label, units=c2_unit)
         if hasattr(self, 'hslice_win'):
-            self.hslice_win.setLabel('left', c1_label, units='V')
+            self.hslice_win.setLabel('left', c1_label, units=c1_unit)
         if hasattr(self, 't2_heatmap_win'):
-            self.t2_heatmap_win.setLabel('bottom', c1_label, units='V')
-            self.t2_heatmap_win.setLabel('left', c2_label, units='V')
+            self.t2_heatmap_win.setLabel('bottom', c1_label, units=c1_unit)
+            self.t2_heatmap_win.setLabel('left', c2_label, units=c2_unit)
         if hasattr(self, 't2_hslice_win'):
-            self.t2_hslice_win.setLabel('bottom', c1_label, units='V')
+            self.t2_hslice_win.setLabel('bottom', c1_label, units=c1_unit)
         if hasattr(self, 't2_vslice_win'):
-            self.t2_vslice_win.setLabel('bottom', c2_label, units='V')
+            self.t2_vslice_win.setLabel('bottom', c2_label, units=c2_unit)
         if hasattr(self, 't3_heatmap_win'):
-            self.t3_heatmap_win.setLabel('bottom', c1_label, units='V')
-            self.t3_heatmap_win.setLabel('left', c2_label, units='V')
+            self.t3_heatmap_win.setLabel('bottom', c1_label, units=c1_unit)
+            self.t3_heatmap_win.setLabel('left', c2_label, units=c2_unit)
         if hasattr(self, 't3_hslice_win'):
-            self.t3_hslice_win.setLabel('bottom', c1_label, units='V')
+            self.t3_hslice_win.setLabel('bottom', c1_label, units=c1_unit)
         if hasattr(self, 't3_vslice_win'):
-            self.t3_vslice_win.setLabel('bottom', c2_label, units='V')
+            self.t3_vslice_win.setLabel('bottom', c2_label, units=c2_unit)
 
         # Re-trigger step, coordinate updates, and storage save
         self.on_sweep_range_changed()
@@ -4770,6 +5279,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sweep_mode_combo.setEnabled(enabled)
         self.serpentine_box.setEnabled(enabled)
         self.ramp_zero_box.setEnabled(enabled)
+        self._update_field_group()
 
     # --- Sweep Measurement Control ---
     def begin_sweep(self):
@@ -4804,6 +5314,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.apply_axis_variables()
             if getattr(self, 'axis_problem', ''):
                 raise ValueError(self.axis_problem)
+            field_problem = self.field_problem()
+            if field_problem:
+                raise ValueError(field_problem)
             # Which points are measured: those within the channel limits (gate_sweep_plan),
             # with the other outputs where they are now.
             self.sweep_plan_inputs = self.sweep_plan_params(read_setpoints=True)
@@ -4972,11 +5485,19 @@ class MainWindow(QtWidgets.QMainWindow):
             # The same limits and other outputs' voltages the plan was made with.
             'channel_limits': self.sweep_plan_inputs['channel_limits'],
             'fixed_setpoints': self.sweep_plan_inputs['fixed_setpoints'],
+            # B as an axis: the plan's, with the magnet's window and rate as Begin read them.
+            'field_axis': self.sweep_plan_inputs['field_axis'],
+            'held_value': self.sweep_plan_inputs['held_value'],
+            'magnet': self.sweep_plan_inputs['magnet'],
+            'field_settle': self.field_settle_spin.value(),
+            'field_to_zero': self.field_zero_check.isChecked(),
+            'faraday_comp': self.faraday_check.isChecked(),
+            'faraday_rot': self.faraday_rot_spin.value(),
         }
 
         # Calculate total expected duration
+        magnet = getattr(self.station, "magnet", None)
         try:
-            magnet = getattr(self.station, "magnet", None)
             curr_b = magnet.output_field() if magnet is not None else 0.0
         except Exception:
             curr_b = 0.0
@@ -5044,11 +5565,19 @@ class MainWindow(QtWidgets.QMainWindow):
         # Expected duration: the modelled waits plus an overhead per point, first the
         # one measured in the last sweep, then this sweep's own pace (sweep_timing).
         stored_overhead = stored_point_overhead(storage_path)
+        # With B as an axis, each field ramp (at the setup's rate, from where the magnet is) and settle.
+        field_wait = None
+        if plan.field is not None:
+            magnet_setup = magnet_settings(self.sweep_plan_inputs)
+            field_now = read_field(magnet) if magnet is not None else math.nan
+            field_wait = field_waits(plan.fields(), field_now, magnet_setup.ramp_rate / 60.0,
+                                     self.field_settle_spin.value())
+        self.measurement_field = self.field_record(plan)
         self.sweep_estimate = SweepEstimate(
             v_points, (prev_v1, prev_v2), (self.gate_ramp_rate(1), self.gate_ramp_rate(2)),
             exposure=self.exposure_box.value(), frames=num_spectra, settling=self.settling_box.value(),
             overhead=default_point_overhead(num_spectra) if stored_overhead is None else stored_overhead,
-            basis='default' if stored_overhead is None else 'stored')
+            basis='default' if stored_overhead is None else 'stored', extra=field_wait)
         self.sweep_total_duration = self.sweep_estimate.total()
         self.sweep_start_time = time.time()
         self.measurement_started_at = new_measurement_start(self.sweep_start_time)
@@ -5100,8 +5629,8 @@ class MainWindow(QtWidgets.QMainWindow):
         params["num_spectra"] = self.data_raw_spectra.shape[2]
         self._filename_context = {
             "exposure": params["exposure_time"], "acquisitions": params["num_spectra"],
-            "axes": [(self.c1_name_edit.text(), self.c1_coords.copy()),
-                     (self.c2_name_edit.text(), self.c2_coords.copy())],
+            "axes": [(self.c1_name_edit.text(), self.c1_coords.copy(), self.axis_unit("c1")),
+                     (self.c2_name_edit.text(), self.c2_coords.copy(), self.axis_unit("c2"))],
             "field": curr_b,
         }
         self.sweep_worker = self.create_sweep_worker(params)
@@ -5117,13 +5646,42 @@ class MainWindow(QtWidgets.QMainWindow):
     def create_sweep_worker(self, params):
         return SweepWorker(self.station, params)
 
+    def field_problem(self):
+        """Why B cannot be an axis of a sweep now, or '' (also when it is not one)."""
+        if not self.field_axis():
+            return ""
+        if getattr(self.station, "magnet", None) is None:
+            return "B is an axis, but the Oxford magnet is not initialized. Connect it in the Device Manager."
+        busy = self.magnet_busy()
+        if busy:
+            return busy
+        if self.faraday_check.isChecked():
+            missing = [name for name in ("rotator1", "rotator2") if getattr(self.station, name, None) is None]
+            if missing:
+                return (f"Faraday compensation turns {' and '.join(missing)}, which "
+                        f"{'is' if len(missing) == 1 else 'are'} not initialized.")
+        return ""
+
+    def field_record(self, plan):
+        """What the files of this run record of B as an axis ({} without it), as Begin found it."""
+        if plan.field is None:
+            return {}
+        hold = self.hold_combo.name()
+        variable = measurement_setup.variables().get(hold)
+        return {"axis": plan.field_axis, "target": plan.field.copy(), "hold_name": hold,
+                "hold_value": self.hold_value_spin.value(),
+                "hold_definition": variable.text(ascii=True) if variable is not None else "",
+                "settle": self.field_settle_spin.value(), "to_zero": self.field_zero_check.isChecked(),
+                "magnet": magnet_settings(self.sweep_plan_inputs),
+                "faraday_comp": self.faraday_check.isChecked(), "faraday_rot": self.faraday_rot_spin.value()}
+
     def default_sweep_filename(self):
         from measurement_filenames import dgs_filename
         context = getattr(self, "_filename_context", None) or {
             "exposure": self.exposure_box.value(),
             "acquisitions": self.data_raw_spectra.shape[2] if self.data_raw_spectra.size else 1,
-            "axes": [(self.c1_name_edit.text(), self.c1_coords),
-                     (self.c2_name_edit.text(), self.c2_coords)],
+            "axes": [(self.c1_name_edit.text(), self.c1_coords, self.axis_label("c1")[1]),
+                     (self.c2_name_edit.text(), self.c2_coords, self.axis_label("c2")[1])],
             "field": getattr(self, "_last_polled_b", 0.0),
         }
         return dgs_filename(**context, wavelength=self.filename_wavelength_box.value())
@@ -5220,10 +5778,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Update panel labels with current sweep values
         self._last_polled_b = meas_b
         self.lbl_current_b.setText(f"B = {meas_b:.4f} T")
-        c1_label = self.c1_name_edit.text() if hasattr(self, "c1_name_edit") and self.c1_name_edit.text() else "C1"
-        c2_label = self.c2_name_edit.text() if hasattr(self, "c2_name_edit") and self.c2_name_edit.text() else "C2"
-        self.lbl_target_vc1.setText(f"{c1_label} = {c1:.4f} V (V1 = {meas_v1:.4f} V)")
-        self.lbl_target_vc2.setText(f"{c2_label} = {c2:.4f} V (V2 = {meas_v2:.4f} V)")
+        self.show_gate_readout(self.readout_values(c1, c2, meas_v1, meas_v2), (meas_v1, meas_v2))
 
     def on_point_timing(self, i, j, timing):
         """Keep how long each step of point (i, j) took; saved with the data (sweep_timing)."""
@@ -5297,10 +5852,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.last_gate_targets = (float(v1), float(v2))
         self.ch1_setpoint.setValue(v1)
         self.ch2_setpoint.setValue(v2)
-        c1_label = self.c1_name_edit.text() if hasattr(self, "c1_name_edit") and self.c1_name_edit.text() else "C1"
-        c2_label = self.c2_name_edit.text() if hasattr(self, "c2_name_edit") and self.c2_name_edit.text() else "C2"
-        self.lbl_target_vc1.setText(f"{c1_label} = {c1:.4f} V (V1 = {v1:.4f} V)")
-        self.lbl_target_vc2.setText(f"{c2_label} = {c2:.4f} V (V2 = {v2:.4f} V)")
+        self.show_gate_readout(self.readout_values(c1, c2, v1, v2), (v1, v2))
 
     def on_sweep_finished(self):
         if not self.is_running:
@@ -5928,9 +6480,10 @@ class MainWindow(QtWidgets.QMainWindow):
         # Update spectrum plot title to show the gate voltage coordinates at the current crosshair
         c1_label = self.c1_name_edit.text() if hasattr(self, 'c1_name_edit') and self.c1_name_edit.text() else 'C1'
         c2_label = self.c2_name_edit.text() if hasattr(self, 'c2_name_edit') and self.c2_name_edit.text() else 'C2'
+        c1_unit, c2_unit = self.axis_label('c1')[1], self.axis_label('c2')[1]  # B in T
         self.spectrum_win.setTitle(
             f"<span style='font-size:9pt'>CCD Spectrum &nbsp;&mdash;&nbsp; "
-            f"{c1_label} = {c1_val:.4f} V &nbsp;|&nbsp; {c2_label} = {c2_val:.4f} V</span>"
+            f"{c1_label} = {c1_val:.4f} {c1_unit} &nbsp;|&nbsp; {c2_label} = {c2_val:.4f} {c2_unit}</span>"
         )
         self.reset_slice_levels = False
 
@@ -6109,6 +6662,25 @@ class MainWindow(QtWidgets.QMainWindow):
                     print(f"Failed to embed value_storage in HDF5: {e}")
                 f.attrs["c1_name"] = self.c1_name_edit.text()
                 f.attrs["c2_name"] = self.c2_name_edit.text()
+                # B as an axis (since 9 Dec 2026): which one, the fields it was to be at (target_field,
+                # T; measured_b has what the magnet read), and the variable held in its place.
+                field = getattr(self, "measurement_field", None) or {}
+                f.attrs["field_axis"] = field.get("axis", "")
+                for axis in FIELD_AXES:
+                    f.attrs[f"{axis}_unit"] = "T" if field.get("axis") == axis else "V"
+                if field:
+                    f.create_dataset("target_field", data=field["target"])
+                    f.attrs["hold_name"] = field["hold_name"]
+                    f.attrs["hold_value_V"] = field["hold_value"]
+                    if field["hold_definition"]:
+                        f.attrs["hold_definition"] = field["hold_definition"]
+                    f.attrs["field_settle_s"] = field["settle"]
+                    f.attrs["field_to_zero"] = field["to_zero"]
+                    f.attrs["field_ramp_rate_T_per_min"] = field["magnet"].ramp_rate
+                    f.attrs["field_window_T"] = field["magnet"].max_field
+                    f.attrs["magnet_settings_json"] = json.dumps(field["magnet"].to_dict())
+                    f.attrs["faraday_comp"] = field["faraday_comp"]
+                    f.attrs["faraday_rot_deg_per_T"] = field["faraday_rot"]
                 # Each axis as the Measurement setup defines it (sweep_variables_json lists them all).
                 variables = setup.variables
                 for axis in (1, 2):

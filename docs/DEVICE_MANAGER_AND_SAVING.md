@@ -60,7 +60,7 @@ supported range remains -210 to +210 V. The 100 nA current protection and
 0.05 V maximum ramp increment remain in effect. Scanner limits are separate.
 
 IV slice curves show only measured, finite points. The horizontal axis uses
-the selected sweep coordinate (or magnetic field for vertical B/V slices),
+the selected sweep coordinate (B, in tesla, when the field is an axis),
 and the vertical axis is current in amperes, with appropriate SI prefixes.
 Current ranges fit small or constant signals rather than defaulting to 1 A.
 Manual zoom is retained until the plot is reset.
@@ -69,7 +69,7 @@ Manual zoom is retained until the plot is reset.
 
 Autosaves and manually chosen save filenames begin with the measurement's
 start date: `yyyy_mm_dd_rest`, for example
-`2026_10_03_bv_sweep_153025.h5`. Saving after midnight retains the start date.
+`2026_10_03_spectra_153025.h5`. Saving after midnight retains the start date.
 The date is also retained in measurement metadata and the existing dated data
 directory, which lies in the Measurement setup's data folder (`data/` in the
 code folder by default). A custom name chosen in the save dialog receives the same prefix.

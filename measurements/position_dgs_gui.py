@@ -73,6 +73,9 @@ class PositionDGSWindow(MainWindow):
     # (until 27 Nov 2026 Position DGS drove both gates with the Keysight only).
     # Expected End shows the gate point count across all positions instead (on_progress_updated).
     estimate_sweep_time = False
+    # No B axis (the Dual-Gate Sweep's Magnetic field group): an axis that tab keeps as B is the
+    # variable it holds in B's place here (MainWindow.replace_field_axis).
+    allow_field_axis = False
 
     def __init__(self, station, embed=False):
         self.store = None

@@ -31,7 +31,7 @@ import test_dashboard_workflow as dashboard_checks
 from window_helpers import close_window, dispose
 
 REPO = Path(data_plotter.__file__).resolve().parent
-MEASUREMENT_MODULES = ('single_spectra_gui', 'Dual_gate_sweep_gui', 'B_V_sweep_gui', 'photoluminescence_map_gui',
+MEASUREMENT_MODULES = ('single_spectra_gui', 'Dual_gate_sweep_gui', 'photoluminescence_map_gui',
                        'scalar_map_gui', 'polarization_control_gui', 'position_dgs_gui', 'gate_map_gui',
                        'capacitance_gui', 'transport_gui')
 
@@ -85,7 +85,8 @@ def _datasets(f, values):
 
 
 def make_bv_file(path):
-    """The datasets of BVSweepWindow.save_sweep_data: control x field, spectra in energy order."""
+    """The datasets of a B/V Sweep file (the tab until 9 Dec 2026): control x field, spectra in
+    energy order."""
     v, b, energy = np.array([0.0, 0.5, 1.0]), np.array([0.0, 1.0]), np.array([1.0, 1.1, 1.2])
     shape = (b.size, v.size)
     spectra = np.arange(18, dtype=float).reshape(shape + (3,)) + 10
@@ -278,7 +279,7 @@ class DataPlotterWindowTests(unittest.TestCase):
         self.assertFalse(self.viewer.single_window.status_worker.isRunning())
         self.assertFalse(self.viewer.transport_window.live_status_worker.isRunning())
         tabs = [self.viewer.tab_widget.tabText(index) for index in range(self.viewer.tab_widget.count())]
-        self.assertEqual(tabs, ['Spectrum', 'Dual-Gate Sweep', 'B/V Sweep', 'Vector Map', 'Scalar Map',
+        self.assertEqual(tabs, ['Spectrum', 'Dual-Gate Sweep', 'Vector Map', 'Scalar Map',
                                 'Position DGS', 'Capacitance', 'Transport'])
         for window in self.viewer.windows.values():
             # Acquisition controls are hidden; every tab keeps its plots.
@@ -491,32 +492,64 @@ class DataPlotterWindowTests(unittest.TestCase):
         np.testing.assert_array_equal(window.data_spectra[0, 1], [10, 11, 12])
         self.assertIn('Reload shows newer positions', self.viewer.info.text())
 
-    def test_bv_sweep_file_opens_in_its_tab_and_is_not_taken_for_a_spectrum(self):
+    def test_a_bv_sweep_file_opens_in_the_dual_gate_view_with_b_in_tesla(self):
+        """The B/V Sweep merged into the Dual-Gate Sweep on 9 Dec 2026: its files show there, the
+        swept variable on axis 1 and B on axis 2. Not taken for a spectrum either."""
         path = make_bv_file(self.directory / 'bv_sweep.h5')
         self.load(path)
-        window = self.viewer.bv_window
+        window = self.viewer.dual_window
         self.assertIs(self.viewer.current_window(), window)
         self.assertEqual(window.plotter_file, str(path.resolve()))
-        np.testing.assert_array_equal(window.v_coords, [0, 0.5, 1])
-        np.testing.assert_array_equal(window.b_coords, [0, 1])
-        self.assertEqual((window.v_pts.value(), window.b_pts.value()), (3, 2))
-        # The file's swept variable names the axis, though this viewer's setup has no n0.
-        self.assertEqual(window.sweep_variable_combo.name(), 'n0')
-        self.assertEqual(window.gatemap_win.getAxis('bottom').labelText, 'n0')
-        self.assertEqual(window.gatemap_img.image.shape, (2, 3))
-        self.assertGreater(window.gatemap_img.image[0, 0], 0)
+        np.testing.assert_array_equal(window.c1_coords, [0, 0.5, 1])
+        np.testing.assert_array_equal(window.c2_coords, [0, 1])
+        self.assertEqual((window.c1_pts.value(), window.c2_pts.value()), (3, 2))
+        # The file's swept variable names axis 1, though this viewer's setup has no n0.
+        self.assertEqual((window.c1_name_edit.text(), window.c2_name_edit.text()), ('n0', 'B'))
+        bottom, left = window.gatemap_win.getAxis('bottom'), window.gatemap_win.getAxis('left')
+        self.assertEqual((bottom.labelText, bottom.labelUnits, left.labelText, left.labelUnits), ('n0', 'V', 'B', 'T'))
+        self.assertEqual(window.c2_step_lbl.text(), '1.00000 T')
+        # The gate voltages it set, and what it measured, in the Dual-Gate Sweep's names.
+        np.testing.assert_array_equal(window.v1_grid, np.tile([0, 0.5, 1], (2, 1)))
+        np.testing.assert_array_equal(window.data_measured_volt_ch1[0], [0, 0.5, 1])
+        np.testing.assert_array_equal(window.data_measured_b[:, 0], [0, 1])
+        np.testing.assert_array_equal(window.data_measured_mask, [[True, True, True], [True, True, False]])
+        self.assertTrue(np.isnan(window.data_spectra[1, 2]).all())  # unmeasured: blank, not 0
+        self.assertGreater(np.nanmax(window.gatemap_img.image), 0)
         # The file's own background, not whatever the Spectrum tab shows.
         self.assertIsNot(window.single_spectra_window, self.viewer.single_window)
-        window.view_control_popup.combo_source.setCurrentText('Signal - BG')  # The B/V tab's name.
-        self.assertEqual(window.view_control_popup.get_source_option(), 'Signal - BG')
+        window.view_control_popup.combo_source.setCurrentText('Signal - Background')
         with h5py.File(path, 'r') as f:
-            np.testing.assert_allclose(window.get_processed_spectra(), f['spectra'][:] - 2)
-        self.assertIn('Control: 0 to 1 V (3 points)', self.viewer.info.text())
-        self.assertIn('Field: 0 to 1 T (2 points)', self.viewer.info.text())
-        self.assertIn('Measured points: 5 / 6 (83%)', self.viewer.info.text())
-        self.assertIn('Unmeasured points show 0', self.viewer.info.text())
+            expected = np.where(f['measured_mask'][:][:, :, None], f['spectra'][:] - 2, np.nan)
+        np.testing.assert_allclose(window.get_processed_spectra(), expected)
+        info = self.viewer.info.text()
+        self.assertIn('A B/V Sweep file: that tab is part of the Dual-Gate Sweep since 9 Dec 2026.', info)
+        self.assertIn('n0: 0 to 1 V (3 points)', info)
+        self.assertIn('B: 0 to 1 T (2 points)', info)
+        self.assertIn('Measured points: 5 / 6 (83%)', info)
+        self.assertFalse(window.begin_btn.isEnabled())
         self.assertEqual(describe(read_dataset(path)),
                          'B/V Sweep: 3 control x 2 field points, 3 spectral samples; 5 / 6 points measured')
+        # A Dual-Gate file next: its own names and units again.
+        self.load(self.make_dgs())
+        self.assertEqual((left.labelText, left.labelUnits), ('VE', 'V'))
+        self.assertEqual(window.coeff_a.value(), 0.5)
+        self.assertNotIn('B/V Sweep', self.viewer.info.text())
+        self.assertEqual(self.storage_bytes(), self.storage)
+
+    def test_a_dual_gate_file_with_b_as_an_axis_shows_it_in_tesla(self):
+        path = self.make_dgs()
+        with h5py.File(path, 'r+') as f:  # as the Dual-Gate Sweep saves B on axis 2 since 9 Dec 2026
+            f.attrs['c2_name'], f.attrs['field_axis'], f.attrs['c1_unit'], f.attrs['c2_unit'] = 'B', 'c2', 'V', 'T'
+        self.load(path)
+        window = self.viewer.dual_window
+        left = window.gatemap_win.getAxis('left')
+        self.assertEqual((left.labelText, left.labelUnits), ('B', 'T'))
+        self.assertEqual(window.vslice_win.getAxis('left').labelUnits, 'T')
+        info = self.viewer.info.text()
+        self.assertIn('B: 2 to 3 T (2 points)', info)
+        self.assertIn('Measured points: 3 / 4 (75%)', info)
+        self.assertEqual(describe(read_dataset(path)),
+                         'Dual-Gate Sweep: 2 Vmu x 2 B points, 3 spectral samples; 3 / 4 points measured')
         self.assertEqual(self.storage_bytes(), self.storage)
 
     def test_vector_and_scalar_maps_open_with_their_recorded_axes(self):

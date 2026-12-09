@@ -1,6 +1,7 @@
 """The measurement queue for every tab but Dual-Gate Sweep (measurements/dgs_queue.py):
-Position DGS, B/V Sweep, Vector Map, Scalar Map, Capacitance, Transport and Single Spectra
-(docs/MEASUREMENT_QUEUE.md).
+Position DGS, Vector Map, Scalar Map, Capacitance, Transport and Single Spectra
+(docs/MEASUREMENT_QUEUE.md). The B/V Sweep's entries no longer run (since 9 Dec 2026 the
+Dual-Gate Sweep sweeps the field; queue_panel.RETIRED_TABS).
 
 Every tab joins the queue the same way. An entry holds what the tab's own fields say to
 measure and how to acquire. The wiring, outputs, current limits, ramp rates and the
@@ -21,9 +22,9 @@ import channel_limits as cl
 import measurement_queue as mq
 import measurement_setup
 from electrode_sweep import ELECTRODE_LABELS
-from gate_safety import map_gate_targets, validate_gate_targets, validate_map_gate_targets
+from gate_safety import map_gate_targets, validate_map_gate_targets
 from measurement_data_paths import dated_measurement_filename, measurement_data_dir, measurement_device_modes
-from dgs_gate_outputs import is_dac_output, validate_gate_output_targets
+from dgs_gate_outputs import is_dac_output
 from measurements.dgs_queue import DualGateQueueAdapter
 from measurements.queue_panel import QueueAdapter
 from measurements.map_scanner_frame import converted_settings, map_axis_unit, stored_calibration
@@ -351,73 +352,6 @@ class FieldQueueAdapter(QueueAdapter):
         finally:
             self.window.queued_run = None
             self.after_run()
-
-
-# -- B/V Sweep -------------------------------------------------------------------------------
-class BVSweepQueueAdapter(FieldQueueAdapter):
-    key, title = "bv_sweep", "B/V Sweep"
-    FIELDS = {
-        "sweep_variable": ("sweep_variable_combo", "Swept variable"),
-        "v_start": ("v_start", "Sweep start"), "v_end": ("v_end", "Sweep end"),
-        "v_pts": ("v_pts", "Sweep points"),
-        "held": ("hold_panel", "Held variables"),
-        "b_start": ("b_start", "Field start"), "b_end": ("b_end", "Field end"), "b_pts": ("b_pts", "Field points"),
-        "variable_order": ("variable_order", "Variable order"), "serpentine": ("serpentine", "Serpentine"),
-        "settling_time": ("settling_box", "Settling time"), "exposure_time": ("exposure_box", "Exposure"),
-        "faraday_comp": ("faraday_comp", "Faraday compensation"), "faraday_rot": ("faraday_rot", "Faraday rotation"),
-        "end_ramp_zero": ("end_ramp_zero", "End ramp to zero field"),
-        "end_ramp_ground": ("end_ramp_ground", "End ramp to ground"),
-    }
-
-    def summary(self, s):
-        try:
-            parts = [f"{range_text(s['sweep_variable'], s['v_start'], s['v_end'], s['v_pts'])} × "
-                     f"{range_text('B', s['b_start'], s['b_end'], s['b_pts'], 'T')}"]
-            if s["held"]:
-                parts.append("hold " + ", ".join(f"{name} at {float(value):g} V" for name, value in s["held"]))
-            parts += [s["variable_order"] + (", serpentine" if s["serpentine"] else ""),
-                      f"{s['exposure_time']:g} s exposure, {s['settling_time']:g} s settling"]
-            ends = [text for key, text in (("end_ramp_ground", "gates to 0 V"), ("end_ramp_zero", "field to 0 T"))
-                    if s.get(key)]
-            if ends:
-                parts.append("then " + " and ".join(ends))
-            return " · ".join(parts)
-        except (KeyError, TypeError, ValueError):
-            return "(these settings cannot be read)"
-
-    def tab_problems(self, s):
-        from measurements.B_V_sweep_gui import control_outputs, control_to_gate_voltages
-        try:
-            # The outputs the variables drive are the gates; a gate they do not use stays where it
-            # is: read it, as Begin does.
-            variables = measurement_setup.variables()
-            slots, driven = control_outputs(variables, s["sweep_variable"], s["held"])
-            v1, v2 = control_to_gate_voltages(axis_values(s["v_start"], s["v_end"], s["v_pts"]), variables,
-                                              s["sweep_variable"], s["held"],
-                                              present=cl.known_setpoints(tuple(slots.values()), read=True))
-            validate_gate_targets(v1, v2)
-            validate_gate_output_targets(v1, v2, slots)
-            measurement_setup.limits().check({slots[axis]: values for axis, values in ((1, v1), (2, v2))
-                                              if slots[axis] in driven}, fixed=fixed_outputs(driven))
-            measurement_setup.require_confirmed(driven)
-            if any(is_dac_output(output) for output in driven) and getattr(self.window.station, "dac", None) is None:
-                raise RuntimeError("The uVoltDAQ is not initialized. Connect it in the Device Manager.")
-        except (ValueError, RuntimeError) as exc:
-            return [str(exc)]
-        return []
-
-    def with_end_ramp(self, s):
-        # B/V's own end ramp to ground: both gates to 0 V, then their outputs off.
-        return {**s, "end_ramp_ground": True}
-
-    def after_show(self):
-        self.window.on_sweep_range_changed()  # steps, coordinates, plot scaling, value_storage
-
-    def copy_name(self):
-        return f"bv_sweep_{run_stamp(self.window)}"
-
-    def save_copy(self, path):
-        self.window.save_sweep_data(file_path=path)
 
 
 # -- Vector Map, Scalar Map ----------------------------------------------------------------

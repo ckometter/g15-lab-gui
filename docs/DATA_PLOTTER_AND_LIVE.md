@@ -1,10 +1,10 @@
 # Data plotter (a separate program)
 
 The Data plotter shows the saved files of every measurement tab: Spectrum,
-Dual-Gate Sweep, B/V Sweep, Vector Map, Scalar Map, Position DGS, Capacitance
-and Transport. The Dashboard and Polarization control tabs save no measurement
-files, and files of other programs (the level meter's, for example) are
-refused. It is a separate program, so it can be used while the dashboard
+Dual-Gate Sweep, Vector Map, Scalar Map, Position DGS, Capacitance and
+Transport, and those of the B/V Sweep (a tab until 9 Dec 2026). The Dashboard
+and Polarization control tabs save no measurement files, and files of other
+programs (the level meter's, for example) are refused. It is a separate program, so it can be used while the dashboard
 measures. Open it with **Open Data plotter…** in the dashboard's toolbar, which
 is enabled at all times, or from a console in the repository folder:
 
@@ -38,7 +38,11 @@ file again and keeps the selected scanner pixel.
   scanner pixel to inspect its spectrum and gate maps. A scan turned by an
   angle or in µm (since 6 Dec 2026) is shown on its own axes, in its unit, e.g.
   `Scanner X along 30° (µm)`; the selected pixel also gives its scanner volts.
-- **B/V Sweep, Vector Map, Scalar Map:** the recorded axes (for the maps, the X
+- **B/V Sweep** (a tab until 9 Dec 2026): in the Dual-Gate Sweep's view, the swept
+  variable as axis 1 and B, in tesla, as axis 2, with the gate voltages it set.
+  Unmeasured points are blank. A Dual-Gate file with B as an axis shows B in tesla
+  too.
+- **Vector Map, Scalar Map:** the recorded axes (the X
   and Y parameters recorded with the scan; for a turned map its angle, and its
   position axes in the file's unit) and the file's own background and
   reference. Unmeasured points show the value 0 that these tabs save for them;

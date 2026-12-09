@@ -3,8 +3,8 @@
 | Index | Tab | Module (`measurements/`) | Measures |
 |---|---|---|---|
 | 0 | Single Spectra | `single_spectra_gui.py` | spectra, live view |
-| 1 | Dual-Gate Sweep | `Dual_gate_sweep_gui.py` | spectra vs two gates, Keysight or uVoltDAQ outputs; time per point and estimate ([SWEEP_TIMING.md](SWEEP_TIMING.md)) |
-| 2 | B/V Sweep | `B_V_sweep_gui.py` | spectra vs field and gate |
+| 1 | Dual-Gate Sweep | `Dual_gate_sweep_gui.py` | spectra vs two gates, or a gate and the field B ([FIELD_AXIS.md](FIELD_AXIS.md#the-dual-gate-sweep)), Keysight or uVoltDAQ outputs; time per point and estimate ([SWEEP_TIMING.md](SWEEP_TIMING.md)) |
+| 2 | (hidden) | – | the B/V Sweep until 9 Dec 2026, now the Dual-Gate Sweep with B as an axis; its files open in the Data plotter |
 | 3 | Vector Map | `photoluminescence_map_gui.py` | spectra vs scanner position; gate currents on IV channel pages (`map_currents.py`) |
 | 4 | Scalar Map | `scalar_map_gui.py` | power meter vs scanner position; gate currents as in tab 3 |
 | 5 | Dashboard | `position_tab.py` | positioners and magnet; helium-level plot ([LEVELMETER.md](LEVELMETER.md)); pressure controller ([BRONKHORST.md](BRONKHORST.md)) |
@@ -13,7 +13,8 @@
 | 8 | Capacitance | `capacitance_gui.py`, a gate-map tab | bridge C and D vs gates |
 | 9 | Transport | `transport_gui.py`, a gate-map tab | four-probe R vs gates |
 
-Indices are positional; new tabs are appended so earlier indices stay valid.
+Indices are positional; new tabs are appended so earlier indices stay valid, and a
+removed tab leaves a hidden one in its place (`lab_gui.RETIRED_BV_TAB`).
 
 ## Measurement setup (top bar)
 
