@@ -40,7 +40,8 @@ import channel_limits as cl
 import manual_moves
 import measurement_setup
 from drivers.stanford_sr830 import OVERLOAD_MASK, UNLOCK_MASK
-from electrode_outputs import DEFAULT_WIRING, OUTPUT_CHOICES, ElectrodeSet, MeasurementStopped, RunControl
+from electrode_outputs import (DEFAULT_WIRING, OUTPUT_CHOICES, OUTPUT_LABELS, ElectrodeSet, MeasurementStopped,
+                               RunControl)
 from electrode_sweep import (ELECTRODES, ELECTRODE_LABELS, ELECTRODE_SYMBOLS, FIELD_AXIS, axis_unit,
                              build_sweep_plan, build_variable_plan, direct_voltages, electrode_voltages,
                              estimate_duration, plan_summary, swept_electrodes)
@@ -91,6 +92,12 @@ ADDED_SETTINGS = {"field_settle": COMMON_DEFAULTS["field_settle"], "field_to_zer
 # magnet's field (T), since 2 Dec 2026.
 ELECTRODE_POINT_FIELDS = ("v_top", "v_bottom", "v_sample", "leakage_top", "leakage_bottom", "leakage_sample",
                           "aux_adc", "field", "timestamp")
+# The current of each electrode's output, read at every point: only a Keysight output measures
+# it (NaN from a uVoltDAQ DAC or an electrode held externally). Shown on the Electrode currents
+# page since 4 Dec 2026, as Dual-Gate shows its gates' currents.
+CURRENT_FIELDS = {role: f"leakage_{role}" for role in ELECTRODES}
+CURRENT_SYMBOLS = {role: f"I_{role}" for role in ELECTRODES}
+CURRENT_COLORS = {"top": ("#2563eb", "blue"), "bottom": ("#e11d48", "red"), "sample": ("#16a34a", "green")}
 MAGNET_LABEL = "Oxford magnet"
 
 
@@ -988,6 +995,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.cut_items = []
         self.cut_plots = []
         self.build_result_pages()
+        self._build_current_page()
 
         page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(page)
@@ -1020,6 +1028,80 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             hline.sigPositionChanged.connect(lambda line, v=vline, h=hline: self._on_crosshair_dragged(v, h))
             self.crosshairs.append((vline, hline))
         self.crosshair = (0.0, 0.0)
+
+    def _build_current_page(self):
+        """Maps of the current each electrode's output read at every point, and their cut along
+        the crosshair. Only a Keysight output measures it (CURRENT_FIELDS)."""
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        grid = QtWidgets.QGridLayout()
+        layout.addLayout(grid, 1)
+        self.i_top_map_plot, self.i_top_map_img, self.i_top_map_bar = self._make_map("I_top")
+        self.i_bottom_map_plot, self.i_bottom_map_img, self.i_bottom_map_bar = self._make_map("I_bottom")
+        self.i_sample_map_plot, self.i_sample_map_img, self.i_sample_map_bar = self._make_map("I_sample")
+        self.current_maps = {
+            "top": (self.i_top_map_plot, self.i_top_map_img, self.i_top_map_bar),
+            "bottom": (self.i_bottom_map_plot, self.i_bottom_map_img, self.i_bottom_map_bar),
+            "sample": (self.i_sample_map_plot, self.i_sample_map_img, self.i_sample_map_bar),
+        }
+        self.current_cut_plot = pg.PlotWidget(viewBox=EnhancedViewBox(), title="Current cut")
+        self.current_cut_curves = {}
+        for role in ELECTRODES:
+            color = CURRENT_COLORS[role][0]
+            self.current_cut_curves[role] = self.current_cut_plot.plot(
+                pen=pg.mkPen(color, width=2), symbol="o", symbolSize=4, symbolPen=pg.mkPen(color),
+                symbolBrush=pg.mkBrush(color))
+        grid.addWidget(self.i_top_map_plot, 0, 0)
+        grid.addWidget(self.i_bottom_map_plot, 0, 1)
+        grid.addWidget(self.i_sample_map_plot, 1, 0)
+        grid.addWidget(self.current_cut_plot, 1, 1)
+        self.currents_note = self._note()
+        layout.addWidget(self.currents_note)
+        self.right_tabs.addTab(page, "Electrode currents")
+        for role in ELECTRODES:
+            self.map_items[CURRENT_FIELDS[role]] = self.current_maps[role]
+            self.cut_items.append((CURRENT_FIELDS[role], self.current_cut_curves[role], 1.0))
+        self.cut_plots.append(self.current_cut_plot)
+
+    def current_arrays(self):
+        """key -> [y, x] current of each electrode's output, NaN where none was read."""
+        shape = self.measured_mask.shape
+        return {key: self.data.get(key, np.full(shape, np.nan)) for key in CURRENT_FIELDS.values()}
+
+    def _shown_wiring(self):
+        """The outputs of the data shown: those of the run or opened file, else the panel's."""
+        wiring = self.run_settings.get("wiring") if self.data is not None and self.run_settings else None
+        if not isinstance(wiring, dict):
+            wiring = {role: combo.currentData() for role, combo in self.wiring_combos.items()}
+        return wiring
+
+    def _update_current_page(self):
+        """Titles name each electrode's output: whether its current is (or was) read, and where."""
+        if not hasattr(self, "current_maps"):
+            return
+        wiring = self._shown_wiring()
+        measured = []
+        for role in ELECTRODES:
+            output = wiring.get(role) or "none"
+            plot = self.current_maps[role][0]
+            if str(output).startswith("smu:"):
+                measured.append(role)
+                plot.setTitle(f"{CURRENT_SYMBOLS[role]}, {OUTPUT_LABELS.get(output, output)}")
+            else:
+                source = "held externally" if output == "none" else OUTPUT_LABELS.get(output, output)
+                plot.setTitle(f"{CURRENT_SYMBOLS[role]}: not measured ({source})")
+        if measured:
+            self.current_cut_plot.setTitle("Current cut: " + ", ".join(
+                f"{CURRENT_SYMBOLS[role]} {CURRENT_COLORS[role][1]}" for role in measured))
+            self.currents_note.setText(
+                "Read from the Keysight at every point and saved as leakage_top, leakage_bottom and "
+                "leakage_sample (A). A uVoltDAQ DAC cannot measure current.")
+        else:
+            self.current_cut_plot.setTitle("Current cut: no electrode on a Keysight output")
+            self.currents_note.setText(
+                "No current: no electrode is on a Keysight output, and a uVoltDAQ DAC cannot measure "
+                "current. To record a gate's current, drive it from Keysight CH1 or CH2 (Electrodes and "
+                "limits).")
 
     def _connect_preview(self, widget):
         if isinstance(widget, QtWidgets.QAbstractSpinBox):
@@ -1063,6 +1145,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             combo.refresh()
         self.hold_panel.refresh()
         self._update_live_electrodes()
+        self._update_current_page()
 
     def on_axis_changed(self):
         self._keep_axis_ranges()
@@ -1325,10 +1408,14 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
                                                                       self.vs_map_plot]:
             plot.setLabel("bottom", x_name, units=x_unit)
             plot.setLabel("left", y_name, units=y_unit)
-        for bar in (self.vt_map_bar, self.vb_map_bar, self.vs_map_bar):
+        for bar, units in [(bar, "V") for bar in (self.vt_map_bar, self.vb_map_bar, self.vs_map_bar)] + [
+                (bar, "A") for _plot, _image, bar in self.current_maps.values()]:
             axis = getattr(bar, "axis", None)
             if axis is not None:
-                axis.setLabel(text="", units="V")
+                axis.setLabel(text="", units=units)
+        self.current_cut_plot.setLabel("bottom", cut_name, units=axis_unit(cut_name))
+        self.current_cut_plot.setLabel("left", "I", units="A")
+        self._update_current_page()
         for plot in self._plot_widgets():
             configure_plot_axes(plot)
 
@@ -1455,6 +1542,11 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             electrodes = self.make_electrodes(self.collect_settings())
         except Exception:
             electrodes = None
+        wiring = {role: combo.currentData() for role, combo in self.wiring_combos.items()}
+        if wiring != getattr(self, "_live_wiring", None):
+            # A current read before was another output's: none is shown until this one's is read.
+            self._live_wiring = wiring
+            self._last_currents = {}
         worker = getattr(self, "live_status_worker", None)
         if worker is not None:
             worker.set_electrodes(electrodes)
@@ -1565,6 +1657,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.plan = plan
         self.loaded_path = None
         self._allocate(plan)
+        self._update_current_page()
         self.reset_run_state()
         self.run_outcome, self.run_message = None, ""
         self._overloads = self._unlocks = 0
@@ -1666,6 +1759,11 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             self._unlocks += 1
         self._last_point = (iy, ix)
         self._plots_dirty = True
+        shown = getattr(self, "_shown_setpoints", None)
+        if shown:
+            # A run pauses the idle readings: the live readout shows the currents read at this point.
+            self._show_electrodes({role: (setpoint, values.get(CURRENT_FIELDS[role], math.nan))
+                                   for role, setpoint in shown.items()})
 
     def on_progress(self, done, total):
         self.progress_bar.setValue(int(round(100 * done / max(total, 1))))
@@ -1753,6 +1851,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
     def _show_electrodes(self, values):
         lines = []
         currents = getattr(self, "_last_currents", {})
+        self._shown_setpoints = {role: values[role][0] for role in ELECTRODES if role in values}
         for role in ELECTRODES:
             if role not in values:
                 continue
@@ -1794,7 +1893,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         if not self._plots_dirty or self.data is None:
             return
         self._plots_dirty = False
-        arrays = self.display_arrays()
+        arrays = {**self.display_arrays(), **self.current_arrays()}
         for key, (plot, image, bar) in self.map_items.items():
             self._set_map(image, bar, arrays[key], self.x_coords, self.y_coords)
         if self.follow_check.isChecked() and self._last_point is not None:
@@ -1828,7 +1927,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
     def refresh_cuts(self):
         if self.data is None:
             return
-        arrays = self.cut_arrays()
+        arrays = {**self.cut_arrays(), **self.current_arrays()}
         x, y = self.crosshair
         along_x = self.cut_combo.currentData() == "x"
         if along_x:
@@ -2010,6 +2109,7 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.loaded_path = path
         self._last_point = None
         self.apply_loaded(loaded)
+        self._update_current_page()
         self.follow_check.setChecked(False)
         self.reset_view()
         self._plots_dirty = True

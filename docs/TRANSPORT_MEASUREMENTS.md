@@ -56,6 +56,12 @@ The other lock-in reads the voltage, so the two can be swapped in the GUI.
   Since 2 Dec 2026 one axis can also be **B**, the magnet's field, for R4 against B
   or a Landau fan (n0 × B): set **Ramp the field** in the **Magnetic field** group;
   see [FIELD_AXIS.md](FIELD_AXIS.md).
+- **Gate currents**: a Keysight output measures the current of the electrode it
+  drives; a uVoltDAQ DAC cannot. Every point records it (`leakage_top`,
+  `leakage_bottom`, `leakage_sample`; NaN for a DAC or an electrode held
+  externally). Since 4 Dec 2026 the **Electrode currents** plot tab shows it, as
+  maps and a cut along the crosshair, the way Dual-Gate shows its gates' currents.
+  To record a gate's current, wire it to Keysight CH1 or CH2.
 - **Time constant**: *Keep front-panel value* (default), or a value applied to
   both lock-ins at Begin.
 - **Point settle**: N × the longer time constant (default 3, the script's
@@ -70,7 +76,9 @@ The other lock-in reads the voltage, so the two can be swapped in the GUI.
   - both lock-ins' X and Y;
   - R4 and R2, using the panel's conversions;
   - each lock-in's τ, frequency and reference;
-  - a warning for a wrong input mode or an unlocked reference.
+  - a warning for a wrong input mode or an unlocked reference;
+  - each electrode's voltage and, on a Keysight output, its current: read about
+    every second, and during a run the current read at the last point.
 
 ## What Begin does
 
