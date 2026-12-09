@@ -925,7 +925,8 @@ def _show_bv(window, data):
 
 
 def _show_map(window, data):
-    """Vector Map or Scalar Map. Unmeasured points keep the value 0 the tab saved for them."""
+    """Vector Map or Scalar Map. Unmeasured points keep the value 0 the tab saved for them; the
+    IV channel pages leave them out."""
     for name, values in data['axes'].items():
         setattr(window, name, values)
     _set_data(window, data['data'])
@@ -976,12 +977,15 @@ def redraw_vector_map(window, initialize_regions=False):
     x, y = _first_measured_point(window)
     window.update_crosshair_values(x, y)
     window.refresh_slice_plots(x, y)
+    window.redraw_current_pages(x, y)  # IV channel 1 and 2
 
 
 def redraw_scalar_map(window):
     window.update_map_plot()
     window.reset_plot_bounds()
-    window.update_crosshair_values(*_first_measured_point(window))
+    x, y = _first_measured_point(window)
+    window.update_crosshair_values(x, y)
+    window.redraw_current_pages(x, y)  # IV channel 1 and 2
 
 
 def redraw_gate_map(window):

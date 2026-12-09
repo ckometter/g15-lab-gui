@@ -137,6 +137,23 @@ def require_driven_gates_ready(channels, slots, driven):
             channels[axis].enforce_current_compliance()
 
 
+def read_gate_point(channel, label="gate"):
+    """(current A, voltage V) of a map's gate at a point (slot_channels gives the channel). A
+    Keysight channel is read while its output is on; while it is off both are 0, as the Dual-Gate
+    sweep records them. A DAC gives its setpoint and a NaN current: it has no current readback.
+    Without a channel (no Keysight, and the gate drives nothing), or when the reading fails, the
+    current is NaN and the voltage 0. Until 8 Dec 2026 those currents were recorded as 0 A."""
+    if channel is None:
+        return math.nan, 0.0
+    try:
+        if not bool(channel.output()):
+            return 0.0, 0.0
+        return channel.measure_curr(), channel.measure_volt()
+    except Exception as e:
+        print(f"{label}: could not be read ({e}); its current is recorded as NaN.")
+        return math.nan, 0.0
+
+
 def uses_keysight(outputs):
     return any(not is_dac_output(key) for key in outputs.values())
 

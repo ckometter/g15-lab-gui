@@ -26,6 +26,7 @@ until it is restarted.
 | **Live Keysight current** in the Gates panel: about every second while it is open, also during a move | [GATES_PANEL.md](GATES_PANEL.md#the-keysights-current) |
 | **Scanner increment up to 10 V** (was 1 V); a large increment moves the scanner in jumps | [position_motion.md](position_motion.md) |
 | **Scanner at any angle, in µm**: the Measurement setup holds the scanner's µm per V, and Calibrate in the Dashboard measures it. The Dashboard's arrows turn, and a Move row goes any distance in any direction. Vector Map, Scalar Map and Position DGS scan at an angle, every position checked before anything moves | [position_motion.md](position_motion.md#microns-and-angles), [POSITION_DGS.md](POSITION_DGS.md#scans-at-an-angle) |
+| **Gate currents in the Vector and Scalar Maps**: IV channel 1 and 2 pages, as in the Dual-Gate sweep, in the tabs and the Data plotter. A current that cannot be read is NaN, no longer 0 A. A map scanned from high to low is no longer drawn mirrored, and the Scalar Map no longer swaps X and Y | [GATE_CURRENT_PROTECTION.md](GATE_CURRENT_PROTECTION.md#gate-currents-in-the-vector-and-scalar-maps) |
 
 ## Check before the next measurement
 

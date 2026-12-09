@@ -243,3 +243,43 @@ instrument command of its own.
   queue's **Ramp gates to 0 V after the last entry** (on by default) or the
   entry's own box is on.
 - **On an error**, the queue stops and holds the gates.
+
+## Gate currents in the Vector and Scalar Maps
+
+Since 8 Dec 2026 the Vector and Scalar Maps show the gate currents, as the Dual-Gate
+sweep does. Next to the map's own page (**Optical signal** or **Power**), the
+**IV channel 1** and **IV channel 2** pages show the current of the gates V1 and V2 at
+each measured point. Each page has:
+
+- a map over the scan's X and Y, with a crosshair;
+- the current against Y at the crosshair's X (top right);
+- the current against X at its Y (bottom left).
+
+Click the map to move the crosshair, or drag its lines. **View Control**'s
+**Autoscale Now** acts on the page shown. Its squares sit where the plots are: top
+left for the map, top right and bottom left for the slices. The Data plotter shows
+the same pages for a saved map.
+
+At every point the map reads each gate's output. The file saves the readings in
+`current_ch1`, `current_ch2`, `measured_v1` and `measured_v2` (`[y, x]`):
+
+| Gate output | Current | Voltage |
+|---|---|---|
+| Keysight channel, output on | measured | measured |
+| Keysight channel, output off | 0 A, as the Dual-Gate sweep records it | 0 V |
+| uVoltDAQ DAC | NaN: it has no current readback | the DAC's setpoint |
+| none: no Keysight, and the gate drives nothing | NaN | 0 V |
+| a reading that fails | NaN; the Application log names the gate and the error | 0 V |
+
+Until 8 Dec 2026 the last two cases were recorded as 0 A, which looked like a
+measured zero. If no measured point of a page has a current, its title says "no
+current readback" and its tab reads **IV channel N (no current)**. The pages leave
+out the points not measured yet. The file holds 0 for those points, as for every map
+quantity, and `measured_mask` tells them apart.
+
+The same change fixed two drawing errors. An axis scanned from high to low (Start
+above End) was drawn mirrored in both maps, including the Vector Map's wavelength
+slices. The Scalar Map also drew its power map with X and Y swapped. The saved data
+was right in both cases. In the Vector Map's View Control, the squares for the plots
+other than the map also sat in the wrong places: the top-right square autoscaled the
+bottom-left plot.
