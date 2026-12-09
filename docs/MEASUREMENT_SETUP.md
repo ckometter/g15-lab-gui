@@ -51,6 +51,7 @@ so in amber.
 - **Ramp rates and current limits** of the outputs, [below](#ramp-rates-and-current-limits).
 - **Magnet**: how far and how fast Capacitance and Transport may take the field
   when B is one of their axes, [below](#magnet).
+- **Scanner**: the ANC300 scanner's µm per V, [below](#scanner).
 - **Sweep variables**: what every tab sweeps and holds, [below](#sweep-variables).
 
 The setup is saved in `measurement_setup.json` next to the code (ignored by git),
@@ -153,6 +154,25 @@ Files record both in `magnet_settings_json`. The Dashboard tab's magnet controls
 and the B/V Sweep tab do not use them; they keep their own settings. A setup saved
 before 2 Dec 2026 (version 3) starts at the defaults, and the window says so when it
 opens.
+
+## Scanner
+
+Since 6 Dec 2026 the **Scanner** group holds how far the ANC300 scanner's X and Y
+move per volt of their offsets: 0.00001 to 100 µm/V each, or none for both (0
+shows none). **Y the same as X** uses one factor for both; untick it when they
+differ. One axis with a factor and the other without is refused. With a factor,
+scanner positions, ranges and steps are in µm in the Dashboard, the Vector and
+Scalar Maps and Position DGS; without one they stay in volts. The scanner's
+limits, ramp rate and increment stay in volts
+([position_motion.md](position_motion.md#microns-and-angles)). A new factor
+changes the µm the tabs show, not where their scans go: their boxes keep their
+volts. **Calibrate µm per V…** in the Dashboard measures it and opens this window
+with it filled in, the X and Y labels marked blue; only **Use these settings**
+keeps it.
+
+Files record it in `scanner_calibration_json` (`{}` for none). The setup is
+version 5 since then. One saved before (version 4 or older) has no calibration,
+so positions stay in volts, and the window says so when it opens.
 
 ## Sweep variables
 

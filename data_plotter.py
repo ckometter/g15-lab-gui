@@ -55,7 +55,9 @@ from measurements.position_dgs_gui import PositionDGSWindow
 from measurements.scalar_map_gui import ScalarMapWindow
 from measurements.transport_gui import FILE_SCHEMA as TRANSPORT_SCHEMA
 from measurements.transport_gui import TransportWindow, parse_transport_file
-from position_dgs import PositionScanStore
+from position_dgs import PositionScanStore, recorded_scan_axes
+from measurements.map_scanner_frame import stored_angle
+from scanner_frame import MICRON
 
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -127,6 +129,14 @@ def _stop_threads(window):
             thread.requestInterruption()
     for thread in threads:
         thread.wait(10000)
+
+
+def _number_attr(value):
+    """A number attribute as a float; anything else as 0."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _axis(handle, name):
@@ -359,7 +369,10 @@ def _read_file(f, path, position=None):
     in_limits = np.asarray(f['in_limits_mask'], dtype=bool) if 'in_limits_mask' in f else None
     result['in_limits'] = in_limits if in_limits is not None and in_limits.shape == gate_shape else None
     if kind == 'position_dgs':
-        result['scan_x'], result['scan_y'] = _axis(f, 'x_voltages'), _axis(f, 'y_voltages')
+        # A turned or calibrated scan (since 6 Dec 2026): its own coordinates, in its unit.
+        result['scan_x'] = _axis(f, 'x_coords' if 'x_coords' in f else 'x_voltages')
+        result['scan_y'] = _axis(f, 'y_coords' if 'y_coords' in f else 'y_voltages')
+        result['scan_axes'] = recorded_scan_axes(f)  # angle, unit, every pixel's X and Y volts
         shape = (len(result['scan_y']), len(result['scan_x'])) + gate_shape
         # Only masks are read for the overview; spectra remain on disk and
         # the pixel selector reads one DGS at a time.
@@ -654,8 +667,7 @@ class PlotterPositionDGSWindow(PositionDGSWindow):
             super().select_position(iy, ix)
             return
         self._wanted_position = (iy, ix)
-        self.selected_label.setText(f'Reading the DGS at scanner X={self.scan_x[ix]:g} V, '
-                                    f'Y={self.scan_y[iy]:g} V from the file…')
+        self.selected_label.setText(f'Reading the DGS at {self.position_text(iy, ix)} from the file…')
         if self._position_reader is None:
             self._read_wanted_position()
 
@@ -780,6 +792,8 @@ class WindowSnapshot:
                    'signal_x', 'signal_y', 'signal_y_raw', 'bg_x', 'bg_y', 'bg_y_raw',
                    'ref_x', 'ref_y', 'ref_y_raw', '_displaying_live_frame', '_live_autoscale', 'plotter_file',
                    'plotter_metadata', 'plotter_changing', 'plotter_read_at', 'scan_x', 'scan_y',
+                   # A scan's angle and unit (Position DGS, the maps), since 6 Dec 2026.
+                   'scan_angle', 'scan_unit', 'scan_x_V', 'scan_y_V', 'file_scanner_unit',
                    'position_counts', 'wavelength_axis', 'data_measured_volt_ch1', 'data_measured_volt_ch2',
                    # Sweeps and maps start with None or empty arrays; restore those too.
                    'data_spectra', 'data_raw_spectra', 'data_power', 'data_measured_mask', 'data_current_ch1',
@@ -918,6 +932,13 @@ def _show_map(window, data):
     shape = (len(window.y_coords), len(window.x_coords))
     if 'measured_b' not in data['data']:
         window.data_measured_b = np.zeros(shape)
+    # The file's angle and the unit of its position axes (map_scanner_frame): files from before
+    # 6 Dec 2026 are at 0° in V.
+    attrs = data.get('attrs', {})
+    unit = _text(attrs.get('scanner_unit', 'V'))
+    window.file_scanner_unit = unit if unit in ('V', MICRON) else 'V'
+    with QtCore.QSignalBlocker(window.angle_spin):
+        window.angle_spin.setValue(stored_angle(_number_attr(attrs.get('scan_angle_deg', 0.0))))
     for combo, key in ((window.x_param_cb, 'x_param'), (window.y_param_cb, 'y_param')):
         name = str(data['params'].get(key, ''))
         if hasattr(combo, 'set_name') and name:
@@ -928,6 +949,7 @@ def _show_map(window, data):
         index = combo.findText(name)
         if index >= 0:
             _set_control(combo, index)
+    window.refresh_scan_frame()
     if data['kind'] == 'vector_map':
         window.single_spectra_window = data['calibration']
         if 'raw_intensities' not in data['data']:
@@ -1008,6 +1030,8 @@ def apply_dataset(window, data):
         update_gate_labels(window)
         if data['kind'] == 'position_dgs':
             window.scan_x, window.scan_y = data['scan_x'], data['scan_y']
+            window.scan_angle, window.scan_unit, window.scan_x_V, window.scan_y_V = data['scan_axes']
+            window.apply_position_plot_labels()
             window.position_counts = data['position_counts']
             window.store = ReadOnlyScanStore(data['path'])
             window.store.provide(*data['position'], data['position_data'])

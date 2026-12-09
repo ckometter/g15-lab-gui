@@ -1,4 +1,5 @@
 from scanner_safety import move_scanner, validate_map_scanner_targets
+from scanner_frame import ScannerCalibration
 import os
 import sys
 import json
@@ -32,6 +33,7 @@ import sweep_variables as sv
 from measurements.variable_widgets import HoldPanel, VariableCombo
 
 from measurements.queue_hooks import QueueRunHooks
+from measurements.map_scanner_frame import MapScannerFrame
 from measurement_data_paths import dated_measurement_filename, dated_measurement_path
 from measurement_data_paths import measurement_data_dir, measurement_start_text, new_measurement_start, measurement_device_modes
 
@@ -163,6 +165,8 @@ class ScalarMapWorker(QtCore.QThread):
         self._is_paused = False
         # The gates V1 and V2 and the outputs driving them (preflight_gate_scan).
         self.slots, self.driven, self.gate_channels = {1: 'smu:1', 2: 'smu:2'}, (), {}
+        # Where the map takes the scanner (scanner_frame.MapScannerPlan), set by the preflight.
+        self.scanner_plan = None
         self.mutex = QtCore.QMutex()
         self.pause_cond = QtCore.QWaitCondition()
 
@@ -198,6 +202,18 @@ class ScalarMapWorker(QtCore.QThread):
                             keep_running=self.check_pause_and_stop):
             raise GateRampCancelled('Map scanner ramp stopped.')
 
+    def set_piezos_together(self, targets):
+        """A turned map: X and Y ramp together along the straight line to the point ({axis: V})."""
+        if not move_scanner(getattr(self.station, 'piezo300', None), targets,
+                            keep_running=self.check_pause_and_stop, together=True):
+            raise GateRampCancelled('Map scanner ramp stopped.')
+
+    def scanner_calibration(self):
+        """µm per V of the position axes: the Measurement setup's when the map began."""
+        if self.scanner_plan is not None:
+            return self.scanner_plan.calibration
+        return ScannerCalibration.from_dict(self.params.get('scanner_calibration') or {})
+
     def check_pause_and_stop(self):
         self.mutex.lock()
         try:
@@ -208,7 +224,8 @@ class ScalarMapWorker(QtCore.QThread):
             self.mutex.unlock()
 
     def preflight_gate_scan(self, x_vals, y_vals):
-        validate_map_scanner_targets(getattr(self.station, 'piezo300', None), self.params, x_vals, y_vals)
+        self.scanner_plan = validate_map_scanner_targets(getattr(self.station, 'piezo300', None), self.params,
+                                                         x_vals, y_vals)
         # The outputs the gate axes and held variables use, Keysight channels or uVoltDAQ DACs,
         # drive the gates V1 and V2; within their ranges and the Measurement setup's limits.
         self.driven = tuple(output for output in cl.OUTPUTS
@@ -283,23 +300,29 @@ class ScalarMapWorker(QtCore.QThread):
         if py == "B":
             self.set_magnet(vy)
             
-        # 2. Attocubes (Position X, Position Y)
-        if px == "position X":
-            self.set_piezo(1, vx)
-            piezo_updated = True
-        if py == "position X":
-            self.set_piezo(1, vy)
-            piezo_updated = True
-            
-        if px == "position Y":
-            if piezo_updated:
-                time.sleep(0.02)
-            self.set_piezo(2, vx)
-        if py == "position Y":
-            if piezo_updated:
-                time.sleep(0.02)
-            self.set_piezo(2, vy)
-            
+        # 2. The scanner (position X, position Y), in the Measurement setup's unit (µm or V). A
+        #    turned map moves X and Y together along the line to the point (MapScannerPlan, every
+        #    point checked before the map began); at 0° X, then Y, as always.
+        plan = self.scanner_plan
+        if plan is not None and plan.turned:
+            self.set_piezos_together(plan.targets(vx, vy))
+        else:
+            calibration = self.scanner_calibration()
+            if px == "position X":
+                self.set_piezo(1, calibration.to_volts("x", vx))
+                piezo_updated = True
+            if py == "position X":
+                self.set_piezo(1, calibration.to_volts("x", vy))
+                piezo_updated = True
+            if px == "position Y":
+                if piezo_updated:
+                    time.sleep(0.02)
+                self.set_piezo(2, calibration.to_volts("y", vx))
+            if py == "position Y":
+                if piezo_updated:
+                    time.sleep(0.02)
+                self.set_piezo(2, calibration.to_volts("y", vy))
+
         # 3. Keysight channels: where this point takes them (direct V1/V2 axes, or both by the
         #    virtual-gate transform), CH1 first unless a difference limit needs another order.
         targets = map_gate_targets({**self.params, 'x_param': px, 'y_param': py}, [vx], [vy])
@@ -581,7 +604,7 @@ class ViewControlPopup(QtWidgets.QFrame):
         super().focusOutEvent(event)
 
 
-class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
+class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
     """
     GUI window tab for performing a 2D scalar map sweep with the powermeter.
     """
@@ -724,6 +747,8 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         scan_layout.addWidget(lbl_pixel, 4, 0)
         scan_layout.addWidget(self.pixel_x_spin, 4, 1)
         scan_layout.addWidget(self.pixel_y_spin, 4, 2)
+        # The angle that turns the position axes, and the unit of each column (map_scanner_frame).
+        self.build_scan_angle(scan_layout, 5, (lbl_hdr_x, lbl_hdr_y))
 
         meas_box = QtWidgets.QGroupBox("Measurement Controls")
         meas_layout = QtWidgets.QVBoxLayout(meas_box)
@@ -1109,6 +1134,7 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         if problem:
             self.refuse_begin("Map", problem)
             return
+        self.on_scanner_setup_changed()  # the position boxes in the setup's unit
         # Pause status worker
         self.live_status_worker.pause()
         self.station.live_status_paused = True
@@ -1139,6 +1165,8 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             'y_start': self.y_start_spin.value(),
             'y_end'  : self.y_end_spin.value(),
             'y_pts'  : self.y_pts_spin.value(),
+            # The angle of the position axes and the setup's µm per V (map_scanner_frame.py).
+            **self.scanner_params(),
             'settling_time': self.value_storage.get("shared", {}).get("settling_time", self.value_storage.get("settling_time", 0.1)) if isinstance(self.value_storage, dict) else 0.1,
             # The Measurement setup's limits, and where the other outputs are now.
             'channel_limits': measurement_setup.limits(),
@@ -1410,8 +1438,9 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         x_min, x_max = min(self.x_coords), max(self.x_coords)
         y_min, y_max = min(self.y_coords), max(self.y_coords)
         
-        x_param = self.x_param_cb.currentText()
-        y_param = self.y_param_cb.currentText()
+        # The axes' labels: 'position X along 30° (µm)' on a turned map (map_scanner_frame.py).
+        x_param = self.scan_axis_label(self.x_param_cb.currentText())
+        y_param = self.scan_axis_label(self.y_param_cb.currentText())
         
         # Update labels dynamically
         self.map_plot.setLabel('bottom', x_param)
@@ -1500,6 +1529,7 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
                     f.attrs[key] = value
                 f.create_dataset("x_coords", data=self.x_coords)
                 f.create_dataset("y_coords", data=self.y_coords)
+                self.write_scanner_records(f)  # angle, unit, scanner_x_V and scanner_y_V
                 f.create_dataset("power", data=self.data_power)
                 f.create_dataset("measured_v1", data=self.data_measured_v1)
                 f.create_dataset("measured_v2", data=self.data_measured_v2)
@@ -1564,6 +1594,7 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.stored_settings = defaults.copy()
         c1_name = "Vc1"
         c2_name = "Vc2"
+        sm_data = {}
         if os.path.exists(storage_path):
             try:
                 with open(storage_path, "r") as f:
@@ -1591,6 +1622,7 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             self.hold_panel.set_holds(held if isinstance(held, list) else [])
             self.hold_panel.refresh()  # adds what the axes need, e.g. p0 for an n0 axis
 
+        self.begin_scanner_storage(sm_data)  # the boxes in the unit they were saved in
         self.x_start_spin.setValue(self.stored_settings["x_start"])
         self.x_end_spin.setValue(self.stored_settings["x_end"])
         self.x_pts_spin.setValue(self.stored_settings["x_pts"])
@@ -1599,6 +1631,7 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         self.y_pts_spin.setValue(self.stored_settings["y_pts"])
         self.pixel_x_spin.setValue(self.stored_settings["pixel_x"])
         self.pixel_y_spin.setValue(self.stored_settings["pixel_y"])
+        self.end_scanner_storage()  # in the Measurement setup's unit now
         
         if isinstance(self.value_storage, dict):
             if "scalar_map" not in self.value_storage:
@@ -1630,6 +1663,8 @@ class ScalarMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
             current_data["scalar_map"]["y_pts"] = self.y_pts_spin.value()
             current_data["scalar_map"]["pixel_x"] = self.pixel_x_spin.value()
             current_data["scalar_map"]["pixel_y"] = self.pixel_y_spin.value()
+            # The angle, and the unit the position boxes are in (their µm per V, {} for V).
+            current_data["scalar_map"].update(self.scanner_storage())
             
             self.value_storage = current_data
             with open(storage_path, "w") as f:

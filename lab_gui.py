@@ -1,5 +1,6 @@
 import sys
 import os
+from dataclasses import replace
 
 # Ensure the root directory is in sys.path
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -157,6 +158,7 @@ class LabMainWindow(QtWidgets.QMainWindow):
         self.addToolBar(self.theme_toolbar)
         theme.notifier().changed.connect(self.show_theme)
         setup_hub().edit_requested.connect(self.edit_measurement_setup)
+        setup_hub().scanner_calibration_proposed.connect(self.propose_scanner_calibration)
         setup_hub().changed.connect(self.refresh_setup_summary)
         self.refresh_setup_summary()
 
@@ -288,9 +290,10 @@ class LabMainWindow(QtWidgets.QMainWindow):
                                    "measure; the dashboard asks once each time it starts.")
         return self.edit_measurement_setup(note=note, parent=parent)
 
-    def edit_measurement_setup(self, note="", focus=None, parent=None):
+    def edit_measurement_setup(self, note="", focus=None, parent=None, scanner=None):
         """Show the Measurement setup; on OK save it, use it in every tab and confirm the limits of
-        every instrument. Returns True when the user confirmed it."""
+        every instrument. Returns True when the user confirmed it. ``scanner``: a proposed
+        ScannerCalibration (Calibrate in the Dashboard), filled in for the user to keep or not."""
         parent = parent or self
         if self.setup_change_blocked():
             QtWidgets.QMessageBox.information(
@@ -298,6 +301,8 @@ class LabMainWindow(QtWidgets.QMainWindow):
                 "ramp runs. Finish or stop it first.")
             return False
         setup = measurement_setup.current() or measurement_setup.load_setup()[0]
+        if scanner is not None:
+            setup = replace(setup, scanner=scanner)
         try:
             setpoints = channel_limits.known_setpoints(read=True)
         except Exception:
@@ -323,6 +328,11 @@ class LabMainWindow(QtWidgets.QMainWindow):
               f"limits {setup.limits.summary()}")
         setup_hub().changed.emit()
         return True
+
+    def propose_scanner_calibration(self, calibration, note):
+        """Calibrate in the Dashboard measured the scanner's µm per V: the Measurement setup opens
+        with it filled in, and only "Use these settings" keeps it."""
+        self.edit_measurement_setup(note=note, focus="scanner", scanner=calibration)
 
     def apply_theme(self):
         """The dashboard's stylesheet for every tab, and the plots in the theme in use (theme.py)."""
@@ -838,7 +848,12 @@ class LabMainWindow(QtWidgets.QMainWindow):
         tab_slots = [(setup_hub().changed, slot) for window in (self.dual_window, self.position_dgs_window)
                      for slot in (window.on_channel_limits_changed, window.on_setup_variables_changed)]
         tab_slots += [(setup_hub().changed, window.schedule_preview) for window in self.gate_map_tabs.values()]
+        # The scanner's µm per V: the map tabs, Position DGS and the Dashboard's scanner controls.
+        tab_slots += [(setup_hub().changed, window.on_scanner_setup_changed)
+                      for window in (self.pl_map_window, self.scalar_map_window, self.position_dgs_window)]
+        tab_slots += [(setup_hub().changed, self.position_tab.on_setup_changed)]
         for signal, slot in ((setup_hub().edit_requested, self.edit_measurement_setup),
+                             (setup_hub().scanner_calibration_proposed, self.propose_scanner_calibration),
                              (setup_hub().changed, self.refresh_setup_summary),
                              (theme.notifier().changed, self.show_theme), *tab_slots):
             try:

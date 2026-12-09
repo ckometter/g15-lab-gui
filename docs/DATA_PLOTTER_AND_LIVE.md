@@ -35,11 +35,15 @@ file again and keeps the selected scanner pixel.
   autoscaling. For a file with gate points skipped beyond the channel limits
   (`in_limits_mask`, since 26 Nov 2026), `--check` counts the measured points
   against those within the limits and names how many were skipped. Position DGS reads a single position's DGS on selection; click a
-  scanner pixel to inspect its spectrum and gate maps.
+  scanner pixel to inspect its spectrum and gate maps. A scan turned by an
+  angle or in µm (since 6 Dec 2026) is shown on its own axes, in its unit, e.g.
+  `Scanner X along 30° (µm)`; the selected pixel also gives its scanner volts.
 - **B/V Sweep, Vector Map, Scalar Map:** the recorded axes (for the maps, the X
-  and Y parameters recorded with the scan) and the file's own background and
+  and Y parameters recorded with the scan; for a turned map its angle, and its
+  position axes in the file's unit) and the file's own background and
   reference. Unmeasured points show the value 0 that these tabs save for them;
-  the panel gives the measured count.
+  the panel gives the measured count. Files from before 6 Dec 2026 are at 0° in
+  volts.
 - **Capacitance, Transport:** shown as the tab's own Open shows a file, with
   its maps, cuts and log.
 

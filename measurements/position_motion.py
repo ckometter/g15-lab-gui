@@ -1,6 +1,15 @@
-"""Background scanner ramps and counted stepper moves."""
+"""Background scanner ramps and counted stepper moves.
+
+Scanner positions, targets and moves are typed in the Measurement setup's unit: µm with its µm
+per V (scanner_frame.ScannerCalibration), V without one. Everything is converted to volts before
+it reaches scanner_safety, whose limits, rates and increments stay in volts.
+"""
+import math
+
 from PyQt6 import QtCore, QtWidgets
 
+from scanner_frame import (ANGLE_DECIMALS, ANGLE_LIMIT, AXES, AXIS_NUMBERS, ScannerCalibration,
+                           convert_lengths, convert_positions, polar_delta)
 from scanner_safety import MAX_INCREMENT, MAX_RAMP_RATE, ScannerSettings, move_scanner, wait_for_motion
 
 STEPPER_AXES = {1: 'X', 2: 'Y', 3: 'Z'}
@@ -15,12 +24,15 @@ APPLY_SETTINGS_TEXT = 'Apply and save safety settings'
 
 
 class ScannerMotionWorker(QtCore.QThread):
+    """Ramps the scanner to ``targets`` ({axis: V}, deltas with ``relative``); ``together``: all
+    axes at once along the straight line (moves at an angle)."""
     progress = QtCore.pyqtSignal(int, float)
     error = QtCore.pyqtSignal(str)
 
-    def __init__(self, controller, targets, relative=False, parent=None):
+    def __init__(self, controller, targets, relative=False, parent=None, *, together=False):
         super().__init__(parent)
         self.controller, self.targets, self.relative = controller, targets, relative
+        self.together = together
         self.completed = False
         self.failure = ''
         self.stop_requested = False
@@ -32,7 +44,8 @@ class ScannerMotionWorker(QtCore.QThread):
     def run(self):
         try:
             self.completed = move_scanner(self.controller, self.targets, relative=self.relative,
-                keep_running=lambda: not self.stop_requested, progress=self.progress.emit)
+                keep_running=lambda: not self.stop_requested, progress=self.progress.emit,
+                together=self.together)
         except Exception as exc:
             self.failure = str(exc)
             self.error.emit(str(exc))
@@ -114,38 +127,94 @@ class PositionMotionControls:
     def motion_active(self):
         return self.scanner_moving() or self.stepper_moving()
 
+    # -- The scanner's unit: µm with the Measurement setup's µm per V, else V ----------------
+    def scanner_calibration_in_use(self):
+        return getattr(self, 'scanner_calibration', None) or ScannerCalibration()
+
+    def scanner_unit(self):
+        return self.scanner_calibration_in_use().unit
+
+    def scanner_volts(self, axis, value):
+        """A position or distance of 'x' or 'y' in the unit, as volts."""
+        return float(self.scanner_calibration_in_use().to_volts(axis, value))
+
+    def scanner_in_unit(self, axis, volts):
+        return float(self.scanner_calibration_in_use().to_unit(axis, volts))
+
+    def scanner_position_text(self, axis, volts):
+        """'Vx: 10.000 V', or with a calibration 'X: 3.0000 µm (10.000 V)'."""
+        if not self.scanner_calibration_in_use().calibrated:
+            return f'V{axis}: {volts:.3f} V'
+        return f'{axis.upper()}: {self.scanner_in_unit(axis, volts):.4f} µm ({volts:.3f} V)'
+
+    @staticmethod
+    def unit_box(decimals, suffix, low=-10000.0, high=10000.0):
+        box = QtWidgets.QDoubleSpinBox()
+        box.setDecimals(decimals)
+        # Explicit validation on submit, so an invalid target is not clamped.
+        box.setRange(low, high)
+        box.setSuffix(suffix)
+        box.setKeyboardTracking(False)
+        return box
+
+    @staticmethod
+    def angle_box(tooltip):
+        box = QtWidgets.QDoubleSpinBox()
+        box.setRange(-ANGLE_LIMIT, ANGLE_LIMIT)
+        box.setDecimals(ANGLE_DECIMALS)
+        box.setSingleStep(15.0)
+        box.setSuffix('°')
+        box.setKeyboardTracking(False)
+        box.setToolTip(tooltip)
+        return box
+
     def build_scanner_motion_ui(self, layout):
         self.scanner_motion_controls = QtWidgets.QWidget()
         grid = QtWidgets.QGridLayout(self.scanner_motion_controls)
         grid.setContentsMargins(0, 0, 0, 0)
         self.scan_targets = {}
         for column, axis in enumerate(('x', 'y')):
-            box = QtWidgets.QDoubleSpinBox()
-            box.setDecimals(3)
-            # Explicit validation on submit, so an invalid target is not clamped.
-            box.setRange(-10000, 10000)
-            box.setSuffix(' V')
-            box.setKeyboardTracking(False)
+            box = self.unit_box(3, ' V')
             self.scan_targets[axis] = box
             grid.addWidget(QtWidgets.QLabel(f'{axis.upper()} target / delta'), 0, column)
             grid.addWidget(box, 1, column)
         self.setscan_btn = QtWidgets.QPushButton('Setscan X, Y (absolute V)')
         self.setscan_btn.clicked.connect(lambda: self.start_scanner_motion(
-            {i: self.scan_targets[a].value() for i, a in enumerate(('x', 'y'), 1)}))
+            {AXIS_NUMBERS[a]: self.scanner_volts(a, self.scan_targets[a].value()) for a in AXES}))
         self.scanner_goto_btn = QtWidgets.QPushButton('Goto relative X, Y (delta V)')
         self.scanner_goto_btn.clicked.connect(lambda: self.start_scanner_motion(
-            {i: self.scan_targets[a].value() for i, a in enumerate(('x', 'y'), 1)}, relative=True))
+            {AXIS_NUMBERS[a]: self.scanner_volts(a, self.scan_targets[a].value()) for a in AXES}, relative=True))
         grid.addWidget(self.setscan_btn, 2, 0)
         grid.addWidget(self.scanner_goto_btn, 2, 1)
         self.scan_command = QtWidgets.QLineEdit()
         self.scan_command.setPlaceholderText('setscan 10, 20  or  goto -0.1, 0.2  (V)')
         self.scan_command.returnPressed.connect(self.execute_scan_command)
         grid.addWidget(self.scan_command, 3, 0, 1, 2)
+        # A move of any length in any direction: both outputs ramp together along the line.
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel('Move'))
+        self.polar_distance = self.unit_box(4, ' V', 0.0, 1e6)
+        self.polar_distance.setValue(0.1)
+        self.polar_distance.setToolTip('How far to move, in the scanner unit.')
+        row.addWidget(self.polar_distance)
+        row.addWidget(QtWidgets.QLabel('towards'))
+        self.polar_direction = self.angle_box('The direction, from +X towards +Y: 0° is +X, 90° is +Y, '
+                                              '180° is -X.')
+        row.addWidget(self.polar_direction)
+        self.polar_move_btn = QtWidgets.QPushButton('Move')
+        self.polar_move_btn.setToolTip("Both outputs ramp together along the straight line, at the safety "
+                                       "settings' rate and increment. Every target is checked first.")
+        self.polar_move_btn.clicked.connect(self.move_scanner_polar)
+        row.addWidget(self.polar_move_btn)
+        grid.addLayout(row, 4, 0, 1, 2)
         layout.addWidget(self.scanner_motion_controls)
         self.scanner_stop_btn = QtWidgets.QPushButton('Stop scanner ramp')
         self.scanner_stop_btn.setEnabled(False)
         self.scanner_stop_btn.clicked.connect(lambda: self.scanner_worker.stop() if self.scanner_worker else None)
         layout.addWidget(self.scanner_stop_btn)
+        self.calibrate_btn = QtWidgets.QPushButton('Calibrate µm per V…')
+        self.calibrate_btn.clicked.connect(self.open_scanner_calibration)
+        layout.addWidget(self.calibrate_btn)
         self.scanner_settings_group = QtWidgets.QGroupBox('Scanner safety settings (all axes and scans)')
         form = QtWidgets.QFormLayout(self.scanner_settings_group)
         self.scanner_setting_inputs = {}
@@ -168,7 +237,8 @@ class PositionMotionControls:
         increment.setToolTip(f'Largest voltage step of every scanner ramp (0.001 to {MAX_INCREMENT:g} V). '
                              'Ramps move in equal steps of at most this size and wait step / rate before '
                              'each. Every step also waits for several controller readbacks, so a small '
-                             'increment makes long moves slow.')
+                             'increment makes long moves slow. Each step is a single jump of the output: '
+                             'a large increment moves the scanner in jumps, with the waits between them.')
         self.apply_scanner_settings_btn = QtWidgets.QPushButton(APPLY_SETTINGS_TEXT)
         self.apply_scanner_settings_btn.clicked.connect(self.apply_scanner_settings)
         form.addRow(self.apply_scanner_settings_btn)
@@ -182,6 +252,76 @@ class PositionMotionControls:
                                'Stop holds the reached voltage. Targets outside the saved limits are rejected.')
         note.setWordWrap(True)
         layout.addWidget(note)
+        self.apply_scanner_units()
+
+    def apply_scanner_units(self):
+        """Suffixes, ranges and texts in the scanner unit (µm or V)."""
+        unit = self.scanner_unit()
+        micron = unit != 'V'
+        for box in self.scan_targets.values():
+            box.setDecimals(4 if micron else 3)
+            if micron:
+                box.setRange(-1e6, 1e6)
+            else:
+                box.setRange(-10000, 10000)
+            box.setSuffix(f' {unit}')
+        self.polar_distance.setSuffix(f' {unit}')
+        self.setscan_btn.setText(f'Setscan X, Y (absolute {unit})')
+        self.scanner_goto_btn.setText(f'Goto relative X, Y (delta {unit})')
+        self.scan_command.setPlaceholderText(f'setscan 10, 20  or  goto -0.1, 0.2  ({unit})')
+        self.calibrate_btn.setToolTip('Mark two scanner positions on a feature of known length; the '
+                                      'Measurement setup then keeps the µm per V it gives. Now: '
+                                      + self.scanner_calibration_in_use().text() + '.')
+
+    def change_scanner_calibration(self, new):
+        """The Measurement setup's µm per V changed: every scanner box keeps its volts, shown in
+        the new unit. True when it changed."""
+        old = self.scanner_calibration_in_use()
+        if new == old:
+            return False
+        targets = {axis: float(convert_positions(box.value(), axis, old, new))
+                   for axis, box in self.scan_targets.items()}
+        distance = float(convert_lengths(self.polar_distance.value(), 'x', old, new))
+        self.scanner_calibration = new
+        self.apply_scanner_units()  # ranges and decimals first, so no value is cut
+        for axis, box in self.scan_targets.items():
+            box.setValue(targets[axis])
+        self.polar_distance.setValue(distance)
+        return True
+
+    def move_scanner_polar(self):
+        """Move the distance in the Move box towards its direction, both outputs together."""
+        distance = self.polar_distance.value()
+        if not math.isfinite(distance) or distance <= 0:
+            self._scanner_command_error = 'Use a positive distance to move.'
+            self.refresh_scanner_readbacks()
+            return
+        self.start_scanner_motion_towards(distance, self.polar_direction.value())
+
+    def start_scanner_motion_towards(self, distance, degrees):
+        """A relative move of ``distance`` (in the unit) towards ``degrees`` from +X towards +Y;
+        an axis it does not move is left alone."""
+        try:
+            deltas = polar_delta(distance, degrees, self.scanner_calibration_in_use())
+        except ValueError as exc:
+            self._scanner_command_error = str(exc)
+            self.refresh_scanner_readbacks()
+            return
+        deltas = {axis: delta for axis, delta in deltas.items() if delta != 0.0}
+        if not deltas:
+            return
+        self.start_scanner_motion(deltas, relative=True, together=len(deltas) > 1)
+
+    def open_scanner_calibration(self):
+        """The Calibrate window: it stays open while the scanner moves between the two marks."""
+        from measurements.scanner_calibration_dialog import ScannerCalibrationDialog
+        dialog = getattr(self, 'calibration_dialog', None)
+        if dialog is None:
+            dialog = self.calibration_dialog = ScannerCalibrationDialog(self, parent=self)
+        dialog.refresh()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def sync_scanner_settings(self):
         settings = getattr(self.scanner_controller, 'scanner_settings', ScannerSettings())
@@ -223,21 +363,26 @@ class PositionMotionControls:
         try:
             command, values = self.scan_command.text().strip().split(None, 1)
             x, y = (float(value.strip()) for value in values.split(','))
+            unit = self.scanner_unit()
             if command.lower() not in ('setscan', 'goto'):
-                raise ValueError('Use setscan X,Y (absolute V) or goto dX,dY (relative V).')
-            self.start_scanner_motion({1: x, 2: y}, relative=command.lower() == 'goto')
+                raise ValueError(f'Use setscan X,Y (absolute {unit}) or goto dX,dY (relative {unit}).')
+            self.start_scanner_motion({1: self.scanner_volts('x', x), 2: self.scanner_volts('y', y)},
+                                      relative=command.lower() == 'goto')
         except Exception as exc:
             self._scanner_command_error = str(exc)
             self.refresh_scanner_readbacks()
 
-    def start_scanner_motion(self, targets, relative=False):
+    def start_scanner_motion(self, targets, relative=False, together=False):
+        """Ramp to ``targets`` ({axis: V}, deltas with ``relative``) in the background;
+        ``together``: both axes at once along the straight line."""
         if self.scanner_moving():
             return
         self._scanner_busy = True
         if self.scanner_worker:
             self.scanner_worker.deleteLater()
         self._scanner_command_error = 'Ramping slowly...'
-        self.scanner_worker = ScannerMotionWorker(self.scanner_controller, targets, relative, self)
+        self.scanner_worker = ScannerMotionWorker(self.scanner_controller, targets, relative, self,
+                                                  together=together)
         self.scanner_worker.progress.connect(self.scanner_motion_progress)
         self.scanner_worker.error.connect(self.scanner_motion_error)
         self.scanner_worker.finished.connect(self.scanner_motion_finished)
@@ -256,7 +401,7 @@ class PositionMotionControls:
         name = {1: 'x', 2: 'y'}.get(axis)
         if name:
             label = getattr(self, f'v{name}_label')
-            label.setText(f'V{name}: {value:.3f} V')
+            label.setText(self.scanner_position_text(name, value))
             label.setToolTip('Offset verified during the current ramp.')
         prefix = 'SIMULATED ANC300' if getattr(self.scanner_controller, 'simulated', False) else 'ANC300'
         self.scanner_status.setText(prefix + '\n' + self._scanner_command_error)
