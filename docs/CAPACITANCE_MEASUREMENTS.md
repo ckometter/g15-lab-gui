@@ -59,7 +59,10 @@ Physical or Simulation, then **Connect / Retry**). Checks are readback only.
   is held externally at **Electrode held externally at**.
 - Keysight outputs must be ON and in voltage mode; switch them on in the
   [Gates panel](GATES_PANEL.md) (that ramps safely). Their verified current
-  compliance applies, and their leakage currents are recorded. Every output
+  compliance applies, and their currents are recorded at every point; a uVoltDAQ
+  DAC cannot measure current. Since 4 Dec 2026 the **Electrode currents** plot tab
+  shows them, as maps and a cut along the crosshair, and the live readout shows
+  each one, during a run the current read at the last point. Every output
   ramps at its rate in the Measurement setup (until December 2026 the tab had its
   own **DAC ramp rate**).
 - The **channel limits** of the Measurement setup ([MEASUREMENT_SETUP.md](MEASUREMENT_SETUP.md))
