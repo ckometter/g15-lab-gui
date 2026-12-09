@@ -44,9 +44,13 @@ so in amber.
   (`<folder>/YYYY-MM-DD/`, recovery files in `autosave/` there), and so do the
   queue's copies, its records and its saved queues (`<folder>/queues/`). The Data
   plotter opens there. Empty or the code folder's `data` folder means `data`
-  inside the code folder, as before. On a network drive the recovery files stay on
-  this computer (`data/YYYY-MM-DD/autosave` in the code folder), so a network drop
-  cannot interrupt a run. A folder that does not exist is created on OK.
+  inside the code folder, as before. On a network drive a run writes its recovery
+  file on this computer (`data/YYYY-MM-DD/autosave` in the code folder), so a network
+  drop cannot interrupt it, and the file moves to `<folder>/YYYY-MM-DD/autosave` when
+  the run ends; a file already there keeps its name and the new one gets `_2`. If the
+  folder cannot be reached then, the file stays on this computer and the Device
+  Manager's log says where. (Until 9 Dec 2026 the recovery files stayed on this
+  computer.) A folder that does not exist is created on OK.
 - **Channel limits**, below.
 - **Ramp rates and current limits** of the outputs, [below](#ramp-rates-and-current-limits).
 - **Magnet**: how far and how fast Capacitance and Transport may take the field

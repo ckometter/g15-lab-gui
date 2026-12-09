@@ -49,7 +49,8 @@ import sweep_variables as sv
 from gate_safety import GateRampCancelled
 from magnet_field import FieldRamp, read_field
 from measurement_data_paths import (dated_measurement_filename, dated_measurement_path, measurement_data_dir,
-                                    measurement_device_modes, measurement_start_text, new_measurement_start)
+                                    measurement_device_modes, measurement_start_text, move_recovery_file,
+                                    new_measurement_start)
 from measurement_filenames import axis_token, number_token
 from measurements.Dual_gate_sweep_gui import ScientificDoubleSpinBox, ScientificPointSpinBox
 from measurements.queue_hooks import QueueRunHooks
@@ -2064,7 +2065,9 @@ class GateMapWindow(QtWidgets.QMainWindow, QueueRunHooks):
         try:
             directory = measurement_data_dir(self.data_root(), self.measurement_started_at, autosave=True)
             name = self.default_filename("autosave_", "_interrupted" if was_interrupted else "")
-            self._autosaved_path = self.save_data(file_path=os.path.join(directory, name))
+            saved = self.save_data(file_path=os.path.join(directory, name))
+            # Written on this computer when the data folder is on a network drive; it moves there now.
+            self._autosaved_path = move_recovery_file(saved, self.data_root())
             self.last_autosave_path = self._autosaved_path
         except Exception as exc:
             print(f"{self.DATA_NOUN.capitalize()} autosave failed: {exc}")

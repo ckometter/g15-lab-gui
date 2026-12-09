@@ -75,7 +75,8 @@ measurement tabs and device polling are never taken over for analysis.
 
 ## Files that are being written
 
-Position DGS writes its recovery file (`data/<date>/autosave/*PSDGS*.h5`)
+Position DGS writes its recovery file (`<date>/autosave/*PSDGS*.h5` of the data
+folder; on a network drive in the code folder's `data` until the scan ends)
 after every gate point. DGS writes its autosave once, when the sweep ends.
 While a writer has the file open, Windows refuses reads of it; the Data plotter
 then retries for about 5 s before it reports that the file is busy. A read is

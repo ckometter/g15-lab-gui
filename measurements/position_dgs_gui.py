@@ -21,7 +21,7 @@ import measurement_setup as ms
 from measurements import Dual_gate_sweep_gui as dual_gate_gui
 from measurements.Dual_gate_sweep_gui import MainWindow, transform_c_to_v
 from measurements.utils import configure_plot_axes
-from measurement_data_paths import dated_measurement_filename, dated_measurement_path
+from measurement_data_paths import dated_measurement_filename, dated_measurement_path, move_recovery_file
 from measurement_data_paths import measurement_data_dir, measurement_start_text
 from measurement_filenames import dgs_filename
 from position_dgs import (SCANNER_MAX_VOLTAGE, PositionScanStore, PositionSweepWorker, check_scan_volts,
@@ -564,6 +564,10 @@ class PositionDGSWindow(MainWindow):
         self.set_inputs_enabled(True)
         if self.selected_position is not None: self.select_position(*self.selected_position)
         state = 'complete' if worker.completed else 'interrupted'
+        # The scan streamed into its recovery file on this computer when the data folder is on a
+        # network drive (so that a network drop could not stop it); now the file moves there.
+        with self.store.lock:
+            self.store.path = move_recovery_file(self.store.path, parent_dir)
         self.status_lbl.setText(f'Position scan {state}. All acquired points saved automatically.')
         self.status_lbl.setToolTip(self.store.path)
         if worker.failure:
