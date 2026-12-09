@@ -29,6 +29,15 @@ def configure_plot_axes(plot):
                 axis._updateLabel()
 
 
+def grid_rect(x_coords, y_coords):
+    """Where a row-major image of a [y, x] grid goes: from the first to the last coordinate of each
+    axis, so that a scan typed from high to low is not drawn mirrored (a negative width flips the
+    image); 1 wide along an axis of a single point."""
+    x0, x1 = float(x_coords[0]), float(x_coords[-1])
+    y0, y1 = float(y_coords[0]), float(y_coords[-1])
+    return QtCore.QRectF(x0, y0, (x1 - x0) or 1.0, (y1 - y0) or 1.0)
+
+
 def update_current_slice(plot, curve, coordinates, currents, measured):
     """Draw only acquired points and scale current axes in their actual units."""
     import numpy as np

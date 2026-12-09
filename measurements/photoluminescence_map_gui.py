@@ -9,14 +9,14 @@ import h5py
 from PyQt6 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 try:
-    from .utils import EnhancedViewBox, calculate_expected_duration, configure_plot_axes
+    from .utils import EnhancedViewBox, calculate_expected_duration, configure_plot_axes, grid_rect
 except ImportError:
     import sys
     import os
     _measurements_dir = os.path.dirname(os.path.abspath(__file__))
     if _measurements_dir not in sys.path:
         sys.path.insert(0, _measurements_dir)
-    from utils import EnhancedViewBox, calculate_expected_duration, configure_plot_axes
+    from utils import EnhancedViewBox, calculate_expected_duration, configure_plot_axes, grid_rect
 
 # Ensure parent directory is in path for importing station_setup
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,12 +27,14 @@ import channel_limits as cl
 import manual_moves
 import measurement_setup
 from gate_safety import GateRampCancelled, map_gate_targets, validate_gate_voltage, validate_map_gate_targets
-from dgs_gate_outputs import gate_output_label, gate_slots, is_dac_output, require_driven_gates_ready, slot_channels
+from dgs_gate_outputs import (gate_output_label, gate_slots, is_dac_output, read_gate_point,
+                              require_driven_gates_ready, slot_channels)
 import sweep_variables as sv
 from measurements.variable_widgets import HoldPanel, VariableCombo
 
 from measurements.queue_hooks import QueueRunHooks
 from measurements.map_scanner_frame import MapScannerFrame
+from measurements.map_currents import MapCurrentPages
 from measurement_data_paths import dated_measurement_filename, dated_measurement_path
 from measurement_data_paths import measurement_data_dir, measurement_start_text, new_measurement_start, measurement_device_modes
 from measurement_acquisition import acquire_sweep_spectrum
@@ -455,17 +457,10 @@ class PLMapWorker(QtCore.QThread):
                         raise
 
                     # Read the gates: a Keysight channel's current and voltage while it is on, a DAC's
-                    # setpoint (it has no current readback: NaN).
-                    readings = {}
-                    for axis in (1, 2):
-                        channel = self.gate_channels.get(axis)
-                        try:
-                            on = channel is not None and bool(channel.output())
-                            readings[axis] = (channel.measure_curr() if on else 0.0, channel.measure_volt() if on else 0.0)
-                        except Exception as e:
-                            print(f"PLMapWorker error measuring gate V{axis}: {e}")
-                            readings[axis] = (0.0, 0.0)
-                    (curr_ch1, meas_v1), (curr_ch2, meas_v2) = readings[1], readings[2]
+                    # setpoint; NaN for a current there is nothing to read with (read_gate_point).
+                    (curr_ch1, meas_v1), (curr_ch2, meas_v2) = (
+                        read_gate_point(self.gate_channels.get(axis), f"PLMapWorker: gate V{axis}")
+                        for axis in (1, 2))
 
                     meas_b = 0.0
                     magnet = getattr(self.station, 'magnet', None)
@@ -528,10 +523,12 @@ class ViewControlPopup(QtWidgets.QFrame):
         self.btn_grid_C = QtWidgets.QPushButton("")
         self.btn_grid_D = QtWidgets.QPushButton("")
         
+        # Each square sits where its plot is, on the signal page and on an IV channel page (the
+        # current map and its slices); until 8 Dec 2026 B, C and D sat elsewhere.
         self.btn_grid_A.setToolTip("Top-Left: X-Y Map")
-        self.btn_grid_C.setToolTip("Top-Right: Wavelength vs X")
-        self.btn_grid_D.setToolTip("Bottom-Left: CCD Spectrum")
-        self.btn_grid_B.setToolTip("Bottom-Right: Wavelength vs Y")
+        self.btn_grid_B.setToolTip("Top-Right: Wavelength vs Y")
+        self.btn_grid_C.setToolTip("Bottom-Left: Wavelength vs X")
+        self.btn_grid_D.setToolTip("Bottom-Right: CCD Spectrum")
         
         for btn in (self.btn_grid_A, self.btn_grid_B, self.btn_grid_C, self.btn_grid_D):
             btn.setCheckable(True)
@@ -562,9 +559,9 @@ class ViewControlPopup(QtWidgets.QFrame):
         self.btn_grid_D.setStyleSheet(btn_style)
         
         grid.addWidget(self.btn_grid_A, 0, 0)
-        grid.addWidget(self.btn_grid_C, 0, 1)
-        grid.addWidget(self.btn_grid_D, 1, 0)
-        grid.addWidget(self.btn_grid_B, 1, 1)
+        grid.addWidget(self.btn_grid_B, 0, 1)
+        grid.addWidget(self.btn_grid_C, 1, 0)
+        grid.addWidget(self.btn_grid_D, 1, 1)
         layout.addLayout(grid)
         
         # 2. Axis Selection Buttons
@@ -668,7 +665,7 @@ class ViewControlPopup(QtWidgets.QFrame):
             return "None"
 
 
-class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHooks):
+class PhotoluminescenceMapWindow(MapScannerFrame, MapCurrentPages, QtWidgets.QWidget, QueueRunHooks):
     """Photoluminescence Map measurement tab.
 
     Layout matches the Dual-Gate Sweep UI (with Panel B and D switched):
@@ -676,6 +673,8 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
         B: Wavelength vs Y vertical slice at selected X position (Top Right)
         C: Wavelength vs X horizontal slice at selected Y position (Bottom Left)
         D: CCD spectrum at selected crosshair position (Bottom Right)
+    on the "Optical signal" page; the gate currents on the IV channel 1 and 2 pages
+    (map_currents.py), as in the Dual-Gate Sweep.
     """
     # After a run that Begin started: "finished", "error" or "stopped", and a message (queue_hooks.py).
     run_ended = QtCore.pyqtSignal(str, str)
@@ -726,6 +725,7 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
         x_center = (self.x_coords[0] + self.x_coords[-1]) / 2.0
         y_center = (self.y_coords[0] + self.y_coords[-1]) / 2.0
         self.update_crosshair_values(x_center, y_center)
+        self.redraw_current_pages(x_center, y_center)
 
         # Start background 5 Hz status polling worker
         self.live_status_worker = LiveStatusWorker(self.station, parent=self)
@@ -892,17 +892,10 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
         left_layout.addWidget(meas_box)
         left_layout.addStretch(1)
 
-        # ----- Right side – Header layout + 4-panel plot layout -----
-        right_widget = QtWidgets.QWidget()
-        right_layout = QtWidgets.QVBoxLayout(right_widget)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(4)
-        splitter.addWidget(right_widget)
-
-        # Header for the View Control button
-        header_layout = QtWidgets.QHBoxLayout()
-        header_layout.setContentsMargins(5, 5, 5, 0)
-        header_layout.addStretch()
+        # ----- Right side – pages: the 4-panel optical signal and the IV channels -----
+        # As the Dual-Gate Sweep: the View Control button sits at the end of the page tabs.
+        self.right_panel = QtWidgets.QTabWidget()
+        splitter.addWidget(self.right_panel)
 
         self.btn_view_control = QtWidgets.QPushButton("View Control ▾")
         self.btn_view_control.setStyleSheet("""
@@ -919,8 +912,7 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
                 border-color: #94a3b8;
             }
         """)
-        header_layout.addWidget(self.btn_view_control)
-        right_layout.addLayout(header_layout)
+        self.right_panel.setCornerWidget(self.btn_view_control, QtCore.Qt.Corner.TopRightCorner)
 
         # The view control dropdown popup
         self.view_control_popup = ViewControlPopup(self)
@@ -929,9 +921,9 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
         # Grid widget for plots
         grid_widget = QtWidgets.QWidget()
         grid_layout = QtWidgets.QGridLayout(grid_widget)
-        grid_layout.setContentsMargins(5, 0, 5, 5)
+        grid_layout.setContentsMargins(5, 5, 5, 5)
         grid_layout.setSpacing(6)
-        right_layout.addWidget(grid_widget)
+        self.right_panel.addTab(grid_widget, "Optical signal")
 
         # Panel A: X vs Y heatmap (Top Left)
         self.map_plot = pg.PlotWidget(viewBox=EnhancedViewBox(), title="2D Map (Integrated Counts)")
@@ -1021,6 +1013,9 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
         self.spectrum_plot.addItem(self.integration_h_region, ignoreBounds=True)
         self.integration_h_region.sigRegionChanged.connect(self.update_map_plot)
 
+        # The gate currents: IV channel 1 and 2 (map_currents.py).
+        self.build_current_pages()
+
     def toggle_view_control_popup(self):
         if self.view_control_popup.isVisible():
             self.view_control_popup.hide()
@@ -1035,7 +1030,12 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
         mode = popup.get_axis_mode()
         if mode == "None":
             return
-            
+        page = self.current_page_shown()
+        if page is not None:  # an IV channel: A its map, B and C its slices, as on the signal page
+            page.autoscale(mode, popup.btn_grid_A.isChecked(), popup.btn_grid_B.isChecked(),
+                           popup.btn_grid_C.isChecked())
+            return
+
         targets = []
         if popup.btn_grid_A.isChecked(): targets.append(self.map_plot)
         if popup.btn_grid_B.isChecked(): targets.append(self.wl_vs_y_plot)
@@ -1348,6 +1348,7 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
         self.map_img.setImage(np.zeros((len(self.y_coords), len(self.x_coords))), autoLevels=True)
         self.wl_vs_y_img.setImage(np.zeros((len(self.y_coords), num_pixels)), autoLevels=True)
         self.wl_vs_x_img.setImage(np.zeros((len(self.x_coords), num_pixels)), autoLevels=True)
+        self.clear_current_pages()  # the IV channels fill in point by point
 
         # Set image bounds
         self.reset_plot_bounds()
@@ -1527,10 +1528,9 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
         self.wl_vs_x_plot.setLabel('left', x_param)
         self.wl_vs_x_plot.setLabel('bottom', 'Energy', units='eV')    # Ensure bottom is labeled Energy (eV)
 
-        # Panel A Map rect
-        width_map = x_max - x_min if x_max != x_min else 1.0
-        height_map = y_max - y_min if y_max != y_min else 1.0
-        rect_map = QtCore.QRectF(x_min, y_min, width_map, height_map)
+        # Panel A Map rect: from the first to the last coordinate, so that an axis typed from
+        # high to low is not drawn mirrored (until 8 Dec 2026 it was).
+        rect_map = grid_rect(self.x_coords, self.y_coords)
         if self.map_img.image is not None:
             self.map_img.setRect(rect_map)
         self.map_plot.setLimits(xMin=x_min, xMax=x_max, yMin=y_min, yMax=y_max)
@@ -1538,17 +1538,15 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
 
         # Panel B Vertical Slice rect (Energy vs Y)
         width_vslice = e_max - e_min if e_max != e_min else 1.0
-        height_vslice = y_max - y_min if y_max != y_min else 1.0
-        rect_vslice = QtCore.QRectF(e_min, y_min, width_vslice, height_vslice)
+        rect_vslice = grid_rect([e_min, e_min + width_vslice], self.y_coords)
         if self.wl_vs_y_img.image is not None:
             self.wl_vs_y_img.setRect(rect_vslice)
         self.wl_vs_y_plot.setLimits(xMin=e_min, xMax=e_max, yMin=y_min, yMax=y_max)
         self.wl_vs_y_plot.setRange(xRange=(e_min, e_max), yRange=(y_min, y_max), padding=0)
 
         # Panel C Horizontal Slice rect (Energy vs X)
-        width_hslice = x_max - x_min if x_max != x_min else 1.0
         height_hslice = e_max - e_min if e_max != e_min else 1.0
-        rect_hslice = QtCore.QRectF(e_min, x_min, height_hslice, width_hslice)
+        rect_hslice = grid_rect([e_min, e_min + height_hslice], self.x_coords)
         if self.wl_vs_x_img.image is not None:
             self.wl_vs_x_img.setRect(rect_hslice)
         self.wl_vs_x_plot.setLimits(xMin=e_min, xMax=e_max, yMin=x_min, yMax=x_max)
@@ -1557,6 +1555,9 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
         # Panel D limits
         self.spectrum_plot.setLimits(xMin=e_min, xMax=e_max)
         self.spectrum_plot.setRange(xRange=(e_min, e_max), padding=0)
+
+        # The IV channel pages: the map's axes.
+        self.reset_current_pages(x_param, y_param)
 
         # Auto-center integration regions on the spectrum plot if bounds are reset
         if hasattr(self, 'integration_region'):
@@ -1703,7 +1704,8 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
         self.update_map_plot()
         
         # If this is the first point or matches crosshair, refresh slices
-        if np.sum(self.data_measured_mask) == 1:
+        first = np.sum(self.data_measured_mask) == 1
+        if first:
             self.update_crosshair_values(xv, yv)
             self.refresh_slice_plots(xv, yv)
         else:
@@ -1714,7 +1716,9 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
             idx_y = np.argmin(np.abs(self.y_coords - y_cross))
             if idx_x == ix or idx_y == iy:
                 self.refresh_slice_plots(x_cross, y_cross)
-                
+        # The IV channel pages; their crosshairs start at the first point too.
+        self.redraw_current_pages(*((xv, yv) if first else ()))
+
         # Do not perform continuous autoscale as the toggle button is removed
 
     def _on_progress_updated(self, current, total):

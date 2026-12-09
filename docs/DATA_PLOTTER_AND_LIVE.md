@@ -43,7 +43,9 @@ file again and keeps the selected scanner pixel.
   position axes in the file's unit) and the file's own background and
   reference. Unmeasured points show the value 0 that these tabs save for them;
   the panel gives the measured count. Files from before 6 Dec 2026 are at 0° in
-  volts.
+  volts. The maps' **IV channel 1** and **2** pages show the gate currents
+  recorded at each point and leave out the unmeasured points
+  ([GATE_CURRENT_PROTECTION.md](GATE_CURRENT_PROTECTION.md#gate-currents-in-the-vector-and-scalar-maps)).
 - **Capacitance, Transport:** shown as the tab's own Open shows a file, with
   its maps, cuts and log.
 

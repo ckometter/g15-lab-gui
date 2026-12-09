@@ -10,14 +10,14 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 
 try:
-    from .utils import EnhancedViewBox, calculate_expected_duration, configure_plot_axes
+    from .utils import EnhancedViewBox, calculate_expected_duration, configure_plot_axes, grid_rect
 except ImportError:
     import sys
     import os
     _measurements_dir = os.path.dirname(os.path.abspath(__file__))
     if _measurements_dir not in sys.path:
         sys.path.insert(0, _measurements_dir)
-    from utils import EnhancedViewBox, calculate_expected_duration, configure_plot_axes
+    from utils import EnhancedViewBox, calculate_expected_duration, configure_plot_axes, grid_rect
 
 # Ensure parent directory is in path for importing station_setup
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,12 +28,14 @@ import channel_limits as cl
 import manual_moves
 import measurement_setup
 from gate_safety import GateRampCancelled, map_gate_targets, validate_gate_voltage, validate_map_gate_targets
-from dgs_gate_outputs import gate_output_label, gate_slots, is_dac_output, require_driven_gates_ready, slot_channels
+from dgs_gate_outputs import (gate_output_label, gate_slots, is_dac_output, read_gate_point,
+                              require_driven_gates_ready, slot_channels)
 import sweep_variables as sv
 from measurements.variable_widgets import HoldPanel, VariableCombo
 
 from measurements.queue_hooks import QueueRunHooks
 from measurements.map_scanner_frame import MapScannerFrame
+from measurements.map_currents import MapCurrentPages
 from measurement_data_paths import dated_measurement_filename, dated_measurement_path
 from measurement_data_paths import measurement_data_dir, measurement_start_text, new_measurement_start, measurement_device_modes
 
@@ -421,17 +423,10 @@ class ScalarMapWorker(QtCore.QThread):
                     power_val = amplitude * np.exp(-dist_sq / 2.0) + base + np.random.normal(0, 1e-8)
 
                 # Read the gates: a Keysight channel's current and voltage while it is on, a DAC's
-                # setpoint (it has no current readback: NaN).
-                readings = {}
-                for axis in (1, 2):
-                    channel = self.gate_channels.get(axis)
-                    try:
-                        on = channel is not None and bool(channel.output())
-                        readings[axis] = (channel.measure_curr() if on else 0.0, channel.measure_volt() if on else 0.0)
-                    except Exception as e:
-                        print(f"ScalarMapWorker error measuring gate V{axis}: {e}")
-                        readings[axis] = (0.0, 0.0)
-                (curr_ch1, meas_v1), (curr_ch2, meas_v2) = readings[1], readings[2]
+                # setpoint; NaN for a current there is nothing to read with (read_gate_point).
+                (curr_ch1, meas_v1), (curr_ch2, meas_v2) = (
+                    read_gate_point(self.gate_channels.get(axis), f"ScalarMapWorker: gate V{axis}")
+                    for axis in (1, 2))
 
                 meas_b = 0.0
                 magnet = getattr(self.station, 'magnet', None)
@@ -604,9 +599,11 @@ class ViewControlPopup(QtWidgets.QFrame):
         super().focusOutEvent(event)
 
 
-class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
+class ScalarMapWindow(MapScannerFrame, MapCurrentPages, QtWidgets.QMainWindow, QueueRunHooks):
     """
-    GUI window tab for performing a 2D scalar map sweep with the powermeter.
+    GUI window tab for performing a 2D scalar map sweep with the powermeter. The "Power" page shows
+    the power map and its slices; the IV channel 1 and 2 pages the gate currents (map_currents.py),
+    as in the Dual-Gate Sweep.
     """
     # After a run that Begin started: "finished", "error" or "stopped", and a message (queue_hooks.py).
     run_ended = QtCore.pyqtSignal(str, str)
@@ -644,6 +641,7 @@ class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
         x_center = (self.x_coords[0] + self.x_coords[-1]) / 2.0
         y_center = (self.y_coords[0] + self.y_coords[-1]) / 2.0
         self.update_crosshair_values(x_center, y_center)
+        self.redraw_current_pages(x_center, y_center)
 
         # Initialize status updates
         self.live_status_worker = LiveStatusWorker(self.station)
@@ -805,16 +803,10 @@ class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
         left_layout.addWidget(meas_box)
         left_layout.addStretch(1)
 
-        # ----- Right side – Header layout + 3-panel plot layout -----
-        right_widget = QtWidgets.QWidget()
-        right_layout = QtWidgets.QVBoxLayout(right_widget)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(4)
-        splitter.addWidget(right_widget)
-
-        header_layout = QtWidgets.QHBoxLayout()
-        header_layout.setContentsMargins(5, 5, 5, 0)
-        header_layout.addStretch()
+        # ----- Right side – pages: the 3-panel power map and the IV channels -----
+        # As the Dual-Gate Sweep: the View Control button sits at the end of the page tabs.
+        self.right_panel = QtWidgets.QTabWidget()
+        splitter.addWidget(self.right_panel)
 
         self.btn_view_control = QtWidgets.QPushButton("View Control ▾")
         self.btn_view_control.setStyleSheet("""
@@ -830,8 +822,7 @@ class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
                 background-color: #f8fafc;
             }
         """)
-        header_layout.addWidget(self.btn_view_control)
-        right_layout.addLayout(header_layout)
+        self.right_panel.setCornerWidget(self.btn_view_control, QtCore.Qt.Corner.TopRightCorner)
 
         self.view_control_popup = ViewControlPopup(self)
         self.btn_view_control.clicked.connect(self.toggle_view_control_popup)
@@ -841,7 +832,7 @@ class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
         grid_layout = QtWidgets.QGridLayout(grid_widget)
         grid_layout.setContentsMargins(5, 5, 5, 5)
         grid_layout.setSpacing(8)
-        right_layout.addWidget(grid_widget)
+        self.right_panel.addTab(grid_widget, "Power")
 
         self.map_plot = pg.PlotWidget(viewBox=EnhancedViewBox(), title="XY Map (Power)")
         self.slice_y_plot = pg.PlotWidget(viewBox=EnhancedViewBox(), title="Vertical Slice")
@@ -864,8 +855,9 @@ class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
             p.getAxis('left').setTextPen(pg.mkPen('#334155'))
             p.getAxis('bottom').setTextPen(pg.mkPen('#334155'))
 
-        # Setup Image and curves
-        self.map_img = pg.ImageItem()
+        # Setup Image and curves. data_power is [y, x]: row-major, or the map is drawn with X and Y
+        # swapped (until 8 Dec 2026 it was).
+        self.map_img = pg.ImageItem(axisOrder='row-major')
         self.map_plot.addItem(self.map_img)
 
         # Colorbar for map
@@ -899,6 +891,9 @@ class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
             else:
                 viewbox_map.originalMouseClickEvent(ev)
         viewbox_map.mouseClickEvent = map_click_event
+
+        # The gate currents: IV channel 1 and 2 (map_currents.py).
+        self.build_current_pages()
 
         # Load values to spinboxes and combos
         self.load_storage()
@@ -960,7 +955,13 @@ class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
 
     def perform_autoscale(self):
         target_axes = self.view_control_popup.get_selected_axes()
-        
+        page = self.current_page_shown()
+        if page is not None:  # an IV channel: A its map, B and C its slices, as on the power page
+            popup = self.view_control_popup
+            page.autoscale(target_axes, popup.btn_grid_A.isChecked(), popup.btn_grid_B.isChecked(),
+                           popup.btn_grid_C.isChecked())
+            return
+
         # Plot A
         if self.view_control_popup.btn_grid_A.isChecked():
             if target_axes == 'both':
@@ -1195,6 +1196,7 @@ class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
         self.map_img.setImage(np.zeros((len(self.y_coords), len(self.x_coords))), autoLevels=True)
         self.slice_y_curve.clear()
         self.slice_x_curve.clear()
+        self.clear_current_pages()  # the IV channels fill in point by point
 
         # Set bounds
         self.reset_plot_bounds()
@@ -1305,10 +1307,13 @@ class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
         self.update_map_plot()
 
         # Update crosshair position on first point measured
-        if np.sum(self.data_measured_mask) == 1:
+        first = np.sum(self.data_measured_mask) == 1
+        if first:
             self.update_crosshair_values(xv, yv)
         else:
             self.refresh_slice_plots(self.cross_v.value(), self.cross_h.value())
+        # The IV channel pages; their crosshairs start at the first point too.
+        self.redraw_current_pages(*((xv, yv) if first else ()))
 
     def _on_progress_updated(self, cnt, total):
         pct = int(round(cnt / total * 100))
@@ -1452,20 +1457,23 @@ class ScalarMapWindow(MapScannerFrame, QtWidgets.QMainWindow, QueueRunHooks):
         self.slice_x_plot.setLabel('left', 'Power', units='W')
         self.slice_x_plot.setLabel('bottom', x_param)
         
-        width_map = x_max - x_min if x_max != x_min else 1.0
-        height_map = y_max - y_min if y_max != y_min else 1.0
-        rect_map = QtCore.QRectF(x_min, y_min, width_map, height_map)
+        # From the first to the last coordinate, so that an axis typed from high to low is not
+        # drawn mirrored (until 8 Dec 2026 it was).
+        rect_map = grid_rect(self.x_coords, self.y_coords)
         if self.map_img.image is not None:
             self.map_img.setRect(rect_map)
-            
+
         self.map_plot.setLimits(xMin=x_min, xMax=x_max, yMin=y_min, yMax=y_max)
         self.map_plot.setRange(xRange=(x_min, x_max), yRange=(y_min, y_max), padding=0)
-        
+
         self.slice_y_plot.setLimits(xMin=y_min, xMax=y_max)
         self.slice_y_plot.setRange(xRange=(y_min, y_max), padding=0)
-        
+
         self.slice_x_plot.setLimits(xMin=x_min, xMax=x_max)
         self.slice_x_plot.setRange(xRange=(x_min, x_max), padding=0)
+
+        # The IV channel pages: the map's axes.
+        self.reset_current_pages(x_param, y_param)
 
     # --- Save / AutoSave ---
     def trigger_autosave(self, was_interrupted=False):
