@@ -113,7 +113,9 @@ including while paused. The device manager remains available for its safe checks
 
 Each PSDGS streams to one recovery HDF5 file in the measurement's dated
 `YYYY-MM-DD/autosave` folder of the Measurement setup's data folder (`data/` in the
-code folder by default; on a network drive the recovery file stays local). **Save Dataset** copies the *entire position
+code folder by default). With the data folder on a network drive, the scan streams into a file on this computer
+and the file moves to the data folder when the scan ends, so a network drop cannot stop a scan (if the GUI
+closes during a scan, the file stays in the code folder's `data`). **Save Dataset** copies the *entire position
 scan*, including incomplete positions, to the chosen filename. It does not save
 just the displayed pixel. Data is written one spectrum at a time; the full
 position cube is not held in memory.

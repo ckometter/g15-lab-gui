@@ -19,7 +19,7 @@ from drivers.lightfield_qcodes import lf_signal_bridge
 from station_setup import initialize_station, simulated_devices
 import measurement_setup
 from measurements.queue_hooks import QueueRunHooks
-from measurement_data_paths import dated_measurement_filename, dated_measurement_path
+from measurement_data_paths import dated_measurement_filename, dated_measurement_path, move_recovery_file
 from measurement_data_paths import measurement_data_dir, measurement_start_text, new_measurement_start, measurement_device_modes
 
 
@@ -1726,8 +1726,9 @@ class SingleSpectraWindow(QtWidgets.QMainWindow, QueueRunHooks):
         try:
             self.save_data_to_file(file_path)
             self._autosaved_this_run = True
-            self.last_autosave_path = file_path
             print(f"Auto-saved data to {file_path}")
+            # Written on this computer when the data folder is on a network drive; it moves there now.
+            self.last_autosave_path = move_recovery_file(file_path, parent_dir)
         except Exception as e:
             print(f"Auto-save failed: {e}")
 

@@ -35,7 +35,7 @@ from measurements.variable_widgets import HoldPanel, VariableCombo
 from measurements.queue_hooks import QueueRunHooks
 from measurements.map_scanner_frame import MapScannerFrame
 from measurements.map_currents import MapCurrentPages
-from measurement_data_paths import dated_measurement_filename, dated_measurement_path
+from measurement_data_paths import dated_measurement_filename, dated_measurement_path, move_recovery_file
 from measurement_data_paths import measurement_data_dir, measurement_start_text, new_measurement_start, measurement_device_modes
 from measurement_acquisition import acquire_sweep_spectrum
 
@@ -1961,13 +1961,13 @@ class PhotoluminescenceMapWindow(MapScannerFrame, MapCurrentPages, QtWidgets.QWi
         try:
             # Ensure the full value_storage (including shared and all sections) is up‑to‑date
             self.save_storage()
-            data_dir = measurement_data_dir(
-                parent_dir, getattr(self, "measurement_started_at", None)
-            )
             timestamp = time.strftime("%Y%m%d_%H%M%S")
             default_name = f"vector_map_{timestamp[-6:]}.h5"
             default_name = dated_measurement_filename(default_name, getattr(self, "measurement_started_at", None))
             if file_path is None:
+                # The dated folder of the data folder only for the dialog: an autosave touches no network
+                # drive before its file is written (it moves there afterwards, move_recovery_file).
+                data_dir = measurement_data_dir(parent_dir, getattr(self, "measurement_started_at", None))
                 filename, _ = QtWidgets.QFileDialog.getSaveFileName(
                     self,
                     "Save PL Map",
@@ -2077,7 +2077,8 @@ class PhotoluminescenceMapWindow(MapScannerFrame, MapCurrentPages, QtWidgets.QWi
         try:
             self.save_data(file_path=file_path)
             self._autosaved_this_run = True
-            self.last_autosave_path = file_path
+            # Written on this computer when the data folder is on a network drive; it moves there now.
+            self.last_autosave_path = move_recovery_file(file_path, parent_dir)
         except Exception as e:
             print(f"Auto-save trigger failed: {e}")
 
