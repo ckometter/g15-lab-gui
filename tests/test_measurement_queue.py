@@ -264,7 +264,7 @@ class QueueDashboardTests(unittest.TestCase):
             "shared": {"exposure_time": 0.01, "settling_time": 0.0},
             "single_spectra": {"num_spectra": 2},
         }))
-        for name in ("single_spectra_gui", "Dual_gate_sweep_gui", "B_V_sweep_gui",
+        for name in ("single_spectra_gui", "Dual_gate_sweep_gui",
                      "photoluminescence_map_gui", "scalar_map_gui", "polarization_control_gui", "position_dgs_gui",
                      "gate_map_gui", "capacitance_gui", "transport_gui"):
             module = importlib.import_module("measurements." + name)
@@ -617,7 +617,7 @@ class QueueDashboardTests(unittest.TestCase):
         self.assertEqual(layout.indexOf(self.dashboard.queue_add_button), layout.indexOf(self.window.begin_btn) + 1)
         # Since 26 Nov 2026 every measurement tab has one, next to its Begin (Single Spectra: Acquire).
         self.assertEqual(set(self.dashboard.queue_add_buttons),
-                         {"dual_gate", "single_spectra", "bv_sweep", "vector_map", "scalar_map", "position_dgs",
+                         {"dual_gate", "single_spectra", "vector_map", "scalar_map", "position_dgs",
                           "capacitance", "transport"})
         for key, button in self.dashboard.queue_add_buttons.items():
             adapter = self.dashboard.queue_adapters[key]

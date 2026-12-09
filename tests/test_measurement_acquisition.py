@@ -9,7 +9,6 @@ import numpy as np
 import sweep_variables as sv
 from measurement_acquisition import acquire_sweep_spectrum
 from measurements.Dual_gate_sweep_gui import SweepWorker
-from measurements.B_V_sweep_gui import BVSweepWorker
 from measurements.photoluminescence_map_gui import PLMapWorker
 from drivers.remote_client import ClientLightFieldCamera
 
@@ -50,7 +49,7 @@ class AcquisitionTests(unittest.TestCase):
                       faraday_comp=False, faraday_rot=0, end_ramp_zero=False, end_ramp_ground=False,
                       x_start=0, x_end=0, x_pts=1, y_start=0, y_end=0, y_pts=1,
                       x_param="position X", y_param="position Y")
-        for worker_cls in (SweepWorker, BVSweepWorker, PLMapWorker):
+        for worker_cls in (SweepWorker, PLMapWorker):
             with self.subTest(worker=worker_cls.__name__):
                 station = SimpleNamespace(smu=MagicMock(), camera=MagicMock(),
                                           monochromator=MagicMock(), magnet=MagicMock(),

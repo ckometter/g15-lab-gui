@@ -19,6 +19,22 @@ from sweep_timing import clock_text, format_duration
 
 # Tabs whose runs have no ramp of the gates to 0 V at the end (measurements/tab_queues.py).
 NO_END_RAMP = ("vector_map", "scalar_map", "single_spectra")
+# Tabs that no longer exist: their title, and why their entries in an older queue file cannot run.
+RETIRED_TABS = {"bv_sweep": ("B/V Sweep", "B/V Sweep entries no longer run: since 9 Dec 2026 the Dual-Gate "
+                                          "Sweep sweeps the field (B as an axis, in its Magnetic field group). "
+                                          "Make the entry there and remove this one.")}
+
+
+def no_tab_text(tab):
+    """Why an entry of this tab cannot run here."""
+    return RETIRED_TABS[tab][1] if tab in RETIRED_TABS else f"No tab here runs {tab!r} entries."
+
+
+def tab_title(adapter, tab):
+    """The table's name for an entry's tab: its adapter's title, else a retired tab's, else the key."""
+    if adapter is not None:
+        return adapter.title
+    return RETIRED_TABS[tab][0] if tab in RETIRED_TABS else tab
 
 
 class QueueAdapter(QtCore.QObject):
@@ -176,7 +192,7 @@ class QueueRunner(QtCore.QObject):
             return
         adapter = self.adapters.get(entry.tab)
         if adapter is None:
-            self._fail(entry, f"No tab here runs {entry.tab!r} entries.")
+            self._fail(entry, no_tab_text(entry.tab))
             return
         if not adapter.idle():
             if time.monotonic() - self._waiting_since > self.IDLE_TIMEOUT_S:
@@ -401,9 +417,9 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
         self.end_ramp_box = QtWidgets.QCheckBox("Ramp gates to 0 V after the last entry")
         self.end_ramp_box.setToolTip(
             "After the last entry's complete run, ramp its gates to 0 V with its tab's own end ramp "
-            "(Dual-Gate, Position DGS: 'Ramp gates to 0 V when complete'; B/V Sweep: 'End ramp to "
-            "ground', which also switches the outputs off; Capacitance, Transport: 'Ramp to 0 V when "
-            "complete'). The maps and Single Spectra have none. Stops and errors hold the gates.")
+            "(Dual-Gate, Position DGS: 'Ramp gates to 0 V when complete'; Capacitance, Transport: "
+            "'Ramp to 0 V when complete'). The maps and Single Spectra have none. Stops and errors "
+            "hold the gates.")
         self.end_ramp_box.setChecked(self.options["ramp_to_zero_after_last"])
         self.end_ramp_box.toggled.connect(self.on_end_ramp_toggled)
         run_row.addWidget(self.end_ramp_box)
@@ -471,8 +487,7 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
 
     def check(self, entry):
         adapter = self.adapter_for(entry)
-        problems = ([f"No tab here runs {entry.tab!r} entries."] if adapter is None
-                    else adapter.problems(entry.settings))
+        problems = [no_tab_text(entry.tab)] if adapter is None else adapter.problems(entry.settings)
         self.problems[id(entry)] = problems
         return problems
 
@@ -836,7 +851,7 @@ class MeasurementQueuePanel(QtWidgets.QWidget):
             self.table.setRowCount(len(self.entries))
             for row, entry in enumerate(self.entries):
                 adapter = self.adapter_for(entry)
-                texts = (str(row + 1), adapter.title if adapter is not None else entry.tab,
+                texts = (str(row + 1), tab_title(adapter, entry.tab),
                          self.summary(entry), entry.note, self.time_text(entry), self.state_text(entry))
                 for column, text in enumerate(texts):
                     item = self.table.item(row, column)

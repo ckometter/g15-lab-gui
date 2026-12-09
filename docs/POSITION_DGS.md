@@ -34,7 +34,9 @@ only then move to the next X pixel. The sweep-mode selector and serpentine
 checkbox affect the gates within that pixel; they do not change the scanner
 raster. Scanner X/Y voltages are separate from the gate voltages and never enter
 the gate transformation. The gates are the outputs the axis variables use, Keysight
-or uVoltDAQ, as in Dual-Gate (until 27 Nov 2026 the Keysight only). At the next pixel, the same complete gate
+or uVoltDAQ, as in Dual-Gate (until 27 Nov 2026 the Keysight only). Both axes are gate
+axes: the field B is an axis of the Dual-Gate Sweep only, and where the settings name B,
+Position DGS holds the held variable instead, over its range in volts. At the next pixel, the same complete gate
 sequence starts again. The status shows the acquiring scanner pixel and gate
 point count, while the selected-pixel label identifies the DGS being displayed.
 An unexpectedly incomplete DGS stops the scan before another scanner move.

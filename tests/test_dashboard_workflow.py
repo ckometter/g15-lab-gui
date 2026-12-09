@@ -42,7 +42,7 @@ class DashboardWorkflowTests(unittest.TestCase):
             "shared": {"exposure_time": 0.01, "settling_time": 0.0},
             "single_spectra": {"num_spectra": 2},
         }))
-        for name in ("single_spectra_gui", "Dual_gate_sweep_gui", "B_V_sweep_gui",
+        for name in ("single_spectra_gui", "Dual_gate_sweep_gui",
                      "photoluminescence_map_gui", "scalar_map_gui", "polarization_control_gui", "position_dgs_gui",
                      "gate_map_gui", "capacitance_gui", "transport_gui"):
             module = importlib.import_module("measurements." + name)
@@ -383,7 +383,7 @@ class DashboardWorkflowTests(unittest.TestCase):
     def test_viridis_default_and_reset(self):
         from pyqtgraph.graphicsItems.GradientEditorItem import Gradients
         for window, attr in ((self.dashboard.dual_window, "gatemap_colorbar"),
-                             (self.dashboard.bv_window, "gatemap_colorbar")):
+                             (self.dashboard.position_dgs_window, "gatemap_colorbar")):
             state = getattr(window, attr).gradient.saveState()
             self.assertEqual(state["ticks"], Gradients["viridis"]["ticks"])
             window.vslice_colorbar.gradient.loadPreset("thermal")
@@ -400,8 +400,7 @@ class DashboardWorkflowTests(unittest.TestCase):
 
     def test_all_measurement_plot_axes_and_ticks_adapt_to_zoom(self):
         import pyqtgraph as pg
-        windows = (self.dashboard.single_window, self.dashboard.dual_window,
-                   self.dashboard.bv_window, self.dashboard.pl_map_window,
+        windows = (self.dashboard.single_window, self.dashboard.dual_window, self.dashboard.pl_map_window,
                    self.dashboard.scalar_map_window, self.dashboard.position_dgs_window)
         # The reset action used to restore five fixed labels in the DGS slices.
         self.dashboard.dual_window.reset_plot_scaling()
@@ -425,12 +424,11 @@ class DashboardWorkflowTests(unittest.TestCase):
                         labels = axis.tickStrings(values, axis.autoSIPrefixScale, spacing)
                         self.assertEqual(len(labels), len(set(labels)))
                     checked += 1
-        self.assertGreater(checked, 60)
+        self.assertGreaterEqual(checked, 58)  # every axis of these tabs' plots (B/V Sweep's went on 9 Dec 2026)
 
     def test_voltage_axes_keep_volts_and_correct_numbers_after_zoom_and_reset(self):
         import pyqtgraph as pg
-        for window in (self.dashboard.dual_window, self.dashboard.bv_window,
-                       self.dashboard.position_dgs_window):
+        for window in (self.dashboard.dual_window, self.dashboard.position_dgs_window):
             window.update_variable_names()
             window.reset_plot_scaling()
             for plot in (value for value in vars(window).values() if isinstance(value, pg.PlotWidget)):
@@ -1016,7 +1014,7 @@ class DashboardWorkflowTests(unittest.TestCase):
         self.assertIn("CH1 ±0.3", self.dashboard.setup_label.text())
         self.assertIn("CH1 -0.3 V to +0.3 V", self.dashboard.dual_window.limits_line.label.text())
         self.assertIn("DAC0 -4 V to +4.7 V", self.dashboard.capacitance_window.limits_line.label.text())
-        self.assertIn("CH1 -0.3 V to +0.3 V", self.dashboard.bv_window.limits_line.label.text())
+        self.assertIn("CH1 -0.3 V to +0.3 V", self.dashboard.position_dgs_window.limits_line.label.text())
         # Once per start: returning from the Device Manager does not ask again.
         self.assertTrue(self.dashboard.confirm_setup_on_open())
         self.assertEqual(len(opened), 1)

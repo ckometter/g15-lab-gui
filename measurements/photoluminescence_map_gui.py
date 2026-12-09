@@ -833,7 +833,7 @@ class PhotoluminescenceMapWindow(MapScannerFrame, QtWidgets.QWidget, QueueRunHoo
         # The angle that turns the position axes, and the unit of each column (map_scanner_frame).
         self.build_scan_angle(scan_layout, 5, (lbl_hdr_x, lbl_hdr_y))
 
-        # Measurement Control Box (matching Dual_gate_sweep_gui.py / B_V_sweep_gui.py style)
+        # Measurement Control Box (matching Dual_gate_sweep_gui.py style)
         meas_box = QtWidgets.QGroupBox("Measurement Controls")
         meas_layout = QtWidgets.QVBoxLayout(meas_box)
         meas_layout.setSpacing(6)

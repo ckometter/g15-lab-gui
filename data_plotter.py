@@ -1,7 +1,8 @@
 """Data plotter: a separate, read-only program for the dashboard's saved measurement files.
 
-It shows Spectrum, Dual-Gate Sweep, B/V Sweep, Vector Map, Scalar Map, Position DGS,
-Capacitance and Transport files, each in that tab's own analysis view.
+It shows Spectrum, Dual-Gate Sweep, Vector Map, Scalar Map, Position DGS, Capacitance and
+Transport files, each in that tab's own analysis view. B/V Sweep files (that tab merged into
+the Dual-Gate Sweep on 9 Dec 2026) show in the Dual-Gate Sweep's view, with B as axis 2.
 
 Run it on its own, also while the dashboard is measuring:
 
@@ -46,7 +47,7 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt6 import QtCore, QtGui, QtWidgets, sip
 
-from measurements.B_V_sweep_gui import BVSweepWindow
+from electrode_sweep import FIELD_AXIS
 from measurements.capacitance_gui import FILE_SCHEMA as CAPACITANCE_SCHEMA
 from measurements.capacitance_gui import CapacitanceWindow, parse_capacitance_file
 from measurements.gate_map_gui import GateMapWindow
@@ -73,15 +74,17 @@ def default_folder():
 
 
 # One tab per measurement tab of the dashboard that saves files, in the dashboard's order.
-TAB_TITLES = {'spectrum': 'Spectrum', 'dgs': 'Dual-Gate Sweep', 'bv': 'B/V Sweep', 'vector_map': 'Vector Map',
+TAB_TITLES = {'spectrum': 'Spectrum', 'dgs': 'Dual-Gate Sweep', 'vector_map': 'Vector Map',
               'scalar_map': 'Scalar Map', 'position_dgs': 'Position DGS', 'capacitance': 'Capacitance',
               'transport': 'Transport'}
+# Files of a tab that no longer exists: what they are, and the tab that shows them.
+RETIRED_KINDS = {'bv': ('B/V Sweep', 'dgs')}  # merged into the Dual-Gate Sweep on 9 Dec 2026
 # Capacitance and Transport files name their format; their own tabs' readers parse them.
 GATE_MAP_FORMATS = {CAPACITANCE_SCHEMA: ('capacitance', parse_capacitance_file),
                     TRANSPORT_SCHEMA: ('transport', parse_transport_file)}
 # The analysis windows keep their settings (value_storage) and data folders in parent_dir.
 SETTINGS_MODULES = tuple('measurements.' + name for name in (
-    'single_spectra_gui', 'Dual_gate_sweep_gui', 'B_V_sweep_gui', 'photoluminescence_map_gui', 'scalar_map_gui',
+    'single_spectra_gui', 'Dual_gate_sweep_gui', 'photoluminescence_map_gui', 'scalar_map_gui',
     'position_dgs_gui', 'gate_map_gui', 'capacitance_gui', 'transport_gui'))
 UNSUPPORTED = ('Choose a saved measurement: Spectrum, Dual-Gate Sweep, B/V Sweep, Vector Map, Scalar Map, '
                'Position DGS, Capacitance or Transport HDF5 file.')
@@ -278,6 +281,9 @@ def _recorded_scan_params(f):
 
 
 def _read_bv(f, result):
+    """A B/V Sweep file (that tab merged into the Dual-Gate Sweep on 9 Dec 2026), for the
+    Dual-Gate Sweep's view: its swept variable is axis 1 and the field B (T) axis 2. The gate
+    voltages are the grids it saved; it had no gate matrix."""
     result['kind'] = 'bv'
     v, b, energy = _axis(f, 'v_coords'), _axis(f, 'b_coords'), _axis(f, 'energy_axis')
     if np.any(energy <= 0) or np.any(np.diff(energy) <= 0):
@@ -286,14 +292,21 @@ def _read_bv(f, result):
     if wavelength.size != energy.size:
         raise ValueError('Energy and wavelength axes have different lengths.')
     shape = (b.size, v.size)
-    result['axes'] = {'v_coords': v, 'b_coords': b, 'energy_axis': energy, 'wavelength_axis': wavelength}
+    result['axes'] = {'c1_coords': v, 'c2_coords': b, 'energy_axis': energy, 'wavelength_axis': wavelength}
     result['grids'] = {name: values.astype(float) for name, values in
                        _grid_fields(f, shape, ('v1_grid', 'v2_grid')).items()}
-    result['data'] = {**_spectra_fields(f, shape, energy.size),
-                      **_grid_fields(f, shape, ('current_ch1', 'current_ch2', 'measured_mask'),
-                                     ('measured_v1', 'measured_v2', 'measured_b'))}
+    data = {**_spectra_fields(f, shape, energy.size),
+            **_grid_fields(f, shape, ('current_ch1', 'current_ch2', 'measured_mask'),
+                           ('measured_v1', 'measured_v2', 'measured_b'))}
+    for name, dgs_name in (('measured_v1', 'measured_volt_ch1'), ('measured_v2', 'measured_volt_ch2')):
+        if name in data:
+            data[dgs_name] = data.pop(name)
+    result['data'] = data
     # What v_coords is: the swept variable, or "Control" (= a*CH1 + b*CH2) before 27 Nov 2026.
-    result['control_name'] = _text(f.attrs['control_variable']) if 'control_variable' in f.attrs else 'Control'
+    control = _text(f.attrs['control_variable']) if 'control_variable' in f.attrs else 'Control'
+    result['axis_names'] = (control, FIELD_AXIS)
+    result['in_limits'] = None
+    result['coefficients'] = None
     return result
 
 
@@ -358,6 +371,8 @@ def _read_file(f, path, position=None):
     if np.any(np.diff(axes['energy_axis']) <= 0):
         raise ValueError('The saved gate scan energy axis must be strictly increasing.')
     result['axes'] = axes
+    # An axis named B is the magnet's field, in tesla (DGS files since 9 Dec 2026).
+    result['axis_names'] = tuple(_text(f.attrs.get(f'c{axis}_name', f'Gate {axis}')) for axis in (1, 2))
     gate_shape = (axes['c2_coords'].size, axes['c1_coords'].size)
     result['grids'] = {}
     for name in ('v1_grid', 'v2_grid'):
@@ -438,10 +453,15 @@ def _measured(mask):
     return f'{np.count_nonzero(mask)} / {mask.size} points measured'
 
 
+def view_kind(kind):
+    """The kind of file whose tab shows files of this kind."""
+    return RETIRED_KINDS[kind][1] if kind in RETIRED_KINDS else kind
+
+
 def describe(data):
     """One line about a dataset, as --check prints it."""
     kind = data['kind']
-    title = TAB_TITLES[kind]
+    title = TAB_TITLES[kind] if kind in TAB_TITLES else RETIRED_KINDS[kind][0]
     if kind == 'spectrum':
         calibration = data['calibration']
         parts = [f'{label} {len(getattr(calibration, prefix + "_x"))} samples'
@@ -450,7 +470,7 @@ def describe(data):
         text = 'Spectrum: ' + ', '.join(parts)
     elif kind == 'bv':
         axes = data['axes']
-        text = (f"{title}: {len(axes['v_coords'])} control x {len(axes['b_coords'])} field points, "
+        text = (f"{title}: {len(axes['c1_coords'])} control x {len(axes['c2_coords'])} field points, "
                 f"{len(axes['energy_axis'])} spectral samples; {_measured(data['data']['measured_mask'])}")
     elif kind in ('vector_map', 'scalar_map'):
         axes = data['axes']
@@ -465,17 +485,25 @@ def describe(data):
             text += f"; recorded status {_text(data['attrs']['status'])}"
     else:
         axes = data['axes']
-        gates = (f"{len(axes['c1_coords'])} x {len(axes['c2_coords'])} gates, "
-                 f"{len(axes['energy_axis'])} spectral samples")
+        names = data.get('axis_names', ())
+        points = 'gate points'
+        if FIELD_AXIS in names:
+            # B as one axis (since 9 Dec 2026): a gate variable and the field.
+            gates = (f"{len(axes['c1_coords'])} {names[0]} x {len(axes['c2_coords'])} {names[1]} points, "
+                     f"{len(axes['energy_axis'])} spectral samples")
+            points = 'points'
+        else:
+            gates = (f"{len(axes['c1_coords'])} x {len(axes['c2_coords'])} gates, "
+                     f"{len(axes['energy_axis'])} spectral samples")
         in_limits = data.get('in_limits')
         skipped = 0 if in_limits is None else int(in_limits.size - np.count_nonzero(in_limits))
         if kind == 'dgs':
             mask = data['data']['measured_mask']
             if skipped:
                 text = (f'{TAB_TITLES[kind]}: {gates}; {np.count_nonzero(mask)} / {np.count_nonzero(in_limits)} '
-                        f'gate points within the channel limits measured, {skipped} beyond them skipped')
+                        f'{points} within the channel limits measured, {skipped} beyond them skipped')
             else:
-                text = f'{TAB_TITLES[kind]}: {gates}; {np.count_nonzero(mask)} / {mask.size} gate points measured'
+                text = f'{TAB_TITLES[kind]}: {gates}; {np.count_nonzero(mask)} / {mask.size} {points} measured'
         else:
             if skipped:
                 gates += f' ({skipped} beyond the channel limits skipped)'
@@ -723,16 +751,18 @@ def _set_control(widget, value):
 
 
 def update_gate_labels(window):
-    """Apply recorded labels without invoking the measurement coordinate editor."""
+    """Apply recorded labels without invoking the measurement coordinate editor. An axis named B
+    is the magnet's field, in tesla (the window's axis_label)."""
     c1, c2 = window.c1_name_edit.text(), window.c2_name_edit.text()
-    labels = {'gatemap_win': (c1, c2), 'vslice_win': (None, c2), 'hslice_win': (None, c1),
-              't2_heatmap_win': (c1, c2), 't3_heatmap_win': (c1, c2),
-              't2_hslice_win': (c1, None), 't2_vslice_win': (c2, None),
-              't3_hslice_win': (c1, None), 't3_vslice_win': (c2, None)}
+    first, second = (c1, window.axis_label('c1')[1]), (c2, window.axis_label('c2')[1])
+    labels = {'gatemap_win': (first, second), 'vslice_win': (None, second), 'hslice_win': (None, first),
+              't2_heatmap_win': (first, second), 't3_heatmap_win': (first, second),
+              't2_hslice_win': (first, None), 't2_vslice_win': (second, None),
+              't3_hslice_win': (first, None), 't3_vslice_win': (second, None)}
     for name, pair in labels.items():
         for axis, label in zip(('bottom', 'left'), pair):
             if label is not None:
-                getattr(window, name).setLabel(axis, label, units='V')
+                getattr(window, name).setLabel(axis, label[0], units=label[1])
     window.ctrl_c1_box.setTitle(c1)
     window.ctrl_c2_box.setTitle(c2)
     window.v1_formula_label.setText(c1 + ' =')
@@ -791,7 +821,7 @@ class WindowSnapshot:
                    'selected_energy', 'point_gatemap_1', 'point_gatemap_2', '_grid_signature',
                    'signal_x', 'signal_y', 'signal_y_raw', 'bg_x', 'bg_y', 'bg_y_raw',
                    'ref_x', 'ref_y', 'ref_y_raw', '_displaying_live_frame', '_live_autoscale', 'plotter_file',
-                   'plotter_metadata', 'plotter_changing', 'plotter_read_at', 'scan_x', 'scan_y',
+                   'plotter_metadata', 'plotter_changing', 'plotter_read_at', 'plotter_kind', 'scan_x', 'scan_y',
                    # A scan's angle and unit (Position DGS, the maps), since 6 Dec 2026.
                    'scan_angle', 'scan_unit', 'scan_x_V', 'scan_y_V', 'file_scanner_unit',
                    'position_counts', 'wavelength_axis', 'data_measured_volt_ch1', 'data_measured_volt_ch2',
@@ -858,8 +888,6 @@ class WindowSnapshot:
                     window.position_image.clear()
                     window.position_grid.clear()
                     window.position_marker.clear()
-        elif isinstance(window, BVSweepWindow):
-            redraw_gate_data(window)
         elif isinstance(window, PhotoluminescenceMapWindow):
             if window.data_spectra is not None:
                 redraw_vector_map(window)
@@ -900,28 +928,6 @@ def _first_measured_point(window):
     measured = np.argwhere(window.data_measured_mask)
     iy, ix = measured[0] if len(measured) else (0, 0)
     return float(window.x_coords[ix]), float(window.y_coords[iy])
-
-
-def _show_bv(window, data):
-    """B/V Sweep: its layout is the DGS tab's, with control and field as the two axes."""
-    for name, values in {**data['axes'], **data['grids']}.items():
-        setattr(window, name, values)
-    window.energy_sort_idx = np.arange(len(window.energy_axis))  # Saved in energy order.
-    window.single_spectra_window = data['calibration']
-    _set_data(window, data['data'])
-    shape = (len(window.b_coords), len(window.v_coords))
-    for name in ('measured_v1', 'measured_v2', 'measured_b'):
-        if name not in data['data']:
-            setattr(window, 'data_' + name, np.zeros(shape))
-    if 'raw_intensities' not in data['data']:
-        window.data_raw_spectra = window.data_spectra[:, :, None, :]
-    for prefix, coords in (('v', window.v_coords), ('b', window.b_coords)):
-        for suffix, value in (('start', coords[0]), ('end', coords[-1]), ('pts', len(coords))):
-            _set_control(getattr(window, f'{prefix}_{suffix}'), value)
-    with QtCore.QSignalBlocker(window.sweep_variable_combo):
-        window.sweep_variable_combo.set_name(data['control_name'])
-    window.update_variable_names()
-    redraw_gate_data(window, initialize_regions=True)
 
 
 def _show_map(window, data):
@@ -1008,8 +1014,6 @@ def apply_dataset(window, data):
         window._displaying_live_frame = False
         window.replot()
         window.scale_plots()
-    elif kind == 'bv':
-        _show_bv(window, data)
     elif kind in ('vector_map', 'scalar_map'):
         _show_map(window, data)
     elif kind in ('capacitance', 'transport'):
@@ -1020,12 +1024,13 @@ def apply_dataset(window, data):
             setattr(window, name, values)
         window.linear_energy_axis = np.linspace(window.energy_axis[0], window.energy_axis[-1], len(window.energy_axis))
         window.energy_sort_idx = np.arange(len(window.energy_axis))
-        for axis in (1, 2):
+        for axis, name in zip((1, 2), data['axis_names']):
             coords = getattr(window, f'c{axis}_coords')
-            _set_control(getattr(window, f'c{axis}_name_edit'), _text(attrs.get(f'c{axis}_name', f'Gate {axis}')))
+            _set_control(getattr(window, f'c{axis}_name_edit'), name)
             for suffix, value in (('start', coords[0]), ('end', coords[-1]), ('pts', len(coords))):
                 _set_control(getattr(window, f'c{axis}_{suffix}'), value)
-        for key, value in zip('abcd', data['coefficients']):
+        # A B/V Sweep file has none: its grids are the gate voltages it set.
+        for key, value in zip('abcd', data['coefficients'] or ()):
             _set_control(getattr(window, 'coeff_' + key), value)
         update_gate_labels(window)
         if data['kind'] == 'position_dgs':
@@ -1060,8 +1065,9 @@ def apply_dataset(window, data):
     window.plotter_metadata = data['attrs']
     window.plotter_changing = data.get('changing', False)
     window.plotter_read_at = data.get('read_at')
+    window.plotter_kind = kind
     label = getattr(window, 'status_lbl', None)
-    if label is None and kind in ('bv', 'vector_map', 'scalar_map'):
+    if label is None and kind in ('vector_map', 'scalar_map'):
         label = getattr(window, 'lbl_status', None)
     if label is not None:
         label.setText('Saved data: ' + Path(data['path']).name)
@@ -1089,13 +1095,12 @@ class DataPlotterWindow(QtWidgets.QMainWindow):
         self.setMinimumSize(1400, 850)
         self.single_window = SingleSpectraWindow(station, embed=True)
         self.dual_window = DualGateWindow(station, embed=True)
-        self.bv_window = BVSweepWindow(station, embed=True)
         self.pl_map_window = PhotoluminescenceMapWindow(station, embed=True)
         self.scalar_map_window = ScalarMapWindow(station, embed=True)
         self.position_dgs_window = PlotterPositionDGSWindow(station, embed=True)
         self.capacitance_window = CapacitanceWindow(station, embed=True)
         self.transport_window = TransportWindow(station, embed=True)
-        self.windows = {'spectrum': self.single_window, 'dgs': self.dual_window, 'bv': self.bv_window,
+        self.windows = {'spectrum': self.single_window, 'dgs': self.dual_window,
                         'vector_map': self.pl_map_window, 'scalar_map': self.scalar_map_window,
                         'position_dgs': self.position_dgs_window, 'capacitance': self.capacitance_window,
                         'transport': self.transport_window}
@@ -1107,7 +1112,7 @@ class DataPlotterWindow(QtWidgets.QMainWindow):
             window._panel_widget = window.centralWidget()
             self.tab_widget.addTab(window._panel_widget, TAB_TITLES[kind])
         self.setCentralWidget(self.tab_widget)
-        for window in (self.dual_window, self.bv_window, self.pl_map_window, self.position_dgs_window):
+        for window in (self.dual_window, self.pl_map_window, self.position_dgs_window):
             window.single_spectra_window = self.single_window
         self.single_window.set_plotter_mode(True)
         for window in self.windows.values():
@@ -1279,7 +1284,7 @@ class DataPlotterWindow(QtWidgets.QMainWindow):
             self.load_file(path, getattr(window, 'selected_position', None))
 
     def display(self, data):
-        window = self.windows[data['kind']]
+        window = self.windows[view_kind(data['kind'])]
         previous = WindowSnapshot(window)
         try:
             apply_dataset(window, data)
@@ -1321,9 +1326,13 @@ class DataPlotterWindow(QtWidgets.QMainWindow):
         if path and hasattr(window, 'c1_coords'):
             details = '\n'.join(f"{getattr(window, f'c{axis}_name_edit').text()}: "
                                 f"{getattr(window, f'c{axis}_coords')[0]:g} to "
-                                f"{getattr(window, f'c{axis}_coords')[-1]:g} V "
+                                f"{getattr(window, f'c{axis}_coords')[-1]:g} {window.axis_label(f'c{axis}')[1]} "
                                 f"({len(getattr(window, f'c{axis}_coords'))} points)"
                                 for axis in (1, 2)) + '\n'
+            kind = getattr(window, 'plotter_kind', None)
+            if kind in RETIRED_KINDS:
+                details = (f'A {RETIRED_KINDS[kind][0]} file: that tab is part of the Dual-Gate Sweep '
+                           'since 9 Dec 2026.\n' + details)
             if hasattr(window, 'position_counts'):
                 measured = int(np.sum(window.position_counts))
                 total = window.position_counts.size * len(window.c1_coords) * len(window.c2_coords)
@@ -1331,7 +1340,8 @@ class DataPlotterWindow(QtWidgets.QMainWindow):
             else:
                 measured = int(np.count_nonzero(window.data_measured_mask))
                 total = window.data_measured_mask.size
-                coverage_label = 'Measured gates'
+                field = FIELD_AXIS in (window.c1_name_edit.text(), window.c2_name_edit.text())
+                coverage_label = 'Measured points' if field else 'Measured gates'
             details += f'{coverage_label}: {measured} / {total} ({measured / total:.0%})\n'
             details += f'Spectral samples: {len(window.energy_axis)}\n'
             if hasattr(window, 'position_counts'):
@@ -1399,14 +1409,11 @@ class DataPlotterWindow(QtWidgets.QMainWindow):
 
     @staticmethod
     def _sweep_details(window):
-        """Axes and coverage of a B/V Sweep, map, Capacitance or Transport file."""
+        """Axes and coverage of a map, Capacitance or Transport file."""
         if isinstance(window, GateMapWindow):
             names = getattr(window.plan, 'names', ('X', 'Y'))
             axes = ((names[0], window.x_coords, 'V'), (names[1], window.y_coords, 'V'))
             mask = window.measured_mask
-        elif isinstance(window, BVSweepWindow):
-            axes = (('Control', window.v_coords, 'V'), ('Field', window.b_coords, 'T'))
-            mask = window.data_measured_mask
         else:
             axes = ((window.x_param_cb.currentText(), window.x_coords, ''),
                     (window.y_param_cb.currentText(), window.y_coords, ''))

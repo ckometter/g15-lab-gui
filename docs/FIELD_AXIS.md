@@ -1,10 +1,13 @@
-# The magnetic field as an axis of Capacitance and Transport
+# The magnetic field as an axis of Capacitance, Transport and the Dual-Gate Sweep
 
 Since 2 Dec 2026, one axis of the **Capacitance** or **Transport** tab can be **B**,
 the field of the Oxford magnet. At each field value the magnet ramps there, the tab
 waits until it holds and then for the **Field settle** time, and only then moves the
 gates and measures. This gives a Landau fan (n0 × B), or C or R4 against B at fixed
 gates. Every run also records the field, with or without B as an axis.
+
+Since 9 Dec 2026 the **Dual-Gate Sweep** can do the same, and it replaced the B/V
+Sweep tab ([below](#the-dual-gate-sweep)).
 
 ## Setting up a sweep
 
@@ -85,14 +88,60 @@ While the run lasts, the other tabs are locked, the Dashboard tab included, so
 nothing else ramps the magnet. When the tab is idle, its live readout shows the
 field (read every 2 s).
 
+## The Dual-Gate Sweep
+
+A B/V sweep is a Dual-Gate Sweep with B as one axis: spectra against B and one gate
+variable, the others held. The B/V Sweep tab was removed on 9 Dec 2026. Everything
+above holds for the Dual-Gate Sweep, with these differences:
+
+- **Choosing B**: in the tab's **Magnetic field** group, *Ramp the field* *Yes, as
+  axis 1* or *Yes, as axis 2*. Choosing B in an axis list does the same.
+- **The held variable** (*Hold … at …*, same group): the gate matrix needs two rows.
+  With B as an axis, the held variable at its value takes B's row, so V1 and V2 are
+  the same at every field. The tab first offers the setup's usual partner, for example
+  CH2 for CH1 or p0 for n0. Begin needs one.
+- **Sweep Mode**: choosing B sets the mode that keeps B in the outer loop (*Hold C2,
+  sweep C1* for B as axis 2), so the field steps once per line. The other mode ramps the
+  field at every point, and the preview says so.
+- **Faraday compensation** (same group, B/V Sweep's settings carried over): after each
+  field ramp, rotators 1 and 2 turn by *rotation* × the change of B since Begin
+  (deg/T). Their angles at Begin count as right for the field at Begin. The angles are
+  wrapped to ±180°.
+- **The end of a complete run**: *Ramp gates to 0 V when complete* ramps the gates and
+  leaves the outputs on. Then *Ramp the field to 0 T when complete* follows, if it is on.
+- **Readouts**: with B as an axis, the axis's readout line shows the held variable
+  (from V1 and V2); the field is on the **B** line.
+- **Position DGS** keeps two gate axes. When its settings say B (taken from the
+  Dual-Gate Sweep), it holds the held variable instead.
+- **Files** have, besides the table below: `c1_name` or `c2_name` "B", `field_axis`
+  ("c1", "c2" or ""), `c1_unit` and `c2_unit` ("V" or "T"), and `hold_name`,
+  `hold_value_V`, `hold_definition`. `v1_grid` and `v2_grid` are the gate voltages,
+  with the held value in B's row. Files are named like
+  `DGS_RC_0T_0p01s_1a_1090nm_CH1_0-0p01V_B_0-0p02T_2x3_.h5`.
+
+### Compared with the B/V Sweep tab
+
+| | B/V Sweep (until 9 Dec 2026) | Dual-Gate Sweep with B |
+|---|---|---|
+| Ramp rate | the Dashboard tab's | the Measurement setup's Magnet group (0.5 T/min by default) |
+| Field window | none | the setup's (±1 T by default); a sweep beyond it is refused |
+| After a complete run | *End ramp to ground*: gates to 0 V, outputs off; *End ramp to zero field* | gates to 0 V, outputs on; field to 0 T only if set (off by default) |
+| Stop | gates held; field to 0 T if *End ramp to zero field* was on | gates and field held |
+| Faraday angles | taken as right for 0 T | right for the field at Begin; wrapped to ±180° |
+| Queue | `bv_sweep` entries | `dual_gate` entries; a `bv_sweep` entry of an older queue file is refused with a note |
+| Files | `v_coords` (swept variable), `b_coords` | `c1_coords`, `c2_coords`, in V or T |
+
+The Data plotter opens B/V Sweep files in its Dual-Gate Sweep view: the swept variable
+on axis 1, B (T) on axis 2.
+
 ## Files
 
 | Dataset or attribute | Meaning |
 |---|---|
-| `field` | per point, the field the magnet reported (T). With B as an axis it is read at the point; otherwise at the start of each line. NaN without a magnet. |
+| `field` | per point, the field the magnet reported (T). With B as an axis it is read at the point; otherwise at the start of each line. NaN without a magnet. The Dual-Gate Sweep: `measured_b`. |
 | `target_field` | with B as an axis: the requested field of every point (T) |
 | `x_coords`, `y_coords`, `x_values`, `y_values` | in T for B (their `units` attribute) |
-| `field_axis` | "x", "y" or "" |
+| `field_axis` | "x", "y" or "" (the Dual-Gate Sweep: "c1", "c2" or "") |
 | `field_readout` | how `field` was read |
 | `field_settle_s`, `field_to_zero`, `field_ramp_rate_T_per_min`, `field_window_T` | with B as an axis: the run's settings |
 | `magnet_settings_json` | every file: the setup's window and rate |
@@ -118,10 +167,20 @@ field (read every 2 s).
   - the window's checks, preview and files.
 - [`measurements/capacitance_gui.py`](../measurements/capacitance_gui.py): `run_sweep`
   ramps to the balance point's field before the first balance.
-- Tests: [`tests/test_field_axis.py`](../tests/test_field_axis.py), with the simulated
-  magnet:
-  - ramps, Stop, Interrupt and a stalled magnet;
-  - Transport and Capacitance runs, the window check and the queue.
+- The Dual-Gate Sweep:
+  - [`gate_sweep_plan.py`](../gate_sweep_plan.py): `plan_sweep` puts the held variable in
+    B's row and gives the plan's `field`, `field_axis`, `fields()` and `field_ramps()`;
+  - [`measurements/Dual_gate_sweep_gui.py`](../measurements/Dual_gate_sweep_gui.py): the
+    Magnetic field group, `SweepWorker.field_ramp_for`, `WorkerRunControl` (Interrupt and
+    Stop for `FieldRamp`) and Faraday compensation;
+  - [`measurements/dgs_queue.py`](../measurements/dgs_queue.py): the field settings of a
+    queue entry (`FIELD_SETTINGS`).
+- Tests, with the simulated magnet:
+  - [`tests/test_field_axis.py`](../tests/test_field_axis.py): ramps, Stop, Interrupt and a
+    stalled magnet; Transport and Capacitance runs, the window check and the queue;
+  - [`tests/test_dgs_field_axis.py`](../tests/test_dgs_field_axis.py): the Dual-Gate
+    Sweep's plan, runs, Interrupt, Resume and Stop, Faraday compensation, Position DGS
+    and the queue.
 
 ## Potentially dangerous
 
@@ -131,7 +190,7 @@ field (read every 2 s).
 - **Stop and errors leave the field where it is.** After a stop at high field the
   magnet stays there until you ramp it down: in the Dashboard tab, or with a run
   that has **Ramp the field to 0 T when complete**.
-- **Other magnet controls do not use this window or rate.** These are the Dashboard
-  tab's magnet controls and the B/V Sweep tab, which have their own settings.
+- **Other magnet controls do not use this window or rate.** The Dashboard tab's magnet
+  controls have their own settings.
 - **The ramp never switches a switch heater**: the driver records that this magnet
   has none (`SWITCH_HEATER_FITTED`).
